@@ -46,6 +46,8 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -56,6 +58,7 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -82,12 +85,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.quarkbox.app.BuildConfig
 import com.quarkbox.app.data.AppConfig
 import com.quarkbox.app.data.AppStore
+import com.quarkbox.app.data.AppUpdateInfo
 import com.quarkbox.app.data.MediaItem
 import com.quarkbox.app.data.MediaParser
 import com.quarkbox.app.data.PlayerPrefs
 import com.quarkbox.app.data.QuarkClient
+import com.quarkbox.app.data.UpdateDownloadProgress
 import com.quarkbox.app.data.QuarkFileEntry
 import com.quarkbox.app.data.ScanProgressState
 import com.quarkbox.app.data.ScanRoot
@@ -816,7 +822,9 @@ fun SettingsScreen(
     onDeepReorganize: () -> Unit,
     onEnrichPosters: () -> Unit,
     onClearCovers: () -> Unit,
-    onClearLibrary: () -> Unit
+    onClearLibrary: () -> Unit,
+    checkingUpdate: Boolean,
+    onCheckUpdate: () -> Unit
 ) {
     val hPad = adaptive.horizontalPadding
     val scroll = rememberScrollState()
@@ -1041,6 +1049,55 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(14.dp))
 
+            // Version & Auto Update Card
+            SettingsCard(title = "软件版本与更新") {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "QuarkBox Android Native v${BuildConfig.VERSION_NAME}",
+                            color = ObsidianColors.TextPrimary,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = "从 GitHub Releases 自动检查最新版本，确认后一键下载校验并无损覆盖升级",
+                            color = ObsidianColors.TextSecondary,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Button(
+                        enabled = !checkingUpdate,
+                        onClick = onCheckUpdate,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ObsidianColors.Amber,
+                            contentColor = ObsidianColors.OnAmber
+                        ),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        if (checkingUpdate) {
+                            CircularProgressIndicator(
+                                color = ObsidianColors.OnAmber,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("检查中…", fontWeight = FontWeight.Bold)
+                        } else {
+                            Icon(Icons.Rounded.SystemUpdate, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("检查更新", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+
             // Gesture & Device Info Card
             SettingsCard(title = "手势操作指南") {
                 val tips = listOf(
@@ -1060,7 +1117,7 @@ fun SettingsScreen(
                 }
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = "QuarkBox Android Native v3.2.0 · 智能意图归类 v3 + Jetpack Compose + Media3 硬解 · 免 Root",
+                    text = "QuarkBox Android Native v${BuildConfig.VERSION_NAME} · 智能意图归类 v3 + Jetpack Compose + Media3 硬解 · 免 Root",
                     color = ObsidianColors.TextMuted,
                     style = MaterialTheme.typography.labelMedium
                 )
@@ -1121,4 +1178,181 @@ private fun SettingsToggleRow(
             )
         )
     }
+}
+
+/* ==================== GitHub Release Auto-Update Dialog ==================== */
+
+@Composable
+fun AppUpdateDialog(
+    info: AppUpdateInfo,
+    downloading: Boolean,
+    progress: UpdateDownloadProgress?,
+    errorMsg: String,
+    needInstallPermission: Boolean,
+    downloadedReady: Boolean,
+    onStartDownload: () -> Unit,
+    onInstallDownloaded: () -> Unit,
+    onOpenPermissionSettings: () -> Unit,
+    onOpenReleasePage: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = { if (!downloading) onDismiss() },
+        containerColor = ObsidianColors.Surface,
+        titleContentColor = ObsidianColors.TextPrimary,
+        textContentColor = ObsidianColors.TextSecondary,
+        title = {
+            Column {
+                Text(
+                    text = "发现新版本，是否更新？",
+                    color = ObsidianColors.TextPrimary,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = ObsidianColors.AmberDim,
+                        border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.5f))
+                    ) {
+                        Text(
+                            text = "v${info.currentVersion} → v${info.latestVersion}",
+                            color = ObsidianColors.AmberBright,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                        )
+                    }
+                    if (info.assetSize > 0L) {
+                        Text(
+                            text = formatFileSize(info.assetSize),
+                            color = ObsidianColors.TextMuted,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                }
+            }
+        },
+        text = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = ObsidianColors.Bg,
+                    border = BorderStroke(1.dp, ObsidianColors.BorderSubtle),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(180.dp)
+                ) {
+                    val notesScroll = rememberScrollState()
+                    Text(
+                        text = info.releaseNotes.ifBlank { "本次更新包含功能升级与体验优化，建议更新到最新版本。" },
+                        color = ObsidianColors.TextSecondary,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier
+                            .verticalScroll(notesScroll)
+                            .padding(12.dp)
+                    )
+                }
+
+                if (downloading && progress != null) {
+                    Spacer(Modifier.height(12.dp))
+                    val sizeText = if (progress.totalBytes > 0L) {
+                        " (${formatFileSize(progress.bytesReceived)} / ${formatFileSize(progress.totalBytes)})"
+                    } else ""
+                    Text(
+                        text = "${progress.stage}$sizeText",
+                        color = ObsidianColors.AmberBright,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        progress = { progress.percent.coerceIn(0f, 1f) },
+                        color = ObsidianColors.Amber,
+                        trackColor = ObsidianColors.Card,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                    )
+                }
+
+                if (needInstallPermission && downloadedReady) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = "安装包已下载并校验通过！请先允许本应用「安装未知应用」，授权后点击「立即安装」即可覆盖升级。",
+                        color = ObsidianColors.AmberBright,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+
+                if (errorMsg.isNotBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = errorMsg,
+                        color = ObsidianColors.Error,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            when {
+                needInstallPermission && downloadedReady -> {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = onOpenPermissionSettings,
+                            border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.6f))
+                        ) {
+                            Text("去授权", color = ObsidianColors.AmberBright)
+                        }
+                        Button(
+                            onClick = onInstallDownloaded,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ObsidianColors.Amber,
+                                contentColor = ObsidianColors.OnAmber
+                            )
+                        ) {
+                            Text("立即安装", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+                downloadedReady && !downloading -> {
+                    Button(
+                        onClick = onInstallDownloaded,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ObsidianColors.Amber,
+                            contentColor = ObsidianColors.OnAmber
+                        )
+                    ) {
+                        Text("立即安装", fontWeight = FontWeight.Bold)
+                    }
+                }
+                else -> {
+                    Button(
+                        enabled = !downloading,
+                        onClick = onStartDownload,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ObsidianColors.Amber,
+                            contentColor = ObsidianColors.OnAmber
+                        )
+                    ) {
+                        Text(if (downloading) "正在下载…" else "立即更新", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(enabled = !downloading, onClick = onOpenReleasePage) {
+                    Text("发布页", color = ObsidianColors.TextSecondary)
+                }
+                TextButton(onClick = onDismiss) {
+                    Text(if (downloading) "取消下载" else "暂不更新", color = ObsidianColors.TextSecondary)
+                }
+            }
+        }
+    )
 }

@@ -57,6 +57,7 @@ namespace QuarkBoxNative
         private string _detailItemId = "";
         private string _prevRoute = "home";
         private bool _authed;
+        private bool _checkingUpdate;
 
         // Smooth inertial vertical scroll for main page
         private double _scrollTargetY;
@@ -521,6 +522,7 @@ namespace QuarkBoxNative
 
             menuStack.Children.Add(MakeMenuItem("settings", "片库与账号设置", false, delegate { _avatarMenu.Visibility = Visibility.Collapsed; Navigate("settings"); }));
             menuStack.Children.Add(MakeMenuItem("scan", "立即同步网盘", false, delegate { _avatarMenu.Visibility = Visibility.Collapsed; TriggerScanSmart(); }));
+            menuStack.Children.Add(MakeMenuItem("refresh", "检查更新 (v" + UpdateService.CurrentVersion + ")", false, delegate { _avatarMenu.Visibility = Visibility.Collapsed; DoCheckUpdateAsync(); }));
             menuStack.Children.Add(new Border { Height = 1, Background = CinemaTheme.LineBrush, Margin = new Thickness(4, 6, 4, 6) });
             menuStack.Children.Add(MakeMenuItem("logout", "退出登录", true, delegate { _avatarMenu.Visibility = Visibility.Collapsed; DoLogout(); }));
             _avatarMenu.Child = menuStack;
@@ -659,11 +661,44 @@ namespace QuarkBoxNative
                     _store, _meta, _scanner.IsRunning,
                     DoRefreshAccount, DoLogout, AddScanRoot, RemoveScanRoot, ToggleAutoMatch,
                     TriggerScanSmart, ScanEntireDrive, delegate { _scanner.Cancel(); },
-                    DoEnrichMissing, DoClearLibrary);
+                    DoEnrichMissing, DoClearLibrary, delegate { DoCheckUpdateAsync(); });
             }
         }
 
         /* ==================== ACTIONS ==================== */
+
+        private async void DoCheckUpdateAsync()
+        {
+            if (_checkingUpdate) { ShowToast("正在检查更新，请稍候…"); return; }
+            _checkingUpdate = true;
+            ShowToast("正在检查 GitHub 最新版本…");
+            try
+            {
+                var info = await UpdateService.CheckForUpdateAsync();
+                if (info.HasUpdate)
+                {
+                    bool restartForUpdate = Dialogs.ShowUpdateDialog(this, info, _store);
+                    if (restartForUpdate)
+                    {
+                        try { _scanner.Cancel(); } catch { }
+                        Application.Current.Shutdown();
+                    }
+                }
+                else
+                {
+                    ShowToast("当前已是最新版本 (v" + UpdateService.CurrentVersion + ")");
+                }
+            }
+            catch (Exception ex)
+            {
+                _store.Log("CheckUpdate error: " + ex.Message);
+                ShowToast("检查更新失败：" + ex.Message, true);
+            }
+            finally
+            {
+                _checkingUpdate = false;
+            }
+        }
 
         private void TriggerScanSmart()
         {

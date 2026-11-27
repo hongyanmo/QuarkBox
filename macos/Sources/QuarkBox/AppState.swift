@@ -46,6 +46,8 @@ public final class AppState: ObservableObject {
     @Published public var showFolderPicker: Bool = false
     @Published public var showCookieSheet: Bool = false
     @Published public var rematchTarget: MediaItem?
+    @Published public var checkingUpdate: Bool = false
+    @Published public var availableUpdate: AppUpdateInfo?
 
     private var scanTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
@@ -145,6 +147,27 @@ public final class AppState: ObservableObject {
             try? await Task.sleep(nanoseconds: 2_800_000_000)
             guard !Task.isCancelled else { return }
             self?.toastMessage = ""
+        }
+    }
+
+    public func checkForUpdate() {
+        guard !checkingUpdate else { return }
+        checkingUpdate = true
+        showToast("正在检查 GitHub 最新版本…")
+        Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                let info = try await UpdateService.checkForUpdate()
+                self.checkingUpdate = false
+                if info.hasUpdate {
+                    self.availableUpdate = info
+                } else {
+                    self.showToast("当前已是最新版本 (v\(UpdateService.currentVersion))")
+                }
+            } catch {
+                self.checkingUpdate = false
+                self.showToast("检查更新失败：\(error.localizedDescription)")
+            }
         }
     }
 

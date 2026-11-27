@@ -67,7 +67,11 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.quarkbox.app.data.AppUpdateInfo
+import com.quarkbox.app.data.UpdateDownloadProgress
+import com.quarkbox.app.data.UpdateService
 import com.quarkbox.app.player.PlayerActivity
+import com.quarkbox.app.ui.screens.AppUpdateDialog
 import com.quarkbox.app.ui.screens.CloudBrowserScreen
 import com.quarkbox.app.ui.screens.ContinueWatchingScreen
 import com.quarkbox.app.ui.screens.HomeLibraryScreen
@@ -78,7 +82,9 @@ import com.quarkbox.app.ui.theme.AdaptiveLayout
 import com.quarkbox.app.ui.theme.ObsidianColors
 import com.quarkbox.app.ui.theme.QuarkBoxTheme
 import com.quarkbox.app.ui.theme.computeAdaptiveLayout
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import java.io.File
 
 private enum class AppTab(val label: String, val icon: ImageVector) {
     LIBRARY("片库", Icons.Rounded.Movie),
@@ -124,6 +130,50 @@ private fun QuarkBoxRootApp() {
     var currentTab by rememberSaveable { mutableStateOf(AppTab.LIBRARY) }
     var selectedDetailId by rememberSaveable { mutableStateOf<String?>(null) }
     var showLoginDialog by remember { mutableStateOf(false) }
+
+    // GitHub Release Auto-Update state
+    var checkingUpdate by remember { mutableStateOf(false) }
+    var updateInfo by remember { mutableStateOf<AppUpdateInfo?>(null) }
+    var updateDownloading by remember { mutableStateOf(false) }
+    var updateProgress by remember { mutableStateOf<UpdateDownloadProgress?>(null) }
+    var updateError by remember { mutableStateOf("") }
+    var updateNeedPerm by remember { mutableStateOf(false) }
+    var downloadedApk by remember { mutableStateOf<File?>(null) }
+    var downloadJob by remember { mutableStateOf<Job?>(null) }
+
+    fun triggerCheckUpdate() {
+        if (checkingUpdate) return
+        checkingUpdate = true
+        scope.launch {
+            try {
+                val info = UpdateService.checkForUpdate()
+                if (info.hasUpdate) {
+                    updateError = ""
+                    updateProgress = null
+                    updateNeedPerm = false
+                    downloadedApk = null
+                    updateInfo = info
+                } else {
+                    snackbarHostState.showSnackbar("当前已是最新版本 (v${BuildConfig.VERSION_NAME})")
+                }
+            } catch (e: Exception) {
+                snackbarHostState.showSnackbar("检查更新失败：${e.message ?: "请检查网络或代理"}")
+            } finally {
+                checkingUpdate = false
+            }
+        }
+    }
+
+    fun installApkIfPermitted(apk: File) {
+        if (!UpdateService.canInstallPackages(context)) {
+            updateNeedPerm = true
+            UpdateService.openInstallPermissionSettings(context)
+        } else {
+            updateNeedPerm = false
+            runCatching { UpdateService.launchApkInstaller(context, apk) }
+                .onFailure { updateError = "无法调起系统安装器：${it.message}" }
+        }
+    }
 
     // Silently refresh account info on app launch if already logged in
     LaunchedEffect(loggedIn) {
@@ -317,7 +367,9 @@ private fun QuarkBoxRootApp() {
                                     onClearLibrary = {
                                         store.clearLibrary()
                                         scope.launch { snackbarHostState.showSnackbar("已清空本地片库") }
-                                    }
+                                    },
+                                    checkingUpdate = checkingUpdate,
+                                    onCheckUpdate = { triggerCheckUpdate() }
                                 )
                             }
                         }
@@ -336,6 +388,52 @@ private fun QuarkBoxRootApp() {
                     scope.launch {
                         snackbarHostState.showSnackbar("夸克网盘已连接！可前往「网盘」勾选影视文件夹或直接同步")
                     }
+                }
+            )
+        }
+
+        val activeUpdate = updateInfo
+        if (activeUpdate != null) {
+            AppUpdateDialog(
+                info = activeUpdate,
+                downloading = updateDownloading,
+                progress = updateProgress,
+                errorMsg = updateError,
+                needInstallPermission = updateNeedPerm,
+                downloadedReady = downloadedApk != null,
+                onStartDownload = {
+                    if (updateDownloading) return@AppUpdateDialog
+                    updateDownloading = true
+                    updateError = ""
+                    updateNeedPerm = false
+                    downloadJob = scope.launch {
+                        try {
+                            val apk = UpdateService.downloadAndVerifyApk(context, activeUpdate) { prog ->
+                                updateProgress = prog
+                            }
+                            downloadedApk = apk
+                            updateDownloading = false
+                            installApkIfPermitted(apk)
+                        } catch (e: Exception) {
+                            updateDownloading = false
+                            updateError = e.message ?: "下载失败"
+                        }
+                    }
+                },
+                onInstallDownloaded = {
+                    downloadedApk?.let { installApkIfPermitted(it) }
+                },
+                onOpenPermissionSettings = {
+                    UpdateService.openInstallPermissionSettings(context)
+                },
+                onOpenReleasePage = {
+                    UpdateService.openReleasePage(context, activeUpdate.htmlUrl)
+                },
+                onDismiss = {
+                    downloadJob?.cancel()
+                    downloadJob = null
+                    updateDownloading = false
+                    updateInfo = null
                 }
             )
         }

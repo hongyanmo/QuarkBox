@@ -1490,7 +1490,8 @@ namespace QuarkBoxNative
             Action onScanAll,
             Action onCancelScan,
             Action onEnrich,
-            Action onClearLibrary)
+            Action onClearLibrary,
+            Action onCheckUpdate)
         {
             var root = new StackPanel { MaxWidth = 980, Margin = new Thickness(44, 96, 44, 60) };
             root.Children.Add(new TextBlock { Text = "设置", FontSize = 30, FontWeight = FontWeights.ExtraBold, Foreground = CinemaTheme.TextBrush });
@@ -1752,9 +1753,46 @@ namespace QuarkBoxNative
 
             root.Children.Add(scanCard);
 
+            /* ---- Card 4: Software Version & Auto Update ---- */
+            var updCard = MakeSettingsCard("refresh", "软件版本与更新", null, null);
+            updCard.Margin = new Thickness(0, 18, 0, 0);
+            var updStack = (StackPanel)updCard.Child;
+
+            var updRow = new Grid();
+            updRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            updRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var updInfo = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            updInfo.Children.Add(new TextBlock
+            {
+                Text = "QuarkBox Native v" + UpdateService.CurrentVersion + "（Windows x64 原生版）",
+                FontSize = 14.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = CinemaTheme.TextBrush
+            });
+            updInfo.Children.Add(new TextBlock
+            {
+                Text = "从 GitHub Releases 自动检查最新版本，确认后一键下载校验并保留片库数据升级。",
+                FontSize = 12.5,
+                Foreground = CinemaTheme.MutedBrush,
+                Margin = new Thickness(0, 4, 16, 0),
+                TextWrapping = TextWrapping.Wrap
+            });
+            Grid.SetColumn(updInfo, 0);
+            updRow.Children.Add(updInfo);
+
+            var checkUpdBtn = CinemaTheme.CreateIvoryButton("检查更新", "refresh", 38, 13.5);
+            checkUpdBtn.VerticalAlignment = VerticalAlignment.Center;
+            checkUpdBtn.Click += delegate { if (onCheckUpdate != null) onCheckUpdate(); };
+            Grid.SetColumn(checkUpdBtn, 1);
+            updRow.Children.Add(checkUpdBtn);
+
+            updStack.Children.Add(updRow);
+            root.Children.Add(updCard);
+
             root.Children.Add(new TextBlock
             {
-                Text = "QuarkBox Native v2.0 · 原生 Windows 桌面影院（WPF + libmpv 硬件解码）· 数据仅存本机",
+                Text = "QuarkBox Native v" + UpdateService.CurrentVersion + " · 原生 Windows 桌面影院（WPF + libmpv 硬件解码）· 数据仅存本机",
                 FontSize = 12,
                 Foreground = CinemaTheme.Muted2Brush,
                 HorizontalAlignment = HorizontalAlignment.Center,

@@ -19,9 +19,9 @@
 ### 1. 100% 纯原生架构（三端无浏览器、无 Electron、无 Node 后台）
 | 平台 | 技术栈 | 视频解码引擎 | 当前版本 |
 |---|---|---|---|
-| **Windows (x64)** | C# WPF (DirectX) | 原生 `libmpv-2.dll`（D3D11 硬件解码 + `libass`） | `v2.2.0` |
-| **macOS (Apple Silicon M1–M4)** | SwiftUI + AppKit + C Bridge | 原生 `libmpv.2.dylib`（VideoToolbox 硬件解码 + `libass`） | `v2.2.0` |
-| **Android (手机 / 折叠屏 / 平板)** | Kotlin + Jetpack Compose | Media3 (ExoPlayer) + OkHttp HLS + 自适应双栏/平板布局 | `v3.2.0` |
+| **Windows (x64)** | C# WPF (DirectX) | 原生 `libmpv-2.dll`（D3D11 硬件解码 + `libass`） | `v2.3.0` |
+| **macOS (Apple Silicon M1–M4)** | SwiftUI + AppKit + C Bridge | 原生 `libmpv.2.dylib`（VideoToolbox 硬件解码 + `libass`） | `v2.3.0` |
+| **Android (手机 / 折叠屏 / 平板)** | Kotlin + Jetpack Compose | Media3 (ExoPlayer) + OkHttp HLS + 自适应双栏/平板布局 | `v3.3.0` |
 
 ### 2. 智能影视意图识别与海报精准匹配引擎（v3）
 针对网盘资源命名杂乱、防和谐替换字、多版别嵌套等痛点，内置三端算法完全一致的 v3 识别引擎：
@@ -38,6 +38,7 @@
   - 支持切换内嵌多语言字幕轨、加载本地字幕，实时调节字号、描边与时间轴偏移；
   - Android 端支持实时双语字幕渲染，彻底杜绝双层重复字幕。
 - **多设备自适应与断点续播**：手机竖屏/横屏、折叠屏与平板自适应排版，自动记录观看进度与剧集连播。
+- **内置 GitHub Release 一键检查更新**：三端设置页均内置「检查更新」按钮，自动对接本仓库 Releases，发现新版本后弹窗展示更新日志并询问是否升级，确认后自动下载、SHA-256 校验并无损保留个人片库数据完成更新。
 
 ### 4. 隐私与账号安全
 - **零中转服务器**：全部请求由本机客户端直连夸克官方接口，所有 Cookie、片库索引、海报缓存、观看进度均**仅存储在本地设备**。
@@ -79,7 +80,7 @@ QuarkBox/
    ```bash
    node scripts/build-native.cjs
    ```
-3. 构建产物位于 `release/QuarkBox-Native/QuarkBox.exe` 与纯净分发包 `release/QuarkBox-2.2.0-win-x64-native.zip`。
+3. 构建产物位于 `release/QuarkBox-Native/QuarkBox.exe` 与纯净分发包 `release/QuarkBox-2.3.0-win-x64-native.zip`。
 
 ### macOS（Apple Silicon M1–M4）
 在 Mac 上安装 Xcode Command Line Tools 与 Homebrew 后，直接双击 `macos/一键编译打包 QuarkBox.command`，或在终端运行：
@@ -88,7 +89,7 @@ cd macos
 chmod +x build-macos.sh
 ./build-macos.sh
 ```
-脚本会自动编译 `arm64` 原生二进制、递归打包 `libmpv.2.dylib` 及依赖库并完成本地 `codesign`，输出 `macos/dist/QuarkBox.app` 与 `macos/dist/QuarkBox-2.2.0-mac-arm64.dmg`。
+脚本会自动编译 `arm64` 原生二进制、递归打包 `libmpv.2.dylib` 及依赖库并完成本地 `codesign`，输出 `macos/dist/QuarkBox.app` 与 `macos/dist/QuarkBox-2.3.0-mac-arm64.dmg`。
 
 ### Android（手机 / 平板，免 Root）
 需要 JDK 17+、Android SDK (API 35) 与 Gradle 8.10+（或直接用 Android Studio 打开 `android-native/`）：

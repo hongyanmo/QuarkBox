@@ -411,3 +411,145 @@ struct SearchOverlayView: View {
         .onAppear { focused = true }
     }
 }
+
+struct UpdatePromptSheet: View {
+    @EnvironmentObject var app: AppState
+    let info: AppUpdateInfo
+
+    @State private var updating = false
+    @State private var stageText = ""
+    @State private var fraction: Double = 0
+    @State private var bytesReceived: Int64 = 0
+    @State private var totalBytes: Int64 = 0
+    @State private var errorMsg = ""
+    @State private var updateTask: Task<Void, Never>?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Text("发现新版本，是否更新？")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundColor(CinemaTheme.ivory)
+                Text("v\(info.currentVersion) → v\(info.latestVersion)")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(CinemaTheme.amber)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3)
+                    .background(CinemaTheme.amber.opacity(0.16))
+                    .clipShape(Capsule())
+                Spacer()
+            }
+
+            Text(info.assetSize > 0
+                 ? "\(info.releaseName) · 更新包 \(JsonHelper.formatBytes(info.assetSize))"
+                 : info.releaseName)
+                .font(.system(size: 12.5))
+                .foregroundColor(CinemaTheme.muted)
+
+            ScrollView(.vertical, showsIndicators: true) {
+                Text(info.releaseNotes.isEmpty ? "本次更新包含功能升级与问题修复，建议更新至最新版本。" : info.releaseNotes)
+                    .font(.system(size: 12.5))
+                    .foregroundColor(CinemaTheme.text)
+                    .lineSpacing(3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+            }
+            .frame(height: 190)
+            .background(CinemaTheme.bg)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(CinemaTheme.line, lineWidth: 1))
+
+            if updating {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(totalBytes > 0
+                             ? "\(stageText) (\(JsonHelper.formatBytes(bytesReceived)) / \(JsonHelper.formatBytes(totalBytes)))"
+                             : stageText)
+                            .font(.system(size: 12))
+                            .foregroundColor(CinemaTheme.ivory)
+                            .lineLimit(1)
+                        Spacer()
+                        Text("\(Int((fraction * 100).rounded()))%")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(CinemaTheme.amber)
+                    }
+                    ProgressView(value: min(1.0, max(0.0, fraction)))
+                        .tint(CinemaTheme.amber)
+                }
+            }
+
+            if !errorMsg.isEmpty {
+                Text(errorMsg)
+                    .font(.system(size: 12))
+                    .foregroundColor(CinemaTheme.danger)
+            }
+
+            HStack {
+                Button("前往发布页") {
+                    if let url = URL(string: info.htmlUrl) {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                .buttonStyle(GlassPillButtonStyle(compact: true))
+                .disabled(updating)
+
+                Spacer()
+
+                Button(updating ? "取消下载" : "暂不更新") {
+                    updateTask?.cancel()
+                    updateTask = nil
+                    updating = false
+                    app.availableUpdate = nil
+                }
+                .buttonStyle(GlassPillButtonStyle(compact: true))
+
+                Button(updating ? "更新中…" : "立即更新") {
+                    startUpdate()
+                }
+                .buttonStyle(PrimaryAmberButtonStyle(compact: true))
+                .disabled(updating)
+            }
+        }
+        .padding(24)
+        .frame(width: 540)
+        .background(CinemaTheme.surface)
+    }
+
+    private func startUpdate() {
+        updating = true
+        errorMsg = ""
+        stageText = "正在连接 GitHub…"
+        fraction = 0
+        updateTask = Task {
+            do {
+                let shouldTerminate = try await UpdateService.downloadAndApply(info) { prog in
+                    Task { @MainActor in
+                        self.stageText = prog.stage
+                        self.bytesReceived = prog.bytesReceived
+                        self.totalBytes = prog.totalBytes
+                        self.fraction = prog.fraction
+                    }
+                }
+                await MainActor.run {
+                    self.updating = false
+                    self.app.availableUpdate = nil
+                    if shouldTerminate {
+                        NSApp.terminate(nil)
+                    } else {
+                        self.app.showToast("新版本已就绪，请使用打开的新版 QuarkBox.app")
+                    }
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    self.updating = false
+                    self.errorMsg = "已取消更新下载"
+                }
+            } catch {
+                await MainActor.run {
+                    self.updating = false
+                    self.errorMsg = "更新失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+}

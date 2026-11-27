@@ -182,15 +182,32 @@ struct SettingsView: View {
                     }
                 }
 
-                // Native Engine Info Card
-                sectionCard(title: "关于 QuarkBox macOS 原生版") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("QuarkBox 2.0.0 · Apple Silicon 原生架构（SwiftUI + AppKit + libmpv VideoToolbox）")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundColor(CinemaTheme.ivory)
-                        Text("数据目录：\(app.store.dataDir.path)（兼容 Windows 原生版 config.json / library.json / progress.json）")
-                            .font(.system(size: 12))
-                            .foregroundColor(CinemaTheme.muted)
+                // Native Engine & Auto-Update Info Card
+                sectionCard(title: "软件版本与更新") {
+                    HStack(alignment: .center, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("QuarkBox v\(UpdateService.currentVersion) · Apple Silicon 原生架构（SwiftUI + AppKit + libmpv VideoToolbox）")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundColor(CinemaTheme.ivory)
+                            Text("从 GitHub Releases 自动检查最新版本，确认后一键下载校验并更新，保留全部片库与登录数据。")
+                                .font(.system(size: 12.5))
+                                .foregroundColor(CinemaTheme.muted)
+                            Text("数据目录：\(app.store.dataDir.path)")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(CinemaTheme.muted2)
+                        }
+                        Spacer()
+                        Button {
+                            app.checkForUpdate()
+                        } label: {
+                            if app.checkingUpdate {
+                                Label("检查中…", systemImage: "hourglass")
+                            } else {
+                                Label("检查更新", systemImage: "arrow.down.circle")
+                            }
+                        }
+                        .buttonStyle(PrimaryAmberButtonStyle(compact: true))
+                        .disabled(app.checkingUpdate)
                     }
                 }
             }

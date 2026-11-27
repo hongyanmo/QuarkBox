@@ -38,6 +38,11 @@ struct QuarkBoxApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1360, height: 860)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("检查更新…") {
+                    app.checkForUpdate()
+                }
+            }
             CommandGroup(after: .textEditing) {
                 Button("搜索片库") {
                     if app.isLoggedIn && app.playingSession == nil {
@@ -113,6 +118,9 @@ struct RootShellView: View {
         }
         .sheet(item: $app.rematchTarget) { target in
             RematchSheet(target: target).environmentObject(app)
+        }
+        .sheet(item: $app.availableUpdate) { info in
+            UpdatePromptSheet(info: info).environmentObject(app)
         }
     }
 

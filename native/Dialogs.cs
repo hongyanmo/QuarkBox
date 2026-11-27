@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -463,6 +465,217 @@ namespace QuarkBoxNative
             win.Loaded += delegate { doSearch(); };
             win.ShowDialog();
             return picked;
+        }
+
+        /// <summary>
+        /// Shows the GitHub Release update prompt dialog. Returns true if an update was downloaded,
+        /// staged, and the updater script has been launched (caller should immediately shutdown app).
+        /// </summary>
+        public static bool ShowUpdateDialog(Window owner, UpdateInfo info, AppStore store)
+        {
+            bool updateStarted = false;
+            CancellationTokenSource cts = null;
+            bool downloading = false;
+
+            var win = CreateBaseDialog(owner, "发现新版本", 560, 470);
+
+            var root = new Grid { Margin = new Thickness(24) };
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            // Header
+            var head = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 10) };
+            head.Children.Add(new TextBlock
+            {
+                Text = "发现新版本，是否更新？",
+                FontSize = 19,
+                FontWeight = FontWeights.Bold,
+                Foreground = CinemaTheme.TextBrush,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            head.Children.Add(new Border
+            {
+                CornerRadius = new CornerRadius(999),
+                Background = CinemaTheme.AccentSoftBrush,
+                BorderBrush = CinemaTheme.AccentBorderBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 3, 10, 3),
+                Margin = new Thickness(12, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = "v" + info.CurrentVersion + "  →  v" + info.LatestVersion,
+                    FontSize = 12,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = CinemaTheme.Accent2Brush
+                }
+            });
+            Grid.SetRow(head, 0);
+            root.Children.Add(head);
+
+            string subText = string.IsNullOrEmpty(info.ReleaseName) ? ("GitHub Release " + info.TagName) : info.ReleaseName;
+            if (info.AssetSize > 0) subText += " · 安装包 " + JsonHelper.FormatBytes(info.AssetSize);
+            var sub = new TextBlock
+            {
+                Text = subText,
+                FontSize = 12.5,
+                Foreground = CinemaTheme.MutedBrush,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+            Grid.SetRow(sub, 1);
+            root.Children.Add(sub);
+
+            // Release Notes
+            var notesBox = new TextBlock
+            {
+                Text = string.IsNullOrWhiteSpace(info.ReleaseNotes) ? "本次更新包含功能优化与问题修复，建议升级到最新版本。" : info.ReleaseNotes.Trim(),
+                FontSize = 13,
+                LineHeight = 20,
+                Foreground = CinemaTheme.TextBrush,
+                TextWrapping = TextWrapping.Wrap
+            };
+            var notesBorder = new Border
+            {
+                CornerRadius = new CornerRadius(12),
+                Background = CinemaTheme.BgBrush,
+                BorderBrush = CinemaTheme.LineBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(14),
+                Child = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = notesBox }
+            };
+            Grid.SetRow(notesBorder, 2);
+            root.Children.Add(notesBorder);
+
+            // Download progress area (collapsed until user clicks update)
+            var progPanel = new StackPanel { Margin = new Thickness(0, 14, 0, 0), Visibility = Visibility.Collapsed };
+            var progRow = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+            var progStage = new TextBlock { Text = "准备下载…", FontSize = 12.5, Foreground = CinemaTheme.TextBrush, TextTrimming = TextTrimming.CharacterEllipsis };
+            var progPctText = new TextBlock { Text = "0%", FontSize = 12.5, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.Accent2Brush, HorizontalAlignment = HorizontalAlignment.Right };
+            progRow.Children.Add(progStage);
+            progRow.Children.Add(progPctText);
+            progPanel.Children.Add(progRow);
+
+            var progBg = new Border { Height = 6, CornerRadius = new CornerRadius(3), Background = new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)), ClipToBounds = true };
+            var progFg = new Border { Height = 6, Width = 0, CornerRadius = new CornerRadius(3), Background = CinemaTheme.AccentBrush, HorizontalAlignment = HorizontalAlignment.Left };
+            progBg.Child = progFg;
+            progPanel.Children.Add(progBg);
+
+            var errText = new TextBlock { Text = "", FontSize = 12, Foreground = CinemaTheme.DangerBrush, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0), Visibility = Visibility.Collapsed };
+            progPanel.Children.Add(errText);
+
+            Grid.SetRow(progPanel, 3);
+            root.Children.Add(progPanel);
+
+            // Footer Buttons
+            var foot = new Grid { Margin = new Thickness(0, 16, 0, 0) };
+            var webBtn = CinemaTheme.CreateGlassButton("前往发布页", null, 38, 12.5);
+            webBtn.HorizontalAlignment = HorizontalAlignment.Left;
+            webBtn.Click += delegate
+            {
+                try { Process.Start(new ProcessStartInfo(info.HtmlUrl) { UseShellExecute = true }); } catch { }
+            };
+            foot.Children.Add(webBtn);
+
+            var rightBtns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            var cancelBtn = CinemaTheme.CreateGlassButton("暂不更新", null, 38, 13);
+            var updateBtn = CinemaTheme.CreateIvoryButton("立即更新", "refresh", 38, 13.5);
+            updateBtn.Margin = new Thickness(10, 0, 0, 0);
+
+            cancelBtn.Click += delegate
+            {
+                if (downloading && cts != null)
+                {
+                    cts.Cancel();
+                    return;
+                }
+                win.Close();
+            };
+
+            updateBtn.Click += async delegate
+            {
+                if (downloading) return;
+                if (string.IsNullOrEmpty(info.AssetUrl))
+                {
+                    try { Process.Start(new ProcessStartInfo(info.HtmlUrl) { UseShellExecute = true }); } catch { }
+                    return;
+                }
+
+                downloading = true;
+                updateBtn.IsEnabled = false;
+                webBtn.IsEnabled = false;
+                ((TextBlock)((StackPanel)cancelBtn.Content).Children[0]).Text = "取消下载";
+                progPanel.Visibility = Visibility.Visible;
+                errText.Visibility = Visibility.Collapsed;
+                progFg.Width = 0;
+                progPctText.Text = "0%";
+                progStage.Text = "正在连接 GitHub 下载最新版本…";
+
+                cts = new CancellationTokenSource();
+                var progress = new Progress<UpdateProgress>(delegate(UpdateProgress p)
+                {
+                    progStage.Text = p.Stage;
+                    if (p.TotalBytes > 0)
+                        progStage.Text = p.Stage + " (" + JsonHelper.FormatBytes(p.BytesReceived) + " / " + JsonHelper.FormatBytes(p.TotalBytes) + ")";
+                    progPctText.Text = Math.Round(p.Percent).ToString("0") + "%";
+                    double w = progBg.ActualWidth;
+                    if (w > 0) progFg.Width = Math.Max(4, w * Math.Min(100.0, Math.Max(0.0, p.Percent)) / 100.0);
+                });
+
+                try
+                {
+                    string stagedDir = await UpdateService.DownloadAndStageAsync(info, progress, cts.Token);
+                    progStage.Text = "下载与校验完成，正在自动安装并重启 QuarkBox…";
+                    progPctText.Text = "100%";
+                    if (progBg.ActualWidth > 0) progFg.Width = progBg.ActualWidth;
+                    UpdateService.ApplyStagedUpdateAndRestart(stagedDir);
+                    updateStarted = true;
+                    win.Close();
+                }
+                catch (OperationCanceledException)
+                {
+                    errText.Text = "已取消更新下载。";
+                    errText.Visibility = Visibility.Visible;
+                }
+                catch (Exception ex)
+                {
+                    if (store != null) store.Log("AutoUpdate error: " + ex);
+                    errText.Text = "更新失败：" + ex.Message;
+                    errText.Visibility = Visibility.Visible;
+                }
+                finally
+                {
+                    downloading = false;
+                    if (!updateStarted)
+                    {
+                        updateBtn.IsEnabled = true;
+                        webBtn.IsEnabled = true;
+                        ((TextBlock)((StackPanel)cancelBtn.Content).Children[0]).Text = "暂不更新";
+                    }
+                    if (cts != null) { cts.Dispose(); cts = null; }
+                }
+            };
+
+            win.Closing += delegate
+            {
+                if (downloading && cts != null)
+                {
+                    try { cts.Cancel(); } catch { }
+                }
+            };
+
+            rightBtns.Children.Add(cancelBtn);
+            rightBtns.Children.Add(updateBtn);
+            foot.Children.Add(rightBtns);
+            Grid.SetRow(foot, 4);
+            root.Children.Add(foot);
+
+            win.Content = root;
+            win.ShowDialog();
+            return updateStarted;
         }
     }
 }
