@@ -1,0 +1,386 @@
+package com.quarkbox.app.data
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+class LibraryScanner(
+    private val store: AppStore,
+    private val quark: QuarkClient,
+    private val metadata: MetadataService
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var scanJob: Job? = null
+
+    private val _state = MutableStateFlow(ScanProgressState())
+    val stateFlow: StateFlow<ScanProgressState> = _state.asStateFlow()
+
+    val isRunning: Boolean get() = _state.value.running
+
+    fun cancel() {
+        scanJob?.cancel()
+    }
+
+    fun startScan(roots: List<ScanRoot>? = null, forceRevalidateMeta: Boolean = false) {
+        if (isRunning) return
+        val useRoots = when {
+            !roots.isNullOrEmpty() -> roots
+            store.config.scanRoots.isNotEmpty() -> store.config.scanRoots
+            else -> listOf(ScanRoot("0", "全部文件", "/"))
+        }
+
+        scanJob = scope.launch {
+            _state.value = ScanProgressState(
+                running = true,
+                phase = "scanning",
+                message = "正在连接夸克网盘…"
+            )
+            try {
+                val videos = ArrayList<QuarkFileEntry>()
+                val subs = ArrayList<QuarkFileEntry>()
+                val visited = HashSet<String>()
+
+                for (root in useRoots) {
+                    val prefix = if (root.path == "/") "" else root.path.trimEnd('/')
+                    walkDir(root.fid, prefix, visited, videos, subs)
+                }
+
+                _state.value = _state.value.copy(
+                    phase = "parsing",
+                    message = "正在进行影视意图识别与智能归类…"
+                )
+
+                val rootName = if (useRoots.size == 1) useRoots.first().name else "多个目录"
+                val grouping = MediaParser.groupMedia(
+                    videos = videos,
+                    subs = subs,
+                    rootName = rootName,
+                    smartIntentFilter = store.config.smartIntentFilter
+                )
+                val grouped = grouping.items
+                val noiseCount = grouping.filteredNoiseCount
+
+                // Self-healing metadata preservation: ONLY reuse cached metadata if it passes strict
+                // lexical consistency check (automatically purges old bogus phantom matches!).
+                val oldByKey = store.library.associateBy { it.key.lowercase() }
+                val merged = grouped.map { item ->
+                    val prev = if (forceRevalidateMeta) null else oldByKey[item.key.lowercase()]
+                    val prevMeta = prev?.meta
+                    if (prev != null && prevMeta != null && metadata.isMetaConsistentWithLocal(item, prevMeta)) {
+                        val distinctSeasons = item.files.mapNotNull { it.season }.distinct().size
+                        val cleanMetaTitle = if (item.isTv && distinctSeasons >= 2) {
+                            Regex("""[\s·:：\-]*(?:第\s*(?:\d{1,2}|[一二三四五六七八九十]+)\s*季|Season\s*\d{1,2})$""", RegexOption.IGNORE_CASE)
+                                .replace(prevMeta.title.trim(), "").ifBlank { prevMeta.title }
+                        } else prevMeta.title
+                        item.copy(
+                            title = cleanMetaTitle.ifBlank { item.title },
+                            category = prev.category.ifBlank { item.category },
+                            year = prevMeta.year ?: item.year,
+                            coverLocal = prev.coverLocal,
+                            coverRemote = prev.coverRemote,
+                            meta = prevMeta
+                        )
+                    } else item
+                }.toMutableList()
+
+                store.setLibrary(merged)
+                store.updateConfig { it.copy(lastScanAt = System.currentTimeMillis()) }
+
+                _state.value = _state.value.copy(
+                    itemsTotal = merged.size,
+                    filteredNoiseCount = noiseCount
+                )
+
+                if (store.config.autoMatch) {
+                    val indices = merged.indices.filter { idx ->
+                        val it = merged[idx]
+                        it.meta == null || !store.hasLocalCover(it)
+                    }
+                    if (indices.isNotEmpty()) {
+                        _state.value = _state.value.copy(
+                            phase = "metadata",
+                            metadataTotal = indices.size,
+                            metadataDone = 0
+                        )
+                        indices.forEachIndexed { pos, idx ->
+                            val current = merged[idx]
+                            _state.value = _state.value.copy(
+                                message = "正在精准匹配海报 (${pos + 1}/${indices.size})：${current.title}",
+                                metadataDone = pos
+                            )
+                            val updated = runCatching { metadata.matchAndApply(current) }.getOrNull()
+                            if (updated != null) {
+                                merged[idx] = updated
+                                store.setLibrary(merged.toList())
+                            }
+                            _state.value = _state.value.copy(metadataDone = pos + 1)
+                        }
+                    }
+                }
+
+                // Post-metadata smart deduplication: merge same movie/TV saved across messy duplicate folders!
+                val deduped = mergeDuplicateItemsByMetadata(merged)
+                if (deduped.size != merged.size) {
+                    store.setLibrary(deduped)
+                }
+
+                val summary = if (noiseCount > 0) {
+                    "已智能归类 ${deduped.size} 部影视（自动过滤 $noiseCount 个花絮/非影视/碎片文件）"
+                } else {
+                    "已智能归类 ${deduped.size} 部影视作品"
+                }
+
+                _state.value = ScanProgressState(
+                    running = false,
+                    phase = "done",
+                    itemsTotal = deduped.size,
+                    filesFound = videos.size,
+                    filteredNoiseCount = noiseCount,
+                    message = summary
+                )
+            } catch (_: CancellationException) {
+                _state.value = ScanProgressState(
+                    running = false,
+                    phase = "cancelled",
+                    message = "已取消扫描"
+                )
+            } catch (e: Exception) {
+                _state.value = ScanProgressState(
+                    running = false,
+                    phase = "error",
+                    error = e.message ?: "未知错误",
+                    message = "扫描失败：${e.message ?: "请检查网络或重新登录"}"
+                )
+            }
+        }
+    }
+
+    /**
+     * Post-metadata unification:
+     *  1. Absorbs unmatched Quark-masked sibling seasons (e.g. `是II相` S1 1986 -> matched `是，首相` S2 1987).
+     *  2. Merges items sharing the exact same Douban/Maoyan ID OR multi-season TV items sharing the exact same
+     *     base series title across disjoint seasons (e.g. `是，首相 第一季` + `是，首相 第二季`), upgrading to
+     *     the richer Douban metadata and deduplicating multi-edition episode copies.
+     */
+    private fun mergeDuplicateItemsByMetadata(items: List<MediaItem>): List<MediaItem> {
+        val working = items.toMutableList()
+        val absorbed = HashSet<Int>()
+
+        // Pass 1: Sibling obfuscated mask unification
+        for (i in working.indices) {
+            val unmatched = working[i]
+            if (unmatched.meta != null) continue
+            val raw = unmatched.rawTitle.ifBlank { unmatched.title }
+            for (j in working.indices) {
+                if (i == j || j in absorbed) continue
+                val target = working[j]
+                val tMeta = target.meta ?: continue
+                if (target.kind != unmatched.kind || tMeta.title.isBlank()) continue
+                if (!metadata.matchesWildcardMask(raw, tMeta.title)) continue
+                if (unmatched.year != null && target.year != null && kotlin.math.abs(unmatched.year - target.year) > 6) continue
+                if (unmatched.isTv && hasSeasonOverlap(target, unmatched)) continue
+                working[j] = mergeItems(target, unmatched)
+                absorbed.add(i)
+                break
+            }
+        }
+
+        // Pass 2: Merge by DoubanId OR multi-season base TV title
+        val byMetaKey = LinkedHashMap<String, Int>()
+        val byTvBaseTitle = LinkedHashMap<String, Int>()
+        val out = ArrayList<MediaItem>()
+
+        for (i in working.indices) {
+            if (i in absorbed) continue
+            val it = working[i]
+            val mid = it.meta?.doubanId.orEmpty()
+            if (mid.isBlank()) {
+                out.add(it)
+                continue
+            }
+            val mk = "${it.kind}:$mid"
+            val existingIdx = byMetaKey[mk]
+            if (existingIdx != null) {
+                out[existingIdx] = mergeItems(out[existingIdx], it)
+                continue
+            }
+            if (it.isTv && !it.meta?.title.isNullOrBlank()) {
+                val baseSeries = MediaParser.normalizeKey(metadata.stripSeasonSuffix(it.meta!!.title))
+                val tvIdx = if (baseSeries.length >= 2) byTvBaseTitle[baseSeries] else null
+                if (tvIdx != null && !hasSeasonOverlap(out[tvIdx], it) &&
+                    (out[tvIdx].year == null || it.year == null || kotlin.math.abs(out[tvIdx].year!! - it.year!!) <= 8)
+                ) {
+                    out[tvIdx] = mergeItems(out[tvIdx], it)
+                    byMetaKey[mk] = tvIdx
+                    continue
+                }
+                if (baseSeries.length >= 2 && baseSeries !in byTvBaseTitle) {
+                    byTvBaseTitle[baseSeries] = out.size
+                }
+            }
+            byMetaKey[mk] = out.size
+            out.add(it)
+        }
+        return out
+    }
+
+    private fun hasSeasonOverlap(a: MediaItem, b: MediaItem): Boolean {
+        val sa = a.files.mapNotNull { it.season }.toHashSet()
+        return b.files.any { it.season != null && it.season in sa }
+    }
+
+    private fun mergeItems(target: MediaItem, src: MediaItem): MediaItem {
+        val preferSrcMeta = src.meta != null && (
+            target.meta == null ||
+                (src.meta.source == "douban" && target.meta.source != "douban") ||
+                (src.meta.detailLoaded && !target.meta.detailLoaded)
+            )
+        val bestMeta = if (preferSrcMeta) src.meta else target.meta
+        val bestCoverLocal = if (preferSrcMeta && src.coverLocal.isNotBlank()) src.coverLocal else target.coverLocal
+        val bestCoverRemote = if (preferSrcMeta && src.coverRemote.isNotBlank()) src.coverRemote else target.coverRemote
+
+        val combinedFiles = (target.files + src.files)
+            .distinctBy { it.fid }
+            .let { list ->
+                if (target.isTv) {
+                    MediaParser.deduplicateTvEpisodes(list)
+                        .sortedWith(compareBy<MediaFile>({ it.season ?: 1 }, { it.episode ?: 0 }, { it.name.lowercase() }))
+                } else {
+                    list.sortedByDescending { it.size }
+                }
+            }
+        val combinedSubs = (target.subtitles + src.subtitles).distinctBy { it.fid }
+        val distinctSeasons = combinedFiles.mapNotNull { it.season }.distinct().size
+        val mergedTitle = if (target.isTv && distinctSeasons >= 2 && bestMeta != null && bestMeta.title.isNotBlank()) {
+            metadata.stripSeasonSuffix(bestMeta.title).ifBlank { target.title }
+        } else if (preferSrcMeta && bestMeta != null && bestMeta.title.isNotBlank()) {
+            bestMeta.title
+        } else {
+            target.title
+        }
+        val mergedYear = if (target.isTv) {
+            listOfNotNull(target.year, src.year).minOrNull() ?: target.year
+        } else {
+            bestMeta?.year ?: target.year
+        }
+        return target.copy(
+            title = mergedTitle,
+            year = mergedYear,
+            meta = bestMeta,
+            coverLocal = bestCoverLocal,
+            coverRemote = bestCoverRemote,
+            files = combinedFiles,
+            defaultFid = combinedFiles.firstOrNull()?.fid ?: target.defaultFid,
+            subtitles = combinedSubs,
+            defaultSubtitle = combinedSubs.firstOrNull()?.fid ?: target.defaultSubtitle
+        )
+    }
+
+    fun enrichMissingPosters() {
+        if (isRunning) return
+        val currentList = store.library.toMutableList()
+        val missingIndices = currentList.indices.filter { idx ->
+            val it = currentList[idx]
+            val meta = it.meta
+            meta == null || !metadata.isMetaConsistentWithLocal(it, meta) || !store.hasLocalCover(it)
+        }
+        if (missingIndices.isEmpty()) {
+            _state.value = ScanProgressState(
+                running = false,
+                phase = "done",
+                message = "全部影视海报已精准匹配"
+            )
+            return
+        }
+
+        scanJob = scope.launch {
+            _state.value = ScanProgressState(
+                running = true,
+                phase = "metadata",
+                metadataTotal = missingIndices.size,
+                metadataDone = 0,
+                message = "正在智能校验与补全海报…"
+            )
+            var matched = 0
+            try {
+                missingIndices.forEachIndexed { pos, idx ->
+                    val item = currentList[idx]
+                    val cleanItem = if (item.meta != null && !metadata.isMetaConsistentWithLocal(item, item.meta)) {
+                        item.copy(title = item.rawTitle.ifBlank { item.title }, meta = null, coverLocal = "", coverRemote = "")
+                    } else item
+                    currentList[idx] = cleanItem
+                    _state.value = _state.value.copy(
+                        message = "正在精准匹配 (${pos + 1}/${missingIndices.size})：${cleanItem.title}",
+                        metadataDone = pos
+                    )
+                    val updated = runCatching { metadata.matchAndApply(cleanItem) }.getOrNull()
+                    if (updated != null) {
+                        matched++
+                        currentList[idx] = updated
+                    }
+                    store.setLibrary(currentList.toList())
+                    _state.value = _state.value.copy(metadataDone = pos + 1)
+                }
+                val deduped = mergeDuplicateItemsByMetadata(currentList)
+                if (deduped.size != currentList.size) store.setLibrary(deduped)
+                _state.value = ScanProgressState(
+                    running = false,
+                    phase = "done",
+                    message = if (matched > 0) "已精准校验并补全 $matched 张高清海报" else "海报智能校验完成"
+                )
+            } catch (_: CancellationException) {
+                _state.value = ScanProgressState(running = false, phase = "cancelled", message = "已停止匹配")
+            } catch (e: Exception) {
+                _state.value = ScanProgressState(
+                    running = false,
+                    phase = "error",
+                    error = e.message.orEmpty(),
+                    message = "补全失败：${e.message}"
+                )
+            }
+        }
+    }
+
+    private suspend fun walkDir(
+        fid: String,
+        prefix: String,
+        visited: MutableSet<String>,
+        videos: MutableList<QuarkFileEntry>,
+        subs: MutableList<QuarkFileEntry>
+    ) {
+        if (!visited.add(fid)) return
+        val entries = try {
+            quark.listDir(fid)
+        } catch (e: QuarkAuthException) {
+            throw e
+        } catch (_: Exception) {
+            return
+        }
+
+        for (e in entries) {
+            val fullPath = "$prefix/${e.name}"
+            val withPath = e.copy(path = fullPath)
+            when {
+                e.isDir -> {
+                    _state.value = _state.value.copy(message = "正在扫描目录：${e.name}")
+                    walkDir(e.fid, fullPath, visited, videos, subs)
+                }
+                MediaParser.isVideo(e.name) -> {
+                    videos.add(withPath)
+                    if (videos.size == 1 || videos.size % 5 == 0) {
+                        _state.value = _state.value.copy(filesFound = videos.size)
+                    }
+                }
+                MediaParser.isSubtitle(e.name) -> {
+                    subs.add(withPath)
+                }
+            }
+        }
+    }
+}

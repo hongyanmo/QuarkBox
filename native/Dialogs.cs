@@ -1,0 +1,468 @@
+using System;
+using System.Collections.Generic;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+
+namespace QuarkBoxNative
+{
+    public static class Dialogs
+    {
+        private static Window CreateBaseDialog(Window owner, string title, double width, double height)
+        {
+            var win = new Window
+            {
+                Title = title,
+                Width = width,
+                Height = height,
+                Owner = owner,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                ResizeMode = ResizeMode.NoResize,
+                Background = CinemaTheme.SurfaceBrush,
+                Foreground = CinemaTheme.TextBrush,
+                FontFamily = CinemaTheme.UiFont
+            };
+            win.SourceInitialized += delegate { CinemaTheme.ApplyDarkTitleBar(win); };
+            return win;
+        }
+
+        public static bool ShowConfirm(Window owner, string title, string message, string confirmText = "确定", bool danger = false)
+        {
+            bool accepted = false;
+            var win = CreateBaseDialog(owner, title, 430, 220);
+
+            var root = new Grid { Margin = new Thickness(24) };
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            var t = new TextBlock { Text = title, FontSize = 18, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush, Margin = new Thickness(0, 0, 0, 10) };
+            Grid.SetRow(t, 0);
+            root.Children.Add(t);
+
+            var m = new TextBlock { Text = message, FontSize = 13.5, LineHeight = 21, Foreground = CinemaTheme.MutedBrush, TextWrapping = TextWrapping.Wrap };
+            Grid.SetRow(m, 1);
+            root.Children.Add(m);
+
+            var btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 16, 0, 0) };
+            var cancel = CinemaTheme.CreateGlassButton("取消", null, 36, 13);
+            cancel.Click += delegate { win.Close(); };
+            var ok = danger
+                ? CinemaTheme.CreateGlassButton(confirmText, null, 36, 13, true)
+                : CinemaTheme.CreateIvoryButton(confirmText, null, 36, 13);
+            ok.Margin = new Thickness(10, 0, 0, 0);
+            ok.Click += delegate { accepted = true; win.Close(); };
+            btns.Children.Add(cancel);
+            btns.Children.Add(ok);
+            Grid.SetRow(btns, 2);
+            root.Children.Add(btns);
+
+            win.Content = root;
+            win.ShowDialog();
+            return accepted;
+        }
+
+        public static string ShowCookieDialog(Window owner)
+        {
+            string result = null;
+            var win = CreateBaseDialog(owner, "使用 Cookie 登录", 560, 340);
+
+            var root = new Grid { Margin = new Thickness(24) };
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            var title = new TextBlock { Text = "使用 Cookie 登录夸克网盘", FontSize = 18, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush, Margin = new Thickness(0, 0, 0, 6) };
+            Grid.SetRow(title, 0);
+            root.Children.Add(title);
+
+            var desc = new TextBlock
+            {
+                Text = "在浏览器登录 pan.quark.cn，按 F12 复制请求头里的完整 Cookie（需包含 __puus），粘贴至下方：",
+                FontSize = 12.5,
+                Foreground = CinemaTheme.MutedBrush,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 14)
+            };
+            Grid.SetRow(desc, 1);
+            root.Children.Add(desc);
+
+            var tb = new TextBox
+            {
+                AcceptsReturn = true,
+                TextWrapping = TextWrapping.Wrap,
+                Background = CinemaTheme.BgBrush,
+                Foreground = CinemaTheme.TextBrush,
+                CaretBrush = CinemaTheme.AccentBrush,
+                BorderBrush = CinemaTheme.LineStrongBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12),
+                FontFamily = new FontFamily("Consolas, Microsoft YaHei UI"),
+                FontSize = 12.5,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+            };
+            Grid.SetRow(tb, 2);
+            root.Children.Add(tb);
+
+            var btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 16, 0, 0) };
+            var cancel = CinemaTheme.CreateGlassButton("取消", null, 38, 13.5);
+            cancel.Click += delegate { win.Close(); };
+            var ok = CinemaTheme.CreateIvoryButton("确认登录", null, 38, 13.5);
+            ok.Margin = new Thickness(10, 0, 0, 0);
+            ok.Click += delegate
+            {
+                if (!string.IsNullOrWhiteSpace(tb.Text))
+                {
+                    result = tb.Text.Trim();
+                    win.Close();
+                }
+            };
+            btns.Children.Add(cancel);
+            btns.Children.Add(ok);
+            Grid.SetRow(btns, 3);
+            root.Children.Add(btns);
+
+            win.Content = root;
+            win.ShowDialog();
+            return result;
+        }
+
+        public static ScanRoot ShowFolderPicker(Window owner, QuarkClient quark)
+        {
+            ScanRoot picked = null;
+            var win = CreateBaseDialog(owner, "选择夸克网盘影视目录", 600, 520);
+
+            var stack = new List<ScanRoot> { new ScanRoot { Fid = "0", Name = "全部文件", Path = "/" } };
+
+            var root = new Grid { Margin = new Thickness(24) };
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            var title = new TextBlock { Text = "选择要扫描的文件夹", FontSize = 18, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush };
+            Grid.SetRow(title, 0);
+            root.Children.Add(title);
+
+            var desc = new TextBlock { Text = "双击或点击进入子目录，选定后将递归扫描其中所有电影与剧集。", FontSize = 12.5, Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(0, 4, 0, 12) };
+            Grid.SetRow(desc, 1);
+            root.Children.Add(desc);
+
+            var crumbBar = new WrapPanel { Margin = new Thickness(0, 0, 0, 10) };
+            var crumbBorder = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = CinemaTheme.BgElevBrush,
+                BorderBrush = CinemaTheme.LineBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 6, 10, 6),
+                Margin = new Thickness(0, 0, 0, 12),
+                Child = crumbBar
+            };
+            Grid.SetRow(crumbBorder, 2);
+            root.Children.Add(crumbBorder);
+
+            var listPanel = new StackPanel();
+            var listBorder = new Border
+            {
+                CornerRadius = new CornerRadius(12),
+                Background = CinemaTheme.BgBrush,
+                BorderBrush = CinemaTheme.LineBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(6),
+                Child = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = listPanel }
+            };
+            Grid.SetRow(listBorder, 3);
+            root.Children.Add(listBorder);
+
+            Action loadDir = null;
+            loadDir = async delegate
+            {
+                crumbBar.Children.Clear();
+                for (int i = 0; i < stack.Count; i++)
+                {
+                    int idx = i;
+                    if (i > 0)
+                    {
+                        crumbBar.Children.Add(new TextBlock { Text = " / ", Foreground = CinemaTheme.Muted2Brush, VerticalAlignment = VerticalAlignment.Center });
+                    }
+                    bool isLast = i == stack.Count - 1;
+                    var cb = new Button
+                    {
+                        Content = new TextBlock
+                        {
+                            Text = stack[i].Name,
+                            FontSize = 13,
+                            FontWeight = isLast ? FontWeights.Bold : FontWeights.Normal,
+                            Foreground = isLast ? CinemaTheme.Accent2Brush : CinemaTheme.MutedBrush
+                        },
+                        Background = Brushes.Transparent,
+                        BorderThickness = new Thickness(0),
+                        Padding = new Thickness(5, 2, 5, 2),
+                        Cursor = Cursors.Hand,
+                        Template = CinemaTheme.RoundedButtonTemplate(6)
+                    };
+                    cb.Click += delegate
+                    {
+                        stack.RemoveRange(idx + 1, stack.Count - idx - 1);
+                        loadDir();
+                    };
+                    crumbBar.Children.Add(cb);
+                }
+
+                listPanel.Children.Clear();
+                listPanel.Children.Add(new TextBlock
+                {
+                    Text = "正在读取网盘目录…",
+                    FontSize = 13,
+                    Foreground = CinemaTheme.MutedBrush,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Margin = new Thickness(0, 48, 0, 0)
+                });
+
+                try
+                {
+                    var cur = stack[stack.Count - 1];
+                    var entries = await quark.ListDirAsync(cur.Fid);
+                    var dirs = entries.FindAll(delegate(QuarkFileEntry e) { return e.IsDir; });
+                    listPanel.Children.Clear();
+                    if (dirs.Count == 0)
+                    {
+                        listPanel.Children.Add(new TextBlock
+                        {
+                            Text = "当前目录没有子文件夹，可直接点击下方「选择当前目录」",
+                            FontSize = 13,
+                            Foreground = CinemaTheme.Muted2Brush,
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            Margin = new Thickness(0, 48, 0, 0)
+                        });
+                        return;
+                    }
+                    foreach (var d in dirs)
+                    {
+                        var ld = d;
+                        var rowGrid = new Grid();
+                        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                        var ic = CinemaTheme.MakeIcon("folder", 18, CinemaTheme.AccentBrush);
+                        ic.Margin = new Thickness(0, 0, 12, 0);
+                        Grid.SetColumn(ic, 0);
+                        rowGrid.Children.Add(ic);
+
+                        var nm = new TextBlock { Text = ld.Name, FontSize = 13.5, Foreground = CinemaTheme.TextBrush, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+                        Grid.SetColumn(nm, 1);
+                        rowGrid.Children.Add(nm);
+
+                        var go = CinemaTheme.MakeIcon("chevronRight", 15, CinemaTheme.Muted2Brush);
+                        Grid.SetColumn(go, 2);
+                        rowGrid.Children.Add(go);
+
+                        var btn = new Button
+                        {
+                            Content = rowGrid,
+                            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                            Background = Brushes.Transparent,
+                            BorderThickness = new Thickness(0),
+                            Padding = new Thickness(12, 10, 12, 10),
+                            Cursor = Cursors.Hand,
+                            Template = CinemaTheme.RoundedButtonTemplate(9)
+                        };
+                        btn.MouseEnter += delegate { btn.Background = CinemaTheme.GlassLightBrush; };
+                        btn.MouseLeave += delegate { btn.Background = Brushes.Transparent; };
+                        btn.Click += delegate
+                        {
+                            string basePath = cur.Path == "/" ? "" : cur.Path;
+                            stack.Add(new ScanRoot { Fid = ld.Fid, Name = ld.Name, Path = basePath + "/" + ld.Name });
+                            loadDir();
+                        };
+                        listPanel.Children.Add(btn);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    listPanel.Children.Clear();
+                    listPanel.Children.Add(new TextBlock
+                    {
+                        Text = "读取失败：" + ex.Message,
+                        FontSize = 13,
+                        Foreground = CinemaTheme.DangerBrush,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        Margin = new Thickness(16, 48, 16, 0),
+                        TextWrapping = TextWrapping.Wrap
+                    });
+                }
+            };
+
+            var foot = new Grid { Margin = new Thickness(0, 16, 0, 0) };
+            var scanAllBtn = CinemaTheme.CreateGlassButton("扫描整个网盘", "scan", 38, 13);
+            scanAllBtn.HorizontalAlignment = HorizontalAlignment.Left;
+            scanAllBtn.Click += delegate
+            {
+                picked = new ScanRoot { Fid = "0", Name = "全部文件", Path = "/" };
+                win.Close();
+            };
+            foot.Children.Add(scanAllBtn);
+
+            var rightBtns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            var cancelBtn = CinemaTheme.CreateGlassButton("取消", null, 38, 13);
+            cancelBtn.Click += delegate { win.Close(); };
+            var chooseBtn = CinemaTheme.CreateIvoryButton("选择当前目录", null, 38, 13);
+            chooseBtn.Margin = new Thickness(10, 0, 0, 0);
+            chooseBtn.Click += delegate
+            {
+                picked = stack[stack.Count - 1];
+                win.Close();
+            };
+            rightBtns.Children.Add(cancelBtn);
+            rightBtns.Children.Add(chooseBtn);
+            foot.Children.Add(rightBtns);
+            Grid.SetRow(foot, 4);
+            root.Children.Add(foot);
+
+            win.Content = root;
+            win.Loaded += delegate { loadDir(); };
+            win.ShowDialog();
+            return picked;
+        }
+
+        public static MetaSearchResult ShowRematchDialog(Window owner, MediaItem item, AppStore store, MetadataService meta)
+        {
+            MetaSearchResult picked = null;
+            var win = CreateBaseDialog(owner, "重新匹配海报与简介", 680, 560);
+
+            var root = new Grid { Margin = new Thickness(24) };
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            var title = new TextBlock { Text = "搜索并匹配影片信息", FontSize = 18, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush, Margin = new Thickness(0, 0, 0, 12) };
+            Grid.SetRow(title, 0);
+            root.Children.Add(title);
+
+            var searchRow = new Grid { Margin = new Thickness(0, 0, 0, 14) };
+            searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var input = new TextBox
+            {
+                Text = item.Title,
+                Height = 38,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Background = CinemaTheme.BgBrush,
+                Foreground = CinemaTheme.TextBrush,
+                CaretBrush = CinemaTheme.AccentBrush,
+                BorderBrush = CinemaTheme.LineStrongBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 0, 12, 0),
+                FontSize = 14
+            };
+            Grid.SetColumn(input, 0);
+            searchRow.Children.Add(input);
+
+            var searchBtn = CinemaTheme.CreateIvoryButton("搜索", "search", 38, 13.5);
+            searchBtn.Margin = new Thickness(10, 0, 0, 0);
+            Grid.SetColumn(searchBtn, 1);
+            searchRow.Children.Add(searchBtn);
+            Grid.SetRow(searchRow, 1);
+            root.Children.Add(searchRow);
+
+            var resultsPanel = new WrapPanel();
+            var scroll = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Content = resultsPanel
+            };
+            Grid.SetRow(scroll, 2);
+            root.Children.Add(scroll);
+
+            Action doSearch = async delegate
+            {
+                string q = input.Text.Trim();
+                if (q.Length == 0) return;
+                searchBtn.IsEnabled = false;
+                resultsPanel.Children.Clear();
+                resultsPanel.Children.Add(new TextBlock { Text = "正在搜索资料库…", Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(8, 24, 0, 0) });
+
+                try
+                {
+                    var list = await meta.SearchAsync(q);
+                    resultsPanel.Children.Clear();
+                    if (list.Count == 0)
+                    {
+                        resultsPanel.Children.Add(new TextBlock { Text = "没有找到匹配影片，请尝试简化关键词。", Foreground = CinemaTheme.Muted2Brush, Margin = new Thickness(8, 24, 0, 0) });
+                        return;
+                    }
+                    foreach (var r in list)
+                    {
+                        var lr = r;
+                        var cardGrid = new Grid { Width = 285 };
+                        cardGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(54) });
+                        cardGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                        var imgWrap = new Border
+                        {
+                            Width = 52,
+                            Height = 76,
+                            CornerRadius = new CornerRadius(7),
+                            Background = CinemaTheme.Surface2Brush,
+                            ClipToBounds = true
+                        };
+                        var im = new Image { Stretch = Stretch.UniformToFill };
+                        ImageCache.LoadRemoteUrlInto(im, lr.Img, store, meta, 120);
+                        imgWrap.Child = im;
+                        Grid.SetColumn(imgWrap, 0);
+                        cardGrid.Children.Add(imgWrap);
+
+                        var info = new StackPanel { Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+                        info.Children.Add(new TextBlock { Text = lr.Title, FontSize = 14, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush, TextTrimming = TextTrimming.CharacterEllipsis });
+                        string metaLine = (lr.Year.HasValue ? lr.Year.Value.ToString() : "—") + " · " + (lr.IsTv ? "剧集" : "电影") + (lr.Rating > 0 ? " · ★ " + lr.Rating.ToString("0.0") : "");
+                        info.Children.Add(new TextBlock { Text = metaLine, FontSize = 12, Foreground = CinemaTheme.Accent2Brush, Margin = new Thickness(0, 3, 0, 0) });
+                        if (lr.Genres.Count > 0)
+                            info.Children.Add(new TextBlock { Text = string.Join(" / ", lr.Genres.ToArray()), FontSize = 11.5, Foreground = CinemaTheme.Muted2Brush, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 2, 0, 0) });
+                        Grid.SetColumn(info, 1);
+                        cardGrid.Children.Add(info);
+
+                        var btn = new Button
+                        {
+                            Content = cardGrid,
+                            Margin = new Thickness(0, 0, 10, 10),
+                            Padding = new Thickness(10),
+                            Background = CinemaTheme.BgElevBrush,
+                            BorderBrush = CinemaTheme.LineBrush,
+                            BorderThickness = new Thickness(1),
+                            Cursor = Cursors.Hand,
+                            Template = CinemaTheme.RoundedButtonTemplate(12)
+                        };
+                        btn.MouseEnter += delegate { btn.BorderBrush = CinemaTheme.AccentBorderBrush; btn.Background = CinemaTheme.Surface2Brush; };
+                        btn.MouseLeave += delegate { btn.BorderBrush = CinemaTheme.LineBrush; btn.Background = CinemaTheme.BgElevBrush; };
+                        btn.Click += delegate { picked = lr; win.Close(); };
+                        resultsPanel.Children.Add(btn);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    resultsPanel.Children.Clear();
+                    resultsPanel.Children.Add(new TextBlock { Text = "搜索失败：" + ex.Message, Foreground = CinemaTheme.DangerBrush, Margin = new Thickness(8, 24, 0, 0) });
+                }
+                finally
+                {
+                    searchBtn.IsEnabled = true;
+                }
+            };
+
+            searchBtn.Click += delegate { doSearch(); };
+            input.KeyDown += delegate(object s, KeyEventArgs e) { if (e.Key == Key.Enter) doSearch(); };
+
+            win.Content = root;
+            win.Loaded += delegate { doSearch(); };
+            win.ShowDialog();
+            return picked;
+        }
+    }
+}

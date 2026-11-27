@@ -1,0 +1,518 @@
+package com.quarkbox.app.ui.screens
+
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.net.Uri
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.QrCode2
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.TabRowDefaults
+import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.quarkbox.app.data.QrSessionInfo
+import com.quarkbox.app.data.QuarkClient
+import com.quarkbox.app.ui.components.QrCodeImage
+import com.quarkbox.app.ui.theme.AdaptiveLayout
+import com.quarkbox.app.ui.theme.ObsidianColors
+import com.quarkbox.app.ui.theme.ScreenSizeClass
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/**
+ * 3-Way Android Quark Login Dialog:
+ *  - On Phone (COMPACT): defaults to In-App Web Login (no second device needed!)
+ *  - On Tablet (MEDIUM/EXPANDED): defaults to QR Code Login (scan tablet with phone!)
+ *  - Also supports Manual Cookie Paste on all devices.
+ */
+@Composable
+fun QuarkLoginDialog(
+    quarkClient: QuarkClient,
+    adaptive: AdaptiveLayout,
+    onDismiss: () -> Unit,
+    onLoginSuccess: () -> Unit
+) {
+    val defaultTab = if (adaptive.sizeClass == ScreenSizeClass.COMPACT) 0 else 1
+    var selectedTab by remember { mutableIntStateOf(defaultTab) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = ObsidianColors.Surface,
+            border = BorderStroke(1.dp, ObsidianColors.Border),
+            modifier = Modifier
+                .padding(horizontal = if (adaptive.sizeClass == ScreenSizeClass.COMPACT) 12.dp else 32.dp, vertical = 20.dp)
+                .widthIn(max = 580.dp)
+                .fillMaxWidth()
+                .heightIn(max = 680.dp)
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                // Header
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 20.dp, end = 12.dp, top = 14.dp, bottom = 8.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "连接夸克网盘",
+                            color = ObsidianColors.TextPrimary,
+                            style = MaterialTheme.typography.titleLarge
+                        )
+                        Text(
+                            text = "仅用于读取个人网盘影视目录与播放流，凭据仅存于本机",
+                            color = ObsidianColors.TextMuted,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = ObsidianColors.TextSecondary)
+                    }
+                }
+
+                TabRow(
+                    selectedTabIndex = selectedTab,
+                    containerColor = ObsidianColors.Surface,
+                    contentColor = ObsidianColors.Amber,
+                    indicator = { tabPositions ->
+                        TabRowDefaults.SecondaryIndicator(
+                            modifier = Modifier.tabIndicatorOffset(tabPositions[selectedTab]),
+                            color = ObsidianColors.Amber
+                        )
+                    }
+                ) {
+                    Tab(
+                        selected = selectedTab == 0,
+                        onClick = { selectedTab = 0 },
+                        text = { Text("网页登录", fontWeight = FontWeight.Medium) },
+                        icon = { Icon(Icons.Rounded.Language, null, modifier = Modifier.size(18.dp)) }
+                    )
+                    Tab(
+                        selected = selectedTab == 1,
+                        onClick = { selectedTab = 1 },
+                        text = { Text("扫码登录", fontWeight = FontWeight.Medium) },
+                        icon = { Icon(Icons.Rounded.QrCode2, null, modifier = Modifier.size(18.dp)) }
+                    )
+                    Tab(
+                        selected = selectedTab == 2,
+                        onClick = { selectedTab = 2 },
+                        text = { Text("Cookie", fontWeight = FontWeight.Medium) },
+                        icon = { Icon(Icons.Rounded.Key, null, modifier = Modifier.size(18.dp)) }
+                    )
+                }
+
+                when (selectedTab) {
+                    0 -> WebLoginTab(quarkClient = quarkClient, onLoginSuccess = onLoginSuccess)
+                    1 -> QrLoginTab(quarkClient = quarkClient, onLoginSuccess = onLoginSuccess)
+                    2 -> CookieLoginTab(quarkClient = quarkClient, onLoginSuccess = onLoginSuccess)
+                }
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun WebLoginTab(
+    quarkClient: QuarkClient,
+    onLoginSuccess: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var statusText by remember { mutableStateOf("在下方登录夸克账号后将自动获取凭据") }
+    var validating by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf("") }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    fun collectQuarkCookies(): String {
+        val cm = CookieManager.getInstance()
+        val urls = listOf("https://pan.quark.cn/", "https://drive-pc.quark.cn/", "https://quark.cn/")
+        val merged = LinkedHashMap<String, String>()
+        for (u in urls) {
+            val raw = cm.getCookie(u).orEmpty()
+            for (part in raw.split(';')) {
+                val idx = part.indexOf('=')
+                if (idx <= 0) continue
+                val k = part.substring(0, idx).trim()
+                val v = part.substring(idx + 1).trim()
+                if (k.isNotEmpty() && v.isNotEmpty()) merged[k] = v
+            }
+        }
+        return merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
+
+    fun tryCaptureAndValidate(manual: Boolean = false) {
+        if (validating) return
+        val c = collectQuarkCookies()
+        if (!c.contains("__puus=") && !c.contains("__pus=")) {
+            if (manual) errorMsg = "尚未检测到登录状态，请先完成夸克网页登录"
+            return
+        }
+        validating = true
+        errorMsg = ""
+        statusText = "检测到登录凭据，正在校验账号…"
+        scope.launch {
+            try {
+                quarkClient.setCookie(c, persist = true)
+                quarkClient.validateAndSave()
+                onLoginSuccess()
+            } catch (e: Exception) {
+                validating = false
+                errorMsg = e.message ?: "校验失败，请重试"
+                statusText = "在下方登录夸克账号后将自动获取凭据"
+            }
+        }
+    }
+
+    // Periodically check WebView cookies after login redirects
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1500L)
+            if (!validating) {
+                tryCaptureAndValidate(manual = false)
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            webViewRef?.destroy()
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(ObsidianColors.SurfaceElevated)
+                .padding(horizontal = 16.dp, vertical = 10.dp)
+        ) {
+            if (validating) {
+                CircularProgressIndicator(
+                    color = ObsidianColors.Amber,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(
+                text = errorMsg.ifBlank { statusText },
+                color = if (errorMsg.isNotBlank()) ObsidianColors.Error else ObsidianColors.TextSecondary,
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedButton(
+                onClick = { tryCaptureAndValidate(manual = true) },
+                enabled = !validating,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.6f))
+            ) {
+                Text("同步凭据", color = ObsidianColors.AmberBright, style = MaterialTheme.typography.labelMedium)
+            }
+        }
+
+        AndroidView(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(450.dp),
+            factory = { ctx ->
+                CookieManager.getInstance().setAcceptCookie(true)
+                WebView(ctx).apply {
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    // Use Desktop Chrome UA so pan.quark.cn opens the real SMS/password web login
+                    // instead of redirecting to the mobile "Download Quark App" landing page!
+                    settings.userAgentString = QuarkClient.WEB_UA
+                    settings.useWideViewPort = true
+                    settings.loadWithOverviewMode = true
+                    settings.setSupportZoom(true)
+                    settings.builtInZoomControls = true
+                    settings.displayZoomControls = false
+                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                    webChromeClient = WebChromeClient()
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                            val u = request?.url?.toString().orEmpty()
+                            return !(u.startsWith("http://") || u.startsWith("https://"))
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            super.onPageFinished(view, url)
+                            tryCaptureAndValidate(manual = false)
+                        }
+                    }
+                    loadUrl("https://pan.quark.cn/")
+                    webViewRef = this
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun QrLoginTab(
+    quarkClient: QuarkClient,
+    onLoginSuccess: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    var session by remember { mutableStateOf<QrSessionInfo?>(null) }
+    var status by remember { mutableStateOf("正在生成登录二维码…") }
+    var isExpired by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(true) }
+    var refreshKey by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(refreshKey) {
+        loading = true
+        isExpired = false
+        status = "正在生成登录二维码…"
+        session = null
+        try {
+            val info = quarkClient.startQrLogin()
+            session = info
+            loading = false
+            status = "请使用手机「夸克 App」扫描二维码登录"
+            while (true) {
+                delay(2000L)
+                val poll = quarkClient.pollQrLogin(info.token)
+                status = poll.message
+                when (poll.status) {
+                    "success" -> {
+                        onLoginSuccess()
+                        return@LaunchedEffect
+                    }
+                    "expired", "failed" -> {
+                        isExpired = true
+                        return@LaunchedEffect
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            loading = false
+            isExpired = true
+            status = "二维码加载失败：${e.message}"
+        }
+    }
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(24.dp)
+    ) {
+        if (loading) {
+            Box(
+                modifier = Modifier
+                    .size(210.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(ObsidianColors.Card),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(color = ObsidianColors.Amber)
+            }
+        } else if (session != null) {
+            QrCodeImage(content = session!!.qrUrl, sizeDp = 220.dp)
+        }
+
+        Spacer(Modifier.height(16.dp))
+        Text(
+            text = status,
+            color = if (isExpired) ObsidianColors.Error else ObsidianColors.TextPrimary,
+            style = MaterialTheme.typography.bodyMedium
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "适合平板端或用另一台手机扫码，免输密码一步授权",
+            color = ObsidianColors.TextMuted,
+            style = MaterialTheme.typography.labelMedium
+        )
+        Spacer(Modifier.height(18.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (session != null && !isExpired) {
+                Button(
+                    onClick = {
+                        runCatching {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(session!!.qrUrl))
+                            context.startActivity(intent)
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ObsidianColors.Amber,
+                        contentColor = ObsidianColors.OnAmber
+                    ),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("跳转夸克授权", fontWeight = FontWeight.Bold)
+                }
+            }
+            OutlinedButton(
+                onClick = { scope.launch { refreshKey++ } },
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, ObsidianColors.Border)
+            ) {
+                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("刷新二维码", color = ObsidianColors.TextPrimary)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CookieLoginTab(
+    quarkClient: QuarkClient,
+    onLoginSuccess: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+    var cookieText by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(20.dp)
+    ) {
+        Text(
+            text = "粘贴夸克网页版 Cookie（需包含 __puus 或 __pus 字段）",
+            color = ObsidianColors.TextSecondary,
+            style = MaterialTheme.typography.bodyMedium
+        )
+        Spacer(Modifier.height(12.dp))
+        OutlinedTextField(
+            value = cookieText,
+            onValueChange = { cookieText = it; error = "" },
+            placeholder = { Text("例如：__pus=...; __puus=...", color = ObsidianColors.TextMuted) },
+            minLines = 4,
+            maxLines = 6,
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = ObsidianColors.Amber,
+                unfocusedBorderColor = ObsidianColors.Border,
+                focusedTextColor = ObsidianColors.TextPrimary,
+                unfocusedTextColor = ObsidianColors.TextPrimary
+            ),
+            modifier = Modifier.fillMaxWidth()
+        )
+        if (error.isNotBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Text(error, color = ObsidianColors.Error, style = MaterialTheme.typography.labelMedium)
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = {
+                    val clip = clipboard.getText()?.text.orEmpty().trim()
+                    if (clip.isNotBlank()) cookieText = clip
+                },
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, ObsidianColors.Border),
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(Icons.Rounded.ContentPaste, null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("粘贴剪贴板", color = ObsidianColors.TextPrimary)
+            }
+            Button(
+                enabled = !busy && cookieText.isNotBlank(),
+                onClick = {
+                    busy = true
+                    error = ""
+                    scope.launch {
+                        try {
+                            quarkClient.setCookie(cookieText.trim(), persist = true)
+                            quarkClient.validateAndSave()
+                            onLoginSuccess()
+                        } catch (e: Exception) {
+                            error = e.message ?: "Cookie 无效或已过期"
+                        } finally {
+                            busy = false
+                        }
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ObsidianColors.Amber,
+                    contentColor = ObsidianColors.OnAmber
+                ),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                if (busy) {
+                    CircularProgressIndicator(
+                        color = ObsidianColors.OnAmber,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(18.dp)
+                    )
+                } else {
+                    Text("验证并登录", fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}

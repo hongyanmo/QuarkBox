@@ -1,0 +1,64 @@
+# === Personal data, cookies, secrets & signing keys (NEVER commit) ===
+/data/
+userdata/
+**/userdata/
+library.json
+config.json
+*.jks
+*.keystore
+*.p12
+*.pem
+keystore.properties
+local.properties
+.env
+.env.*
+
+# === Build outputs, caches & temporary files ===
+/.cache/
+/.tmp/
+/.qt-kit/
+/.dsh-vision-toolkit/
+/.etest/
+/.etest-data/
+/node_modules/
+/dist/
+/build/
+/release/
+/shots/
+/assets/launcher/
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+
+# === macOS SwiftPM build artifacts ===
+macos/.build/
+macos/dist/
+macos/.swiftpm/
+
+# === Android Gradle & IDE artifacts ===
+android-native/.gradle/
+android-native/build/
+android-native/app/build/
+android-native/.idea/
+android-native/*.iml
+android-native/captures/
+android-native/.cxx/
+
+# === Legacy v1.x Electron / Node / WebView workspace files (kept local, excluded from Pure-Native repo) ===
+/.github/
+/server/
+/web/
+/electron/
+/desktop/
+/android/
+/docs/
+/HANDOFF.md
+/package.json
+/package-lock.json
+/启动 QuarkBox.bat
+/scripts/*
+!/scripts/build-native.cjs
+!/scripts/pack-mac-native-src.cjs
+!/scripts/mac-zip.cjs

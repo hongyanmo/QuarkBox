@@ -1,0 +1,957 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+
+namespace QuarkBoxNative
+{
+    public class MainWindow : Window
+    {
+        private readonly AppStore _store;
+        private readonly QuarkClient _quark;
+        private readonly MetadataService _meta;
+        private readonly LibraryScanner _scanner;
+
+        private readonly Grid _root;
+        private readonly Grid _appLayer;
+        private readonly ScrollViewer _pageScroll;
+        private readonly ContentControl _pageHost;
+        private readonly Border _topBar;
+        private readonly StackPanel _navPanel;
+        private readonly TextBox _searchBox;
+        private readonly Button _syncBtn;
+        private readonly Button _avatarBtn;
+        private readonly Border _avatarMenu;
+
+        private readonly Grid _loginLayer;
+        private LoginView _loginView;
+
+        private readonly Grid _playerLayer;
+        private MpvVideoHost _mpvHost;
+        private PlayerOverlayWindow _playerOverlay;
+        private bool _playerOpen;
+        private bool _isFullscreen;
+        private WindowState _prevWindowState;
+        private WindowStyle _prevWindowStyle;
+        private ResizeMode _prevResizeMode;
+
+        private readonly Border _scanToast;
+        private readonly TextBlock _scanToastTitle;
+        private readonly TextBlock _scanToastDesc;
+        private readonly Border _scanProgressFg;
+        private readonly Border _scanProgressBg;
+        private readonly Button _scanCancelBtn;
+
+        private readonly Border _toastBanner;
+        private readonly TextBlock _toastText;
+        private readonly DispatcherTimer _toastTimer;
+
+        private string _route = "home"; // home | movies | tv | search | detail | settings
+        private string _searchQuery = "";
+        private string _detailItemId = "";
+        private string _prevRoute = "home";
+        private bool _authed;
+
+        // Smooth inertial vertical scroll for main page
+        private double _scrollTargetY;
+        private bool _smoothScrollActive;
+        private bool _updatingScrollInternally;
+
+        public MainWindow(AppStore store)
+        {
+            _store = store;
+            _quark = new QuarkClient(_store);
+            _meta = new MetadataService(_store);
+            _scanner = new LibraryScanner(_store, _quark, _meta);
+
+            Title = "QuarkBox · 私人影院";
+            Width = 1400;
+            Height = 880;
+            MinWidth = 1020;
+            MinHeight = 640;
+            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            Background = CinemaTheme.BgBrush;
+            Foreground = CinemaTheme.TextBrush;
+            FontFamily = CinemaTheme.UiFont;
+
+            SourceInitialized += delegate { CinemaTheme.ApplyDarkTitleBar(this); };
+
+            _root = new Grid { Background = CinemaTheme.BgBrush };
+            Content = _root;
+
+            /* ==================== MAIN APP LAYER ==================== */
+            _appLayer = new Grid { Visibility = Visibility.Collapsed };
+
+            _pageScroll = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                CanContentScroll = false
+            };
+            _pageHost = new ContentControl();
+            _pageScroll.Content = _pageHost;
+            _appLayer.Children.Add(_pageScroll);
+
+            // Capture mouse wheel everywhere on the main shell for silky smooth vertical scrolling
+            // (unless Shift is held over a horizontal shelf).
+            _appLayer.PreviewMouseWheel += OnAppLayerPreviewMouseWheel;
+
+            // Floating Glass TopBar
+            _topBar = new Border
+            {
+                Height = 68,
+                VerticalAlignment = VerticalAlignment.Top,
+                Background = new LinearGradientBrush(
+                    Color.FromArgb(225, 9, 10, 15),
+                    Color.FromArgb(0, 9, 10, 15),
+                    90),
+                BorderBrush = Brushes.Transparent,
+                BorderThickness = new Thickness(0, 0, 0, 1)
+            };
+
+            _pageScroll.ScrollChanged += delegate
+            {
+                if (!_updatingScrollInternally && !_smoothScrollActive)
+                    _scrollTargetY = _pageScroll.VerticalOffset;
+                bool scrolled = _pageScroll.VerticalOffset > 20;
+                _topBar.Background = scrolled
+                    ? (Brush)new SolidColorBrush(Color.FromArgb(232, 9, 10, 15))
+                    : (Brush)new LinearGradientBrush(Color.FromArgb(225, 9, 10, 15), Color.FromArgb(0, 9, 10, 15), 90);
+                _topBar.BorderBrush = scrolled ? CinemaTheme.LineBrush : Brushes.Transparent;
+            };
+
+            var tbInner = new Grid { MaxWidth = 1420, Margin = new Thickness(44, 0, 44, 0) };
+            tbInner.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            tbInner.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            tbInner.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            // Left: Brand
+            var brandBtn = new Button
+            {
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Cursor = Cursors.Hand,
+                Template = CinemaTheme.RoundedButtonTemplate(8)
+            };
+            var brandRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            brandRow.Children.Add(CinemaTheme.CreateLogo(32));
+            var brandTxt = new TextBlock { FontSize = 18, FontWeight = FontWeights.ExtraBold, Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+            brandTxt.Inlines.Add(new System.Windows.Documents.Run("Quark") { Foreground = CinemaTheme.TextBrush });
+            brandTxt.Inlines.Add(new System.Windows.Documents.Run("Box") { Foreground = CinemaTheme.AccentBrush });
+            brandRow.Children.Add(brandTxt);
+            brandBtn.Content = brandRow;
+            brandBtn.Click += delegate { Navigate("home"); };
+            Grid.SetColumn(brandBtn, 0);
+            tbInner.Children.Add(brandBtn);
+
+            // Center: Pill nav
+            var navBorder = new Border
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+                CornerRadius = new CornerRadius(999),
+                Background = new SolidColorBrush(Color.FromArgb(145, 19, 22, 34)),
+                BorderBrush = CinemaTheme.LineBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(4)
+            };
+            _navPanel = new StackPanel { Orientation = Orientation.Horizontal };
+            navBorder.Child = _navPanel;
+            Grid.SetColumn(navBorder, 1);
+            tbInner.Children.Add(navBorder);
+
+            // Right: Search + Sync + Avatar
+            var rightBar = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+
+            var searchBorder = new Border
+            {
+                Height = 36,
+                Width = 220,
+                CornerRadius = new CornerRadius(18),
+                Background = new SolidColorBrush(Color.FromArgb(160, 19, 22, 34)),
+                BorderBrush = CinemaTheme.LineBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 0, 10, 0),
+                Margin = new Thickness(0, 0, 10, 0)
+            };
+            var sg = new Grid();
+            sg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            sg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var sic = CinemaTheme.MakeIcon("search", 15, CinemaTheme.Muted2Brush);
+            sic.Margin = new Thickness(0, 0, 8, 0);
+            Grid.SetColumn(sic, 0);
+            sg.Children.Add(sic);
+            _searchBox = new TextBox
+            {
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Foreground = CinemaTheme.TextBrush,
+                CaretBrush = CinemaTheme.AccentBrush,
+                FontSize = 13,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                ToolTip = "搜索片名、演员 (Ctrl+K)"
+            };
+            var placeholder = new TextBlock
+            {
+                Text = "搜索电影、剧集…",
+                FontSize = 12.5,
+                Foreground = CinemaTheme.Muted2Brush,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false
+            };
+            _searchBox.TextChanged += delegate { placeholder.Visibility = string.IsNullOrEmpty(_searchBox.Text) ? Visibility.Visible : Visibility.Collapsed; };
+            _searchBox.GotFocus += delegate { searchBorder.BorderBrush = CinemaTheme.AccentBorderBrush; };
+            _searchBox.LostFocus += delegate { searchBorder.BorderBrush = CinemaTheme.LineBrush; };
+            _searchBox.KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.Key == Key.Enter)
+                {
+                    string q = _searchBox.Text.Trim();
+                    if (q.Length > 0) { _searchQuery = q; Navigate("search"); }
+                    else if (_route == "search") Navigate("home");
+                }
+                else if (e.Key == Key.Escape)
+                {
+                    _searchBox.Text = "";
+                    Keyboard.ClearFocus();
+                    if (_route == "search") Navigate("home");
+                }
+            };
+            var sInputWrap = new Grid();
+            sInputWrap.Children.Add(placeholder);
+            sInputWrap.Children.Add(_searchBox);
+            Grid.SetColumn(sInputWrap, 1);
+            sg.Children.Add(sInputWrap);
+            searchBorder.Child = sg;
+            rightBar.Children.Add(searchBorder);
+
+            _syncBtn = CinemaTheme.CreateGlassButton("同步", "refresh", 36, 13);
+            _syncBtn.Margin = new Thickness(0, 0, 10, 0);
+            _syncBtn.Click += delegate { TriggerScanSmart(); };
+            rightBar.Children.Add(_syncBtn);
+
+            _avatarBtn = new Button
+            {
+                Width = 36,
+                Height = 36,
+                Background = CinemaTheme.AccentBrush,
+                BorderBrush = CinemaTheme.LineStrongBrush,
+                BorderThickness = new Thickness(1.5),
+                Cursor = Cursors.Hand,
+                Template = CinemaTheme.RoundedButtonTemplate(18),
+                Content = new TextBlock { Text = "Q", FontSize = 14, FontWeight = FontWeights.ExtraBold, Foreground = CinemaTheme.DarkTextBrush }
+            };
+            _avatarBtn.Click += delegate
+            {
+                _avatarMenu.Visibility = _avatarMenu.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+            };
+            rightBar.Children.Add(_avatarBtn);
+
+            Grid.SetColumn(rightBar, 2);
+            tbInner.Children.Add(rightBar);
+            _topBar.Child = tbInner;
+            _appLayer.Children.Add(_topBar);
+
+            // Avatar dropdown menu
+            _avatarMenu = new Border
+            {
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 72, 44, 0),
+                Width = 210,
+                CornerRadius = new CornerRadius(14),
+                Background = new SolidColorBrush(Color.FromArgb(245, 16, 19, 30)),
+                BorderBrush = CinemaTheme.LineStrongBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(8),
+                Visibility = Visibility.Collapsed
+            };
+            _appLayer.Children.Add(_avatarMenu);
+
+            _appLayer.PreviewMouseDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (_avatarMenu.Visibility == Visibility.Visible && !_avatarMenu.IsMouseOver && !_avatarBtn.IsMouseOver)
+                    _avatarMenu.Visibility = Visibility.Collapsed;
+            };
+
+            // Floating Scan Status Card
+            _scanToast = new Border
+            {
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, 24, 24),
+                Width = 320,
+                CornerRadius = new CornerRadius(15),
+                Background = new SolidColorBrush(Color.FromArgb(242, 16, 19, 30)),
+                BorderBrush = CinemaTheme.LineStrongBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(16, 14, 16, 14),
+                Visibility = Visibility.Collapsed
+            };
+            var stStack = new StackPanel();
+            var stHead = new Grid();
+            _scanToastTitle = new TextBlock { Text = "正在同步网盘", FontSize = 13.5, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush };
+            _scanCancelBtn = new Button
+            {
+                Content = new TextBlock { Text = "取消", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = CinemaTheme.DangerBrush },
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Cursor = Cursors.Hand,
+                Template = CinemaTheme.RoundedButtonTemplate(6)
+            };
+            _scanCancelBtn.Click += delegate { _scanner.Cancel(); };
+            stHead.Children.Add(_scanToastTitle);
+            stHead.Children.Add(_scanCancelBtn);
+            stStack.Children.Add(stHead);
+
+            _scanToastDesc = new TextBlock { Text = "", FontSize = 12, Foreground = CinemaTheme.MutedBrush, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 4, 0, 10) };
+            stStack.Children.Add(_scanToastDesc);
+
+            _scanProgressBg = new Border { Height = 4, CornerRadius = new CornerRadius(2), Background = new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)), ClipToBounds = true };
+            _scanProgressFg = new Border { Height = 4, Width = 60, CornerRadius = new CornerRadius(2), Background = CinemaTheme.AccentBrush, HorizontalAlignment = HorizontalAlignment.Left };
+            _scanProgressBg.Child = _scanProgressFg;
+            stStack.Children.Add(_scanProgressBg);
+            _scanToast.Child = stStack;
+            _appLayer.Children.Add(_scanToast);
+
+            _root.Children.Add(_appLayer);
+
+            /* ==================== LOGIN LAYER ==================== */
+            _loginLayer = new Grid { Visibility = Visibility.Collapsed };
+            _root.Children.Add(_loginLayer);
+
+            /* ==================== NATIVE MPV PLAYER LAYER ==================== */
+            _playerLayer = new Grid { Background = Brushes.Black, Visibility = Visibility.Collapsed };
+            _root.Children.Add(_playerLayer);
+
+            /* ==================== GLOBAL TOAST ==================== */
+            _toastBanner = new Border
+            {
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 78, 0, 0),
+                CornerRadius = new CornerRadius(999),
+                Background = new SolidColorBrush(Color.FromArgb(240, 18, 22, 34)),
+                BorderBrush = CinemaTheme.LineStrongBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(18, 9, 18, 9),
+                Visibility = Visibility.Collapsed,
+                IsHitTestVisible = false
+            };
+            _toastText = new TextBlock { FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = CinemaTheme.TextBrush };
+            _toastBanner.Child = _toastText;
+            _root.Children.Add(_toastBanner);
+
+            _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3.0) };
+            _toastTimer.Tick += delegate { _toastTimer.Stop(); _toastBanner.Visibility = Visibility.Collapsed; };
+
+            /* ==================== EVENTS ==================== */
+            _scanner.ProgressChanged += OnScanProgress;
+            _scanner.LibraryUpdated += delegate { Dispatcher.BeginInvoke(new Action(RefreshCurrentView)); };
+
+            PreviewKeyDown += OnGlobalKeyDown;
+            LocationChanged += delegate { SyncOverlay(); };
+            SizeChanged += delegate { SyncOverlay(); };
+            StateChanged += OnWindowStateChanged;
+            Closing += OnWindowClosing;
+            Loaded += OnWindowLoaded;
+        }
+
+        private async void OnWindowLoaded(object sender, RoutedEventArgs e)
+        {
+            if (_quark.HasCookie())
+            {
+                // Optimistically show library immediately if cached, then validate cookie in background
+                _authed = true;
+                ShowAppShell();
+                try
+                {
+                    await _quark.ValidateAndSaveAsync();
+                    UpdateAvatarDisplay();
+                    if (_route == "settings") RenderCurrentView();
+                }
+                catch (QuarkAuthException ex)
+                {
+                    _authed = false;
+                    ShowLoginScreen(ex.Message);
+                }
+                catch
+                {
+                    // Offline or transient error: keep existing cached view
+                }
+            }
+            else
+            {
+                ShowLoginScreen("");
+            }
+        }
+
+        private void ShowLoginScreen(string err)
+        {
+            _appLayer.Visibility = Visibility.Collapsed;
+            _loginLayer.Visibility = Visibility.Visible;
+            if (_loginView != null) _loginView.StopTimers();
+            _loginLayer.Children.Clear();
+
+            _loginView = new LoginView(
+                _quark,
+                err,
+                delegate
+                {
+                    _authed = true;
+                    ShowAppShell();
+                    ShowToast("登录成功，欢迎进入私人影院");
+                    if (_store.Library.Count == 0) TriggerScanSmart();
+                },
+                async delegate
+                {
+                    string cookie = Dialogs.ShowCookieDialog(this);
+                    if (string.IsNullOrEmpty(cookie)) return;
+                    _quark.SetCookie(cookie, true);
+                    try
+                    {
+                        await _quark.ValidateAndSaveAsync();
+                        _authed = true;
+                        ShowAppShell();
+                        ShowToast("登录成功");
+                    }
+                    catch (Exception ex)
+                    {
+                        _quark.ClearAuth();
+                        ShowToast("Cookie 校验失败：" + ex.Message, true);
+                    }
+                });
+            _loginLayer.Children.Add(_loginView);
+        }
+
+        private void ShowAppShell()
+        {
+            if (_loginView != null) { _loginView.StopTimers(); _loginView = null; }
+            _loginLayer.Children.Clear();
+            _loginLayer.Visibility = Visibility.Collapsed;
+            _appLayer.Visibility = Visibility.Visible;
+            UpdateAvatarDisplay();
+            BuildNavBar();
+            RenderCurrentView();
+
+            // Automatically heal missing posters in background on launch if autoMatch is enabled
+            if (_store.Config.AutoMatch && !_scanner.IsRunning && _store.Library.Count > 0)
+            {
+                bool hasMissing = _store.Library.Any(delegate(MediaItem x)
+                {
+                    return x.Meta == null || string.IsNullOrEmpty(_store.ResolveCoverLocalPath(x));
+                });
+                if (hasMissing)
+                {
+                    _scanner.EnrichMissingAsync();
+                }
+            }
+        }
+
+        private void OnAppLayerPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+        {
+            if (_playerOpen || !_authed) return;
+            // Let Shift+Wheel reach horizontal shelves
+            if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0) return;
+
+            e.Handled = true;
+            if (!_smoothScrollActive)
+                _scrollTargetY = _pageScroll.VerticalOffset;
+
+            double step = -e.Delta * 1.15;
+            _scrollTargetY = Math.Max(0, Math.Min(_pageScroll.ScrollableHeight, _scrollTargetY + step));
+
+            if (!_smoothScrollActive)
+            {
+                _smoothScrollActive = true;
+                CompositionTarget.Rendering += OnSmoothScrollTick;
+            }
+        }
+
+        private void OnSmoothScrollTick(object sender, EventArgs e)
+        {
+            double cur = _pageScroll.VerticalOffset;
+            double diff = _scrollTargetY - cur;
+            if (Math.Abs(diff) < 0.75)
+            {
+                _updatingScrollInternally = true;
+                _pageScroll.ScrollToVerticalOffset(_scrollTargetY);
+                _updatingScrollInternally = false;
+                _smoothScrollActive = false;
+                CompositionTarget.Rendering -= OnSmoothScrollTick;
+                return;
+            }
+            _updatingScrollInternally = true;
+            _pageScroll.ScrollToVerticalOffset(cur + diff * 0.24);
+            _updatingScrollInternally = false;
+        }
+
+        private void ResetPageScroll()
+        {
+            if (_smoothScrollActive)
+            {
+                _smoothScrollActive = false;
+                CompositionTarget.Rendering -= OnSmoothScrollTick;
+            }
+            _scrollTargetY = 0;
+            _pageScroll.ScrollToTop();
+        }
+
+        private void UpdateAvatarDisplay()
+        {
+            string nick = _store.Config.User != null && !string.IsNullOrEmpty(_store.Config.User.Nickname)
+                ? _store.Config.User.Nickname : "夸克用户";
+            _avatarBtn.Content = new TextBlock { Text = nick.Substring(0, 1), FontSize = 14, FontWeight = FontWeights.ExtraBold, Foreground = CinemaTheme.DarkTextBrush };
+
+            var menuStack = new StackPanel();
+            var head = new StackPanel { Margin = new Thickness(10, 6, 10, 10) };
+            head.Children.Add(new TextBlock { Text = nick, FontSize = 14, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush, TextTrimming = TextTrimming.CharacterEllipsis });
+            string mem = _store.Config.Member != null && !string.IsNullOrEmpty(_store.Config.Member.MemberType) ? _store.Config.Member.MemberType : "夸克网盘已连接";
+            head.Children.Add(new TextBlock { Text = mem, FontSize = 11.5, Foreground = CinemaTheme.AccentBrush, Margin = new Thickness(0, 2, 0, 0) });
+            menuStack.Children.Add(head);
+            menuStack.Children.Add(new Border { Height = 1, Background = CinemaTheme.LineBrush, Margin = new Thickness(4, 0, 4, 6) });
+
+            menuStack.Children.Add(MakeMenuItem("settings", "片库与账号设置", false, delegate { _avatarMenu.Visibility = Visibility.Collapsed; Navigate("settings"); }));
+            menuStack.Children.Add(MakeMenuItem("scan", "立即同步网盘", false, delegate { _avatarMenu.Visibility = Visibility.Collapsed; TriggerScanSmart(); }));
+            menuStack.Children.Add(new Border { Height = 1, Background = CinemaTheme.LineBrush, Margin = new Thickness(4, 6, 4, 6) });
+            menuStack.Children.Add(MakeMenuItem("logout", "退出登录", true, delegate { _avatarMenu.Visibility = Visibility.Collapsed; DoLogout(); }));
+            _avatarMenu.Child = menuStack;
+        }
+
+        private static Button MakeMenuItem(string icon, string label, bool danger, Action onClick)
+        {
+            var fg = danger ? CinemaTheme.DangerBrush : CinemaTheme.TextBrush;
+            var sp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var ic = CinemaTheme.MakeIcon(icon, 15, fg);
+            ic.Margin = new Thickness(0, 0, 10, 0);
+            sp.Children.Add(ic);
+            sp.Children.Add(new TextBlock { Text = label, FontSize = 13, Foreground = fg, VerticalAlignment = VerticalAlignment.Center });
+
+            var btn = new Button
+            {
+                Content = sp,
+                HorizontalContentAlignment = HorizontalAlignment.Left,
+                Padding = new Thickness(10, 9, 10, 9),
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Cursor = Cursors.Hand,
+                Template = CinemaTheme.RoundedButtonTemplate(9)
+            };
+            btn.MouseEnter += delegate { btn.Background = danger ? CinemaTheme.DangerSoftBrush : CinemaTheme.GlassLightBrush; };
+            btn.MouseLeave += delegate { btn.Background = Brushes.Transparent; };
+            btn.Click += delegate { if (onClick != null) onClick(); };
+            return btn;
+        }
+
+        private void BuildNavBar()
+        {
+            _navPanel.Children.Clear();
+            int mc = _store.Library.Count(delegate(MediaItem x) { return x.Kind == "movie"; });
+            int tc = _store.Library.Count(delegate(MediaItem x) { return x.Kind == "tv"; });
+
+            AddNavTab("home", "首页", 0);
+            AddNavTab("movies", "电影", mc);
+            AddNavTab("tv", "剧集", tc);
+        }
+
+        private void AddNavTab(string id, string label, int count)
+        {
+            bool active = _route == id;
+            var sp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            sp.Children.Add(new TextBlock
+            {
+                Text = label,
+                FontSize = 13.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = active ? CinemaTheme.TextBrush : CinemaTheme.MutedBrush,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            if (count > 0)
+            {
+                sp.Children.Add(new Border
+                {
+                    CornerRadius = new CornerRadius(999),
+                    Background = active ? CinemaTheme.AccentSoftBrush : new SolidColorBrush(Color.FromArgb(20, 255, 255, 255)),
+                    Padding = new Thickness(6, 1, 6, 1),
+                    Margin = new Thickness(6, 0, 0, 0),
+                    Child = new TextBlock { Text = count.ToString(), FontSize = 10.5, FontWeight = FontWeights.Bold, Foreground = active ? CinemaTheme.Accent2Brush : CinemaTheme.Muted2Brush }
+                });
+            }
+            var btn = new Button
+            {
+                Content = sp,
+                Height = 32,
+                Padding = new Thickness(16, 0, 16, 0),
+                Background = active ? new SolidColorBrush(Color.FromArgb(36, 255, 255, 255)) : Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Cursor = Cursors.Hand,
+                Template = CinemaTheme.RoundedButtonTemplate(16)
+            };
+            btn.Click += delegate { Navigate(id); };
+            _navPanel.Children.Add(btn);
+        }
+
+        public void Navigate(string route)
+        {
+            if (route != "detail") _prevRoute = _route;
+            _route = route;
+            BuildNavBar();
+            RenderCurrentView();
+            ResetPageScroll();
+        }
+
+        private void OpenDetail(MediaItem item)
+        {
+            if (item == null) return;
+            _prevRoute = _route;
+            _detailItemId = item.Id;
+            _route = "detail";
+            BuildNavBar();
+            RenderCurrentView();
+            ResetPageScroll();
+        }
+
+        private void RefreshCurrentView()
+        {
+            if (!_authed || _playerOpen) return;
+            BuildNavBar();
+            RenderCurrentView();
+        }
+
+        private void RenderCurrentView()
+        {
+            if (!_authed) return;
+            if (_route == "home")
+            {
+                _pageHost.Content = MainViews.BuildHomeView(
+                    _store, _meta, _scanner.IsRunning,
+                    OpenDetail, OpenPlayer, Navigate, PickFolderAndScan, ScanEntireDrive);
+            }
+            else if (_route == "movies" || _route == "tv" || _route == "search")
+            {
+                string kind = _route == "movies" ? "movie" : (_route == "tv" ? "tv" : "all");
+                _pageHost.Content = MainViews.BuildLibraryView(
+                    kind, _route == "search" ? _searchQuery : "",
+                    _store, _meta, _scanner.IsRunning,
+                    OpenDetail, OpenPlayer,
+                    delegate { _searchBox.Text = ""; _searchQuery = ""; Navigate("home"); },
+                    PickFolderAndScan, ScanEntireDrive);
+            }
+            else if (_route == "detail")
+            {
+                var item = _store.Library.Find(delegate(MediaItem x) { return x.Id == _detailItemId; });
+                _pageHost.Content = MainViews.BuildDetailView(
+                    item, _store, _meta,
+                    delegate { Navigate(string.IsNullOrEmpty(_prevRoute) || _prevRoute == "detail" ? "home" : _prevRoute); },
+                    OpenPlayer, DoRematch, DoRefreshItemMeta);
+            }
+            else if (_route == "settings")
+            {
+                _pageHost.Content = MainViews.BuildSettingsView(
+                    _store, _meta, _scanner.IsRunning,
+                    DoRefreshAccount, DoLogout, AddScanRoot, RemoveScanRoot, ToggleAutoMatch,
+                    TriggerScanSmart, ScanEntireDrive, delegate { _scanner.Cancel(); },
+                    DoEnrichMissing, DoClearLibrary);
+            }
+        }
+
+        /* ==================== ACTIONS ==================== */
+
+        private void TriggerScanSmart()
+        {
+            if (_scanner.IsRunning) { ShowToast("正在同步片库，请稍候"); return; }
+            if (_store.Config.ScanRoots.Count > 0) _scanner.StartScanAsync();
+            else PickFolderAndScan();
+        }
+
+        private void PickFolderAndScan()
+        {
+            var root = Dialogs.ShowFolderPicker(this, _quark);
+            if (root == null) return;
+            _store.Config.ScanRoots = new List<ScanRoot> { root };
+            _store.SaveConfig();
+            _scanner.StartScanAsync(_store.Config.ScanRoots);
+        }
+
+        private void AddScanRoot()
+        {
+            var root = Dialogs.ShowFolderPicker(this, _quark);
+            if (root == null) return;
+            _store.Config.ScanRoots.RemoveAll(delegate(ScanRoot r) { return r.Fid == root.Fid; });
+            _store.Config.ScanRoots.Add(root);
+            _store.SaveConfig();
+            ShowToast("已添加目录：" + root.Name);
+            RenderCurrentView();
+        }
+
+        private void RemoveScanRoot(string fid)
+        {
+            _store.Config.ScanRoots.RemoveAll(delegate(ScanRoot r) { return r.Fid == fid; });
+            _store.SaveConfig();
+            ShowToast("已移除扫描目录");
+            RenderCurrentView();
+        }
+
+        private void ToggleAutoMatch(bool val)
+        {
+            _store.Config.AutoMatch = val;
+            _store.SaveConfig();
+        }
+
+        private void ScanEntireDrive()
+        {
+            var all = new List<ScanRoot> { new ScanRoot { Fid = "0", Name = "全部文件", Path = "/" } };
+            _store.Config.ScanRoots = all;
+            _store.SaveConfig();
+            _scanner.StartScanAsync(all);
+        }
+
+        private async void DoRefreshAccount()
+        {
+            try
+            {
+                await _quark.ValidateAndSaveAsync();
+                UpdateAvatarDisplay();
+                RenderCurrentView();
+                ShowToast("账号状态已刷新");
+            }
+            catch (Exception ex)
+            {
+                ShowToast(ex.Message, true);
+            }
+        }
+
+        private void DoLogout()
+        {
+            if (!Dialogs.ShowConfirm(this, "退出当前夸克账号？", "本机片库和观看记录会保留，下次扫码登录即可恢复。", "退出登录", true))
+                return;
+            _quark.ClearAuth();
+            _authed = false;
+            ShowLoginScreen("");
+        }
+
+        private async void DoRematch(MediaItem item)
+        {
+            var chosen = Dialogs.ShowRematchDialog(this, item, _store, _meta);
+            if (chosen == null) return;
+            ShowToast("正在更新海报与详情…");
+            await _meta.ApplySearchResultAsync(item, chosen);
+            _store.SaveLibrary();
+            RenderCurrentView();
+            ShowToast("影片信息已更新");
+        }
+
+        private async void DoRefreshItemMeta(MediaItem item)
+        {
+            ShowToast("正在重新匹配影片信息…");
+            bool ok = await _meta.MatchAndApplyAsync(item);
+            if (ok)
+            {
+                _store.SaveLibrary();
+                RenderCurrentView();
+                ShowToast("已更新海报与评分");
+            }
+            else
+            {
+                ShowToast("未找到匹配，可点击「重新匹配」手动搜索", true);
+            }
+        }
+
+        private async void DoEnrichMissing()
+        {
+            ShowToast("正在后台补全缺失海报…");
+            var r = await _scanner.EnrichMissingAsync();
+            RenderCurrentView();
+            ShowToast("已补全 " + r.Item1 + " / " + r.Item2 + " 部影片信息");
+        }
+
+        private void DoClearLibrary()
+        {
+            if (!Dialogs.ShowConfirm(this, "清空当前片库？", "只会清除本机索引，不会删除夸克网盘里的任何视频文件。", "确认清空", true))
+                return;
+            _store.Library.Clear();
+            _store.SaveLibrary();
+            BuildNavBar();
+            Navigate("home");
+            ShowToast("片库已清空");
+        }
+
+        private void OnScanProgress(ScanProgressState st)
+        {
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (st.Running)
+                {
+                    _scanToast.Visibility = Visibility.Visible;
+                    _scanCancelBtn.Visibility = Visibility.Visible;
+                    _scanToastTitle.Text = st.Phase == "metadata"
+                        ? ("匹配海报 (" + st.MetadataDone + "/" + st.MetadataTotal + ")")
+                        : ("同步片库 · 已发现 " + st.FilesFound + " 个视频");
+                    _scanToastDesc.Text = st.Message;
+                    double pct = (st.Phase == "metadata" && st.MetadataTotal > 0)
+                        ? ((double)st.MetadataDone / st.MetadataTotal)
+                        : 0.45;
+                    _scanProgressFg.Width = Math.Max(24, _scanProgressBg.ActualWidth * pct);
+                }
+                else
+                {
+                    _scanToast.Visibility = Visibility.Collapsed;
+                    if (st.Phase == "done") ShowToast(st.Message);
+                    else if (st.Phase == "error") ShowToast(st.Message, true);
+                    RefreshCurrentView();
+                }
+            }));
+        }
+
+        /* ==================== NATIVE MPV PLAYER HOSTING ==================== */
+
+        private void EnsurePlayerInitialized()
+        {
+            if (_mpvHost == null)
+            {
+                _mpvHost = new MpvVideoHost(_store);
+                _playerLayer.Children.Add(_mpvHost);
+            }
+            if (_playerOverlay == null)
+            {
+                _playerOverlay = new PlayerOverlayWindow(
+                    this, _store, _quark, _mpvHost,
+                    ClosePlayer, ToggleFullscreen, delegate { return _isFullscreen; });
+            }
+        }
+
+        private void OpenPlayer(MediaItem item, string fid)
+        {
+            if (item == null || item.Files.Count == 0)
+            {
+                ShowToast("没有可播放的视频文件", true);
+                return;
+            }
+            var file = (!string.IsNullOrEmpty(fid) ? item.Files.Find(delegate(MediaFile f) { return f.Fid == fid; }) : null) ?? item.Files[0];
+
+            EnsurePlayerInitialized();
+            _playerOpen = true;
+            _appLayer.Visibility = Visibility.Collapsed;
+            _playerLayer.Visibility = Visibility.Visible;
+
+            // Ensure HWND is created before calling OpenMedia
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate
+            {
+                if (!string.IsNullOrEmpty(_mpvHost.InitError))
+                {
+                    ShowToast(_mpvHost.InitError, true);
+                    ClosePlayer();
+                    return;
+                }
+                _playerOverlay.Show();
+                SyncOverlay();
+                _playerOverlay.OpenMedia(item, file);
+                _playerOverlay.Activate();
+            }));
+        }
+
+        private void ClosePlayer()
+        {
+            if (_isFullscreen) ExitFullscreen();
+            _playerOpen = false;
+            _playerLayer.Visibility = Visibility.Collapsed;
+            _appLayer.Visibility = Visibility.Visible;
+            Activate();
+            RenderCurrentView(); // Refresh continue watching & episode progress bars!
+        }
+
+        private void SyncOverlay()
+        {
+            if (_playerOpen && _playerOverlay != null && _playerOverlay.IsVisible)
+            {
+                _playerOverlay.SyncBoundsTo(_playerLayer);
+            }
+        }
+
+        private void ToggleFullscreen()
+        {
+            if (_isFullscreen) ExitFullscreen();
+            else EnterFullscreen();
+        }
+
+        private void EnterFullscreen()
+        {
+            if (_isFullscreen) return;
+            _prevWindowStyle = WindowStyle;
+            _prevWindowState = WindowState;
+            _prevResizeMode = ResizeMode;
+
+            WindowStyle = WindowStyle.None;
+            ResizeMode = ResizeMode.NoResize;
+            WindowState = WindowState.Maximized;
+            _isFullscreen = true;
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(SyncOverlay));
+        }
+
+        private void ExitFullscreen()
+        {
+            if (!_isFullscreen) return;
+            WindowStyle = _prevWindowStyle;
+            ResizeMode = _prevResizeMode;
+            WindowState = _prevWindowState;
+            _isFullscreen = false;
+            CinemaTheme.ApplyDarkTitleBar(this);
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(SyncOverlay));
+        }
+
+        private void OnWindowStateChanged(object sender, EventArgs e)
+        {
+            if (!_playerOpen || _playerOverlay == null) return;
+            if (WindowState == WindowState.Minimized) _playerOverlay.Hide();
+            else
+            {
+                _playerOverlay.Show();
+                Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(SyncOverlay));
+            }
+        }
+
+        private void OnGlobalKeyDown(object sender, KeyEventArgs e)
+        {
+            if (_playerOpen) return;
+            if ((Keyboard.Modifiers & ModifierKeys.Control) != 0 && e.Key == Key.K)
+            {
+                e.Handled = true;
+                _searchBox.Focus();
+                _searchBox.SelectAll();
+            }
+        }
+
+        private void ShowToast(string msg, bool error = false)
+        {
+            _toastText.Text = msg;
+            _toastText.Foreground = error ? CinemaTheme.DangerBrush : CinemaTheme.TextBrush;
+            _toastBanner.BorderBrush = error ? CinemaTheme.DangerBrush : CinemaTheme.AccentBorderBrush;
+            _toastBanner.Visibility = Visibility.Visible;
+            _toastTimer.Stop();
+            _toastTimer.Start();
+        }
+
+        private void OnWindowClosing(object sender, System.ComponentModel.CancelEventArgs e)
+        {
+            try
+            {
+                if (_loginView != null) _loginView.StopTimers();
+                if (_playerOverlay != null)
+                {
+                    _playerOverlay.SaveProgressNow();
+                    _playerOverlay.Close();
+                }
+                if (_mpvHost != null) _mpvHost.Shutdown();
+            }
+            catch { }
+        }
+    }
+}

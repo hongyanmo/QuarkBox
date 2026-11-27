@@ -1,0 +1,191 @@
+import SwiftUI
+import AppKit
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async {
+            for win in NSApp.windows {
+                win.titlebarAppearsTransparent = true
+                win.titleVisibility = .hidden
+                win.backgroundColor = CinemaTheme.nsBg
+                win.isMovableByWindowBackground = false
+            }
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+}
+
+@main
+struct QuarkBoxApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+    @StateObject private var app = AppState()
+
+    var body: some Scene {
+        WindowGroup("QuarkBox") {
+            RootShellView()
+                .environmentObject(app)
+                .preferredColorScheme(.dark)
+                .frame(minWidth: 1024, minHeight: 660)
+                .task {
+                    await app.bootstrap()
+                }
+        }
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1360, height: 860)
+        .commands {
+            CommandGroup(after: .textEditing) {
+                Button("搜索片库") {
+                    if app.isLoggedIn && app.playingSession == nil {
+                        app.showSearch.toggle()
+                    }
+                }
+                .keyboardShortcut("k", modifiers: .command)
+
+                Button("扫描夸克网盘") {
+                    if app.isLoggedIn { app.startScan() }
+                }
+                .keyboardShortcut("r", modifiers: .command)
+            }
+        }
+    }
+}
+
+struct RootShellView: View {
+    @EnvironmentObject var app: AppState
+
+    var body: some View {
+        ZStack {
+            CinemaTheme.bg.ignoresSafeArea()
+
+            if let session = app.playingSession {
+                PlayerView(session: session)
+                    .id(session.file.fid)
+            } else if !app.isLoggedIn {
+                LoginView()
+            } else {
+                ZStack(alignment: .top) {
+                    if let detail = app.selectedItem {
+                        DetailView(item: detail)
+                    } else {
+                        switch app.activeTab {
+                        case .home: HomeView()
+                        case .library: LibraryView()
+                        case .settings: SettingsView()
+                        }
+                    }
+
+                    floatingTopBar
+                }
+            }
+
+            if app.showSearch {
+                SearchOverlayView()
+            }
+
+            // Global Toast
+            if !app.toastMessage.isEmpty && app.playingSession == nil {
+                VStack {
+                    Spacer()
+                    Text(app.toastMessage)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(CinemaTheme.ivory)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .background(CinemaTheme.surfaceElevated)
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(CinemaTheme.amber.opacity(0.5), lineWidth: 1))
+                        .shadow(color: Color.black.opacity(0.5), radius: 14, y: 6)
+                        .padding(.bottom, 28)
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .sheet(isPresented: $app.showCookieSheet) {
+            CookieLoginSheet().environmentObject(app)
+        }
+        .sheet(isPresented: $app.showFolderPicker) {
+            FolderPickerSheet().environmentObject(app)
+        }
+        .sheet(item: $app.rematchTarget) { target in
+            RematchSheet(target: target).environmentObject(app)
+        }
+    }
+
+    private var floatingTopBar: some View {
+        HStack(spacing: 18) {
+            // Leave room for macOS traffic light buttons
+            Spacer().frame(width: 66)
+
+            HStack(spacing: 10) {
+                BrandMarkView(size: 26)
+                Text("QuarkBox")
+                    .font(.system(size: 16, weight: .bold, design: .rounded))
+                    .foregroundColor(CinemaTheme.ivory)
+            }
+            .onTapGesture {
+                app.selectedItem = nil
+                app.activeTab = .home
+            }
+
+            HStack(spacing: 6) {
+                ForEach(AppTab.allCases, id: \.self) { tab in
+                    let active = app.selectedItem == nil && app.activeTab == tab
+                    Button(tab.rawValue) {
+                        app.selectedItem = nil
+                        app.activeTab = tab
+                    }
+                    .buttonStyle(GlassPillButtonStyle(active: active, compact: true))
+                }
+            }
+            .padding(.leading, 10)
+
+            Spacer()
+
+            if app.scanProgress.running {
+                HStack(spacing: 8) {
+                    ProgressView().scaleEffect(0.65).tint(CinemaTheme.amber)
+                    Text("\(app.scanProgress.phase) \(app.scanProgress.detail)")
+                        .font(.system(size: 12))
+                        .foregroundColor(CinemaTheme.amber)
+                        .lineLimit(1)
+                        .frame(maxWidth: 220, alignment: .leading)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(CinemaTheme.amberSoft)
+                .clipShape(Capsule())
+            }
+
+            Button {
+                app.showSearch = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                    Text("搜索 ⌘K")
+                }
+            }
+            .buttonStyle(GlassPillButtonStyle(compact: true))
+
+            Button {
+                if app.scanProgress.running { app.cancelScan() } else { app.startScan() }
+            } label: {
+                Label(app.scanProgress.running ? "停止" : "同步网盘", systemImage: app.scanProgress.running ? "stop.fill" : "arrow.triangle.2.circlepath")
+            }
+            .buttonStyle(GlassPillButtonStyle(compact: true))
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .background(
+            LinearGradient(
+                colors: [CinemaTheme.bg.opacity(0.92), CinemaTheme.bg.opacity(0.65), Color.clear],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
+    }
+}

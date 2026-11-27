@@ -1,0 +1,774 @@
+package com.quarkbox.app.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.material.icons.rounded.VideoFile
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import coil.compose.AsyncImage
+import com.quarkbox.app.data.AppStore
+import com.quarkbox.app.data.MediaFile
+import com.quarkbox.app.data.MediaItem
+import com.quarkbox.app.data.MetaSearchResult
+import com.quarkbox.app.data.MetadataService
+import com.quarkbox.app.data.WatchProgress
+import com.quarkbox.app.data.formatDurationMs
+import com.quarkbox.app.data.formatFileSize
+import com.quarkbox.app.ui.components.MetaPill
+import com.quarkbox.app.ui.components.PosterArtwork
+import com.quarkbox.app.ui.theme.AdaptiveLayout
+import com.quarkbox.app.ui.theme.ObsidianColors
+import kotlinx.coroutines.launch
+
+@Composable
+fun MediaDetailScreen(
+    item: MediaItem,
+    progress: WatchProgress?,
+    store: AppStore,
+    metadataService: MetadataService,
+    adaptive: AdaptiveLayout,
+    onBack: () -> Unit,
+    onPlay: (MediaItem, MediaFile) -> Unit,
+    onItemUpdated: (MediaItem) -> Unit
+) {
+    var showRematchDialog by remember { mutableStateOf(false) }
+
+    val primaryFile = remember(item, progress) {
+        if (progress != null && progress.fid.isNotBlank()) {
+            item.files.firstOrNull { it.fid == progress.fid } ?: item.files.firstOrNull()
+        } else {
+            item.files.firstOrNull { it.fid == item.defaultFid } ?: item.files.firstOrNull()
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(ObsidianColors.Bg)) {
+        // Soft blurred cinema backdrop across top
+        Box(modifier = Modifier.fillMaxWidth().height(340.dp)) {
+            PosterArtwork(
+                item = item,
+                store = store,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .blur(30.dp)
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color(0x9908090C), Color(0xE808090C), ObsidianColors.Bg)
+                        )
+                    )
+            )
+        }
+
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Top Nav Bar
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+            ) {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(Color(0x7008090C))
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "返回",
+                        tint = ObsidianColors.TextPrimary
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = item.title,
+                    color = ObsidianColors.TextPrimary,
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(
+                    onClick = { showRematchDialog = true },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.55f)),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Icon(Icons.Rounded.AutoAwesome, null, tint = ObsidianColors.Amber, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("匹配海报", color = ObsidianColors.AmberBright, style = MaterialTheme.typography.labelLarge)
+                }
+            }
+
+            if (adaptive.useSplitDetail) {
+                // Tablet / Foldable / Landscape 2-Pane Split Layout
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(28.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = adaptive.horizontalPadding, vertical = 10.dp)
+                ) {
+                    // Left fixed poster + action column
+                    Column(
+                        modifier = Modifier
+                            .width(260.dp)
+                            .verticalScroll(rememberScrollState())
+                            .padding(bottom = 24.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(2f / 3f)
+                                .clip(RoundedCornerShape(16.dp))
+                                .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(16.dp))
+                        ) {
+                            PosterArtwork(item = item, store = store, modifier = Modifier.fillMaxSize())
+                        }
+                        Spacer(Modifier.height(16.dp))
+                        if (primaryFile != null) {
+                            PlayPrimaryButton(
+                                item = item,
+                                primaryFile = primaryFile,
+                                progress = progress,
+                                onClick = { onPlay(item, primaryFile) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        DetailTechCard(item = item)
+                    }
+
+                    // Right scrollable metadata & episode grid
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .verticalScroll(rememberScrollState())
+                            .padding(bottom = 32.dp)
+                    ) {
+                        DetailMetadataBlock(item = item)
+                        Spacer(Modifier.height(20.dp))
+                        DetailEpisodesAndFiles(
+                            item = item,
+                            progress = progress,
+                            adaptive = adaptive,
+                            onPlayFile = { onPlay(item, it) }
+                        )
+                    }
+                }
+            } else {
+                // Compact Phone Vertical Layout
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = adaptive.horizontalPadding)
+                        .padding(top = 8.dp, bottom = 32.dp)
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalAlignment = Alignment.Top,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(122.dp)
+                                .aspectRatio(2f / 3f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .border(1.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(14.dp))
+                        ) {
+                            PosterArtwork(item = item, store = store, modifier = Modifier.fillMaxSize())
+                        }
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = item.title,
+                                color = ObsidianColors.TextPrimary,
+                                style = MaterialTheme.typography.headlineMedium,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val orig = item.meta?.originalTitle.orEmpty()
+                            if (orig.isNotBlank() && orig != item.title) {
+                                Text(
+                                    text = orig,
+                                    color = ObsidianColors.TextMuted,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            DetailBadgesRow(item = item)
+                            val dirs = item.meta?.directors?.take(2)?.joinToString(" / ").orEmpty()
+                            if (dirs.isNotBlank()) {
+                                Spacer(Modifier.height(8.dp))
+                                Text("导演：$dirs", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(18.dp))
+                    if (primaryFile != null) {
+                        PlayPrimaryButton(
+                            item = item,
+                            primaryFile = primaryFile,
+                            progress = progress,
+                            onClick = { onPlay(item, primaryFile) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    Spacer(Modifier.height(18.dp))
+                    DetailSynopsisAndCast(item = item)
+                    Spacer(Modifier.height(20.dp))
+                    DetailEpisodesAndFiles(
+                        item = item,
+                        progress = progress,
+                        adaptive = adaptive,
+                        onPlayFile = { onPlay(item, it) }
+                    )
+                }
+            }
+        }
+    }
+
+    if (showRematchDialog) {
+        MetadataRematchDialog(
+            item = item,
+            metadataService = metadataService,
+            onDismiss = { showRematchDialog = false },
+            onApplied = { updated ->
+                onItemUpdated(updated)
+                showRematchDialog = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun PlayPrimaryButton(
+    item: MediaItem,
+    primaryFile: MediaFile,
+    progress: WatchProgress?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val label = if (progress != null && progress.positionMs > 10_000L && !progress.isCompleted) {
+        val ep = if (item.isTv && progress.episodeLabel.isNotBlank()) "${progress.episodeLabel} · " else ""
+        "继续播放 ${ep}${formatDurationMs(progress.positionMs)}"
+    } else if (item.isTv) {
+        "播放 ${primaryFile.displayEpisodeLabel(0)}"
+    } else {
+        "立即播放"
+    }
+
+    Button(
+        onClick = onClick,
+        colors = ButtonDefaults.buttonColors(
+            containerColor = ObsidianColors.Amber,
+            contentColor = ObsidianColors.OnAmber
+        ),
+        shape = RoundedCornerShape(12.dp),
+        contentPadding = PaddingValues(vertical = 13.dp, horizontal = 18.dp),
+        modifier = modifier
+    ) {
+        Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(label, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DetailBadgesRow(item: MediaItem) {
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        if (item.rating > 0.1) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(ObsidianColors.AmberDim)
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
+            ) {
+                Icon(Icons.Rounded.Star, null, tint = ObsidianColors.Amber, modifier = Modifier.size(13.dp))
+                Spacer(Modifier.width(3.dp))
+                Text(
+                    text = String.format("%.1f 豆瓣", item.rating),
+                    color = ObsidianColors.AmberBright,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+        if (item.year != null) MetaPill(item.year.toString())
+        if (item.bestQuality.label.isNotBlank()) MetaPill(item.bestQuality.label, accent = item.has4K)
+        item.meta?.durations?.firstOrNull()?.let { MetaPill(it) }
+        item.meta?.countries?.firstOrNull()?.let { MetaPill(it) }
+    }
+}
+
+@Composable
+private fun DetailMetadataBlock(item: MediaItem) {
+    Text(
+        text = item.title,
+        color = ObsidianColors.TextPrimary,
+        style = MaterialTheme.typography.headlineLarge
+    )
+    val orig = item.meta?.originalTitle.orEmpty()
+    if (orig.isNotBlank() && orig != item.title) {
+        Spacer(Modifier.height(4.dp))
+        Text(orig, color = ObsidianColors.TextMuted, style = MaterialTheme.typography.titleMedium)
+    }
+    Spacer(Modifier.height(12.dp))
+    DetailBadgesRow(item = item)
+    val genres = item.meta?.genres?.joinToString(" / ").orEmpty()
+    if (genres.isNotBlank()) {
+        Spacer(Modifier.height(10.dp))
+        Text(genres, color = ObsidianColors.AmberBright.copy(alpha = 0.9f), style = MaterialTheme.typography.labelLarge)
+    }
+    Spacer(Modifier.height(14.dp))
+    DetailSynopsisAndCast(item = item)
+}
+
+@Composable
+private fun DetailSynopsisAndCast(item: MediaItem) {
+    val intro = item.meta?.intro.orEmpty()
+    if (intro.isNotBlank()) {
+        Text("剧情简介", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.height(6.dp))
+        Text(intro, color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.bodyMedium)
+        Spacer(Modifier.height(14.dp))
+    }
+    val dirs = item.meta?.directors.orEmpty()
+    val acts = item.meta?.actors.orEmpty()
+    if (dirs.isNotEmpty() || acts.isNotEmpty()) {
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = ObsidianColors.Surface,
+            border = BorderStroke(1.dp, ObsidianColors.BorderSubtle),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (dirs.isNotEmpty()) {
+                    Text(
+                        text = "导演：${dirs.joinToString(" / ")}",
+                        color = ObsidianColors.TextSecondary,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+                if (acts.isNotEmpty()) {
+                    Text(
+                        text = "主演：${acts.take(10).joinToString(" / ")}",
+                        color = ObsidianColors.TextSecondary,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailTechCard(item: MediaItem) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = ObsidianColors.Surface,
+        border = BorderStroke(1.dp, ObsidianColors.BorderSubtle),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("资源信息", color = ObsidianColors.AmberBright, style = MaterialTheme.typography.labelLarge)
+            val f = item.files.firstOrNull()
+            if (f != null) {
+                Text("格式：${f.ext.uppercase()} · ${formatFileSize(f.size)}", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelMedium)
+                if (f.quality.codec.isNotBlank()) {
+                    Text("编码：${f.quality.codec}", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+            Text("外挂字幕：${item.subtitles.size} 条已匹配", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelMedium)
+            if (item.sourceRootName.isNotBlank()) {
+                Text("来源目录：${item.sourceRootName}", color = ObsidianColors.TextMuted, style = MaterialTheme.typography.labelSmall)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailEpisodesAndFiles(
+    item: MediaItem,
+    progress: WatchProgress?,
+    adaptive: AdaptiveLayout,
+    onPlayFile: (MediaFile) -> Unit
+) {
+    if (item.isTv && item.files.isNotEmpty()) {
+        val seasons = remember(item.files) {
+            item.files.map { it.season ?: 1 }.distinct().sorted()
+        }
+        var selectedSeason by remember(seasons) { mutableStateOf(seasons.firstOrNull() ?: 1) }
+        val seasonFiles = remember(item.files, selectedSeason) {
+            item.files.filter { (it.season ?: 1) == selectedSeason }
+        }
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("选集播放", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.titleLarge)
+            Spacer(Modifier.width(8.dp))
+            Text("共 ${item.files.size} 集", color = ObsidianColors.TextMuted, style = MaterialTheme.typography.labelMedium)
+        }
+
+        if (seasons.size > 1) {
+            Spacer(Modifier.height(10.dp))
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(seasons) { s ->
+                    val sel = s == selectedSeason
+                    FilterChip(
+                        selected = sel,
+                        onClick = { selectedSeason = s },
+                        label = { Text("第 $s 季") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = ObsidianColors.AmberDim,
+                            selectedLabelColor = ObsidianColors.AmberBright,
+                            containerColor = ObsidianColors.Surface,
+                            labelColor = ObsidianColors.TextSecondary
+                        )
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+        val cols = adaptive.episodeColumns
+        val rows = seasonFiles.chunked(cols)
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            rows.forEachIndexed { rIdx, rowFiles ->
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    rowFiles.forEachIndexed { cIdx, file ->
+                        val globalIdx = rIdx * cols + cIdx
+                        val isPlayingThis = progress?.fid == file.fid
+                        val epNum = file.episode?.toString() ?: (globalIdx + 1).toString()
+                        Surface(
+                            onClick = { onPlayFile(file) },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isPlayingThis) ObsidianColors.AmberDim else ObsidianColors.SurfaceElevated,
+                            border = BorderStroke(
+                                1.dp,
+                                if (isPlayingThis) ObsidianColors.Amber else ObsidianColors.Border
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = epNum,
+                                    color = if (isPlayingThis) ObsidianColors.AmberBright else ObsidianColors.TextPrimary,
+                                    fontWeight = if (isPlayingThis) FontWeight.Bold else FontWeight.Medium,
+                                    fontSize = 15.sp
+                                )
+                            }
+                        }
+                    }
+                    repeat(cols - rowFiles.size) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    } else if (item.files.isNotEmpty()) {
+        // Movie file version list
+        Text("视频文件", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.titleLarge)
+        Spacer(Modifier.height(10.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            item.files.forEach { file ->
+                Surface(
+                    onClick = { onPlayFile(file) },
+                    shape = RoundedCornerShape(12.dp),
+                    color = ObsidianColors.Surface,
+                    border = BorderStroke(1.dp, ObsidianColors.BorderSubtle),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(14.dp)
+                    ) {
+                        Icon(Icons.Rounded.VideoFile, null, tint = ObsidianColors.Amber, modifier = Modifier.size(24.dp))
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = file.name,
+                                color = ObsidianColors.TextPrimary,
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = listOfNotNull(
+                                    file.quality.label.ifBlank { null },
+                                    formatFileSize(file.size).ifBlank { null }
+                                ).joinToString(" · "),
+                                color = ObsidianColors.TextMuted,
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                        Icon(Icons.Rounded.PlayArrow, null, tint = ObsidianColors.Amber)
+                    }
+                }
+            }
+        }
+    }
+
+    if (item.subtitles.isNotEmpty()) {
+        Spacer(Modifier.height(20.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Rounded.Subtitles, null, tint = ObsidianColors.Success, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("已自动关联云端外挂字幕 (${item.subtitles.size})", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.titleMedium)
+        }
+        Spacer(Modifier.height(8.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            item.subtitles.take(5).forEach { sub ->
+                Text(
+                    text = "• ${sub.name}",
+                    color = ObsidianColors.TextSecondary,
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+/* ==================== Manual Poster / Metadata Rematch Dialog ==================== */
+
+@Composable
+private fun MetadataRematchDialog(
+    item: MediaItem,
+    metadataService: MetadataService,
+    onDismiss: () -> Unit,
+    onApplied: (MediaItem) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var query by remember { mutableStateOf(item.title) }
+    var searching by remember { mutableStateOf(false) }
+    var applyingId by remember { mutableStateOf<String?>(null) }
+    var results by remember { mutableStateOf<List<MetaSearchResult>>(emptyList()) }
+
+    fun doSearch() {
+        val q = query.trim()
+        if (q.isEmpty()) return
+        searching = true
+        scope.launch {
+            results = runCatching { metadataService.search(q) }.getOrDefault(emptyList())
+            searching = false
+        }
+    }
+
+    LaunchedEffect(Unit) { doSearch() }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = ObsidianColors.Surface,
+            border = BorderStroke(1.dp, ObsidianColors.Border),
+            modifier = Modifier
+                .padding(16.dp)
+                .widthIn(max = 560.dp)
+                .fillMaxWidth()
+                .heightIn(max = 640.dp)
+        ) {
+            Column(modifier = Modifier.padding(18.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("匹配海报与元数据", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Rounded.Close, "关闭", tint = ObsidianColors.TextSecondary)
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        singleLine = true,
+                        placeholder = { Text("输入片名或英文原名…") },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ObsidianColors.Amber,
+                            unfocusedBorderColor = ObsidianColors.Border,
+                            focusedTextColor = ObsidianColors.TextPrimary,
+                            unfocusedTextColor = ObsidianColors.TextPrimary
+                        ),
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = { doSearch() },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ObsidianColors.Amber,
+                            contentColor = ObsidianColors.OnAmber
+                        ),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(Icons.Rounded.Search, null, modifier = Modifier.size(18.dp))
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                when {
+                    searching -> {
+                        Box(modifier = Modifier.fillMaxWidth().height(220.dp), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(color = ObsidianColors.Amber)
+                        }
+                    }
+                    results.isEmpty() -> {
+                        Box(modifier = Modifier.fillMaxWidth().height(180.dp), contentAlignment = Alignment.Center) {
+                            Text("未找到结果，试试精简片名或输入中文译名", color = ObsidianColors.TextMuted)
+                        }
+                    }
+                    else -> {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f, fill = false)
+                        ) {
+                            items(results, key = { "${it.source}_${it.id}_${it.title}" }) { r ->
+                                val isApplying = applyingId == r.id
+                                Surface(
+                                    onClick = {
+                                        if (applyingId != null) return@Surface
+                                        applyingId = r.id
+                                        scope.launch {
+                                            val updated = metadataService.applySearchResult(item, r)
+                                            onApplied(updated)
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = ObsidianColors.Card,
+                                    border = BorderStroke(1.dp, ObsidianColors.BorderSubtle),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(10.dp)
+                                    ) {
+                                        AsyncImage(
+                                            model = r.img,
+                                            contentDescription = r.title,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .width(56.dp)
+                                                .height(82.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(ObsidianColors.SurfaceElevated)
+                                        )
+                                        Spacer(Modifier.width(12.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(r.title, color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            val metaLine = listOfNotNull(
+                                                r.year?.toString(),
+                                                if (r.rating > 0.1) "★ ${String.format("%.1f", r.rating)}" else null,
+                                                if (r.isTv) "剧集" else "电影",
+                                                r.source.uppercase()
+                                            ).joinToString(" · ")
+                                            Text(metaLine, color = ObsidianColors.AmberBright, style = MaterialTheme.typography.labelMedium)
+                                            if (r.genres.isNotEmpty() || r.actors.isNotEmpty()) {
+                                                Text(
+                                                    text = (r.genres.take(3) + r.actors.take(3)).joinToString(" / "),
+                                                    color = ObsidianColors.TextMuted,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                        if (isApplying) {
+                                            CircularProgressIndicator(
+                                                color = ObsidianColors.Amber,
+                                                strokeWidth = 2.dp,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,1825 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Effects;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+
+namespace QuarkBoxNative
+{
+    public class ResumeSummary
+    {
+        public string Fid = "";
+        public double Time;
+        public double Duration;
+        public long At;
+        public double Pct;
+        public string EpLabel = "";
+        public int Mins;
+        public int RemainMins;
+    }
+
+    public static class MainViews
+    {
+        public static ResumeSummary GetResume(MediaItem item, AppStore store)
+        {
+            if (item == null || store == null) return null;
+            ItemProgress ip;
+            if (!store.Progress.TryGetValue(item.Id, out ip) || ip == null) return null;
+            FileProgress fp = null;
+            string fid = ip.LastFid;
+            if (!string.IsNullOrEmpty(fid)) ip.Files.TryGetValue(fid, out fp);
+            if (fp == null)
+            {
+                foreach (var kv in ip.Files)
+                {
+                    if (kv.Value.Time > 20 && (kv.Value.Duration <= 0 || kv.Value.Time < kv.Value.Duration - 20))
+                    {
+                        fid = kv.Key;
+                        fp = kv.Value;
+                        break;
+                    }
+                }
+            }
+            if (fp == null || fp.Time <= 20) return null;
+            if (fp.Duration > 0 && fp.Time >= fp.Duration - 20) return null;
+
+            var f = item.Files.Find(delegate(MediaFile x) { return x.Fid == fid; });
+            return new ResumeSummary
+            {
+                Fid = fid,
+                Time = fp.Time,
+                Duration = fp.Duration,
+                At = fp.At,
+                Pct = fp.Duration > 0 ? Math.Max(3, Math.Min(100, (fp.Time / fp.Duration) * 100.0)) : 8,
+                EpLabel = (item.Kind == "tv" && f != null && f.Episode.HasValue) ? ("第 " + f.Episode.Value + " 集") : "",
+                Mins = Math.Max(1, (int)Math.Floor(fp.Time / 60.0)),
+                RemainMins = fp.Duration > fp.Time ? Math.Max(1, (int)Math.Ceiling((fp.Duration - fp.Time) / 60.0)) : 0
+            };
+        }
+
+        /* =================================================================
+           PosterCard — 2:3 Cinema Poster
+           ================================================================= */
+        public static FrameworkElement CreatePosterCard(
+            MediaItem item,
+            AppStore store,
+            MetadataService meta,
+            Action<MediaItem> onOpen,
+            Action<MediaItem, string> onPlay,
+            double width = 176)
+        {
+            double height = Math.Round(width * 1.5);
+            var resume = GetResume(item, store);
+
+            var root = new StackPanel
+            {
+                Width = width,
+                Margin = new Thickness(0, 0, 18, 22),
+                Cursor = Cursors.Hand
+            };
+
+            var artBorder = new Border
+            {
+                Width = width,
+                Height = height,
+                CornerRadius = new CornerRadius(13),
+                Background = ImageCache.FallbackPosterBrush(item.DisplayTitle),
+                BorderBrush = CinemaTheme.LineBrush,
+                BorderThickness = new Thickness(1),
+                ClipToBounds = true
+            };
+
+            var artGrid = new Grid
+            {
+                Clip = new RectangleGeometry(new Rect(0, 0, width, height), 12, 12)
+            };
+
+            // Fallback title text behind image
+            var fbStack = new StackPanel
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(14)
+            };
+            fbStack.Children.Add(new TextBlock
+            {
+                Text = item.DisplayTitle.Length > 0 ? item.DisplayTitle.Substring(0, 1) : "?",
+                FontSize = 42,
+                FontWeight = FontWeights.ExtraBold,
+                Foreground = new SolidColorBrush(Color.FromArgb(48, 255, 255, 255)),
+                HorizontalAlignment = HorizontalAlignment.Center
+            });
+            fbStack.Children.Add(new TextBlock
+            {
+                Text = item.DisplayTitle,
+                FontSize = 13,
+                FontWeight = FontWeights.Bold,
+                Foreground = CinemaTheme.TextBrush,
+                TextAlignment = TextAlignment.Center,
+                TextWrapping = TextWrapping.Wrap,
+                MaxHeight = 56,
+                Margin = new Thickness(0, 6, 0, 0)
+            });
+            artGrid.Children.Add(fbStack);
+
+            var img = new Image { Stretch = Stretch.UniformToFill };
+            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+            ImageCache.LoadCoverInto(img, item, store, meta, 340);
+            artGrid.Children.Add(img);
+
+            // Top badges
+            var topGrid = new Grid { VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(8) };
+            string res = item.ResolutionBadge;
+            if (!string.IsNullOrEmpty(res))
+            {
+                var qb = new Border
+                {
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    CornerRadius = new CornerRadius(6),
+                    Background = new SolidColorBrush(Color.FromArgb(180, 9, 10, 15)),
+                    BorderBrush = CinemaTheme.LineStrongBrush,
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(6, 2, 6, 2),
+                    Child = new TextBlock { Text = res, FontSize = 10, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush }
+                };
+                topGrid.Children.Add(qb);
+            }
+            if (item.RatingValue > 0)
+            {
+                var rRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                rRow.Children.Add(CinemaTheme.MakeIcon("star", 10, CinemaTheme.AccentBrush));
+                rRow.Children.Add(new TextBlock
+                {
+                    Text = item.RatingValue.ToString("0.0"),
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = CinemaTheme.Accent2Brush,
+                    Margin = new Thickness(3, 0, 0, 0)
+                });
+                var rb = new Border
+                {
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    CornerRadius = new CornerRadius(6),
+                    Background = new SolidColorBrush(Color.FromArgb(185, 9, 10, 15)),
+                    BorderBrush = CinemaTheme.AccentBorderBrush,
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(6, 2, 6, 2),
+                    Child = rRow
+                };
+                topGrid.Children.Add(rb);
+            }
+            artGrid.Children.Add(topGrid);
+
+            // Hover scrim + Play FAB
+            var scrim = new Grid
+            {
+                Background = new SolidColorBrush(Color.FromArgb(128, 9, 10, 15)),
+                Opacity = 0
+            };
+            var playFab = new Button
+            {
+                Width = 48,
+                Height = 48,
+                Background = CinemaTheme.IvoryBrush,
+                BorderThickness = new Thickness(0),
+                Cursor = Cursors.Hand,
+                Template = CinemaTheme.RoundedButtonTemplate(24),
+                Content = CinemaTheme.MakeIcon("play", 20, CinemaTheme.DarkTextBrush),
+                Padding = new Thickness(2, 0, 0, 0)
+            };
+            playFab.MouseEnter += delegate { playFab.Background = CinemaTheme.AccentBrush; };
+            playFab.MouseLeave += delegate { playFab.Background = CinemaTheme.IvoryBrush; };
+            playFab.Click += delegate(object s, RoutedEventArgs e)
+            {
+                e.Handled = true;
+                if (onPlay != null) onPlay(item, resume != null ? resume.Fid : null);
+            };
+            scrim.Children.Add(playFab);
+            artGrid.Children.Add(scrim);
+
+            // Progress bar
+            if (resume != null)
+            {
+                var pb = new Grid { VerticalAlignment = VerticalAlignment.Bottom, Height = 3.5, Background = new SolidColorBrush(Color.FromArgb(55, 255, 255, 255)) };
+                pb.Children.Add(new Border
+                {
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    Width = width * (resume.Pct / 100.0),
+                    Background = CinemaTheme.AccentBrush
+                });
+                artGrid.Children.Add(pb);
+            }
+
+            artBorder.Child = artGrid;
+            root.Children.Add(artBorder);
+
+            // Title & metadata subtitle
+            root.Children.Add(new TextBlock
+            {
+                Text = item.DisplayTitle,
+                FontSize = 13.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = CinemaTheme.TextBrush,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(2, 9, 2, 0),
+                ToolTip = item.DisplayTitle
+            });
+
+            string subLine = (item.Year.HasValue ? item.Year.Value.ToString() : "—") + " · " +
+                (item.Kind == "tv" ? (item.EpisodeTotal > 0 ? ("全 " + item.EpisodeTotal + " 集") : "剧集") : "电影");
+            root.Children.Add(new TextBlock
+            {
+                Text = subLine,
+                FontSize = 11.5,
+                Foreground = CinemaTheme.Muted2Brush,
+                Margin = new Thickness(2, 3, 2, 0)
+            });
+
+            var liftTx = new TranslateTransform(0, 0);
+            artBorder.RenderTransform = liftTx;
+            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+
+            root.MouseEnter += delegate
+            {
+                scrim.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease });
+                liftTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-5.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = ease });
+                artBorder.BorderBrush = CinemaTheme.AccentBorderBrush;
+            };
+            root.MouseLeave += delegate
+            {
+                scrim.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = ease });
+                liftTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease });
+                artBorder.BorderBrush = CinemaTheme.LineBrush;
+            };
+            root.MouseLeftButtonUp += delegate
+            {
+                if (onOpen != null) onOpen(item);
+            };
+
+            return root;
+        }
+
+        /* =================================================================
+           ContinueCard — 16:9 Landscape Cinema Resume Card
+           ================================================================= */
+        private static FrameworkElement CreateContinueCard(
+            MediaItem item,
+            ResumeSummary resume,
+            AppStore store,
+            MetadataService meta,
+            Action<MediaItem> onOpen,
+            Action<MediaItem, string> onPlay)
+        {
+            const double w = 290;
+            const double h = 164;
+
+            var card = new Border
+            {
+                Width = w,
+                Height = h,
+                CornerRadius = new CornerRadius(14),
+                Background = ImageCache.FallbackPosterBrush(item.DisplayTitle),
+                BorderBrush = CinemaTheme.LineBrush,
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(0, 0, 16, 0),
+                Cursor = Cursors.Hand,
+                ClipToBounds = true
+            };
+
+            var g = new Grid { Clip = new RectangleGeometry(new Rect(0, 0, w, h), 13, 13) };
+
+            var img = new Image { Stretch = Stretch.UniformToFill };
+            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+            ImageCache.LoadCoverInto(img, item, store, meta, 480);
+            g.Children.Add(img);
+
+            g.Children.Add(new Border
+            {
+                Background = new LinearGradientBrush(
+                    new GradientStopCollection
+                    {
+                        new GradientStop(Color.FromArgb(40, 9, 10, 15), 0),
+                        new GradientStop(Color.FromArgb(115, 9, 10, 15), 0.5),
+                        new GradientStop(Color.FromArgb(242, 9, 10, 15), 1)
+                    }, 90)
+            });
+
+            var playCircle = new Border
+            {
+                Width = 46,
+                Height = 46,
+                CornerRadius = new CornerRadius(23),
+                Background = new SolidColorBrush(Color.FromArgb(230, 255, 255, 255)),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 0, 22),
+                Padding = new Thickness(2, 0, 0, 0),
+                Child = CinemaTheme.MakeIcon("play", 19, CinemaTheme.DarkTextBrush)
+            };
+            g.Children.Add(playCircle);
+
+            var infoBtn = CinemaTheme.CreateIconButton("info", 30, 15);
+            infoBtn.HorizontalAlignment = HorizontalAlignment.Right;
+            infoBtn.VerticalAlignment = VerticalAlignment.Top;
+            infoBtn.Margin = new Thickness(0, 8, 8, 0);
+            infoBtn.Background = new SolidColorBrush(Color.FromArgb(165, 9, 10, 15));
+            infoBtn.Opacity = 0;
+            infoBtn.ToolTip = "影片详情";
+            infoBtn.Click += delegate(object s, RoutedEventArgs e)
+            {
+                e.Handled = true;
+                if (onOpen != null) onOpen(item);
+            };
+            g.Children.Add(infoBtn);
+
+            var metaStack = new StackPanel
+            {
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(14, 0, 14, 12)
+            };
+            metaStack.Children.Add(new TextBlock
+            {
+                Text = item.DisplayTitle,
+                FontSize = 14.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = CinemaTheme.TextBrush,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            string sub = (resume.EpLabel.Length > 0 ? resume.EpLabel + " · " : "") +
+                (resume.RemainMins > 0 ? ("剩余 " + resume.RemainMins + " 分钟") : ("已看 " + resume.Mins + " 分钟"));
+            metaStack.Children.Add(new TextBlock
+            {
+                Text = sub,
+                FontSize = 12,
+                Foreground = CinemaTheme.MutedBrush,
+                Margin = new Thickness(0, 2, 0, 0)
+            });
+            g.Children.Add(metaStack);
+
+            var pb = new Grid { VerticalAlignment = VerticalAlignment.Bottom, Height = 3.5, Background = new SolidColorBrush(Color.FromArgb(55, 255, 255, 255)) };
+            pb.Children.Add(new Border { HorizontalAlignment = HorizontalAlignment.Left, Width = w * (resume.Pct / 100.0), Background = CinemaTheme.AccentBrush });
+            g.Children.Add(pb);
+
+            card.Child = g;
+            card.MouseEnter += delegate
+            {
+                card.BorderBrush = CinemaTheme.AccentBorderBrush;
+                playCircle.Background = CinemaTheme.AccentBrush;
+                infoBtn.Opacity = 1;
+            };
+            card.MouseLeave += delegate
+            {
+                card.BorderBrush = CinemaTheme.LineBrush;
+                playCircle.Background = new SolidColorBrush(Color.FromArgb(230, 255, 255, 255));
+                infoBtn.Opacity = 0;
+            };
+            card.MouseLeftButtonUp += delegate { if (onPlay != null) onPlay(item, resume.Fid); };
+            return card;
+        }
+
+        private static FrameworkElement CreateHorizontalShelf(
+            string title,
+            string subtitle,
+            List<FrameworkElement> cards,
+            Action onMore = null)
+        {
+            if (cards == null || cards.Count == 0) return null;
+            var section = new StackPanel { Margin = new Thickness(0, 0, 0, 34) };
+
+            var head = new Grid { Margin = new Thickness(0, 0, 0, 14) };
+            var left = new StackPanel();
+            left.Children.Add(new TextBlock { Text = title, FontSize = 20, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush });
+            if (!string.IsNullOrEmpty(subtitle))
+                left.Children.Add(new TextBlock { Text = subtitle, FontSize = 12, Foreground = CinemaTheme.Muted2Brush, Margin = new Thickness(0, 2, 0, 0) });
+            head.Children.Add(left);
+
+            var right = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+            var sv = new ScrollViewer
+            {
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                PanningMode = PanningMode.HorizontalOnly
+            };
+            var rowPanel = new StackPanel { Orientation = Orientation.Horizontal };
+            foreach (var c in cards) rowPanel.Children.Add(c);
+            sv.Content = rowPanel;
+
+            // Smooth horizontal scroll helper for < / > buttons & Shift+Wheel
+            double hTarget = 0;
+            bool hAnimating = false;
+            EventHandler hTick = null;
+            hTick = delegate
+            {
+                double cur = sv.HorizontalOffset;
+                double diff = hTarget - cur;
+                if (Math.Abs(diff) < 0.8)
+                {
+                    sv.ScrollToHorizontalOffset(hTarget);
+                    hAnimating = false;
+                    CompositionTarget.Rendering -= hTick;
+                }
+                else
+                {
+                    sv.ScrollToHorizontalOffset(cur + diff * 0.24);
+                }
+            };
+            Action<double> smoothScrollH = delegate(double delta)
+            {
+                if (!hAnimating) hTarget = sv.HorizontalOffset;
+                hTarget = Math.Max(0, Math.Min(sv.ScrollableWidth, hTarget + delta));
+                if (!hAnimating)
+                {
+                    hAnimating = true;
+                    CompositionTarget.Rendering += hTick;
+                }
+            };
+            sv.Unloaded += delegate
+            {
+                if (hAnimating)
+                {
+                    hAnimating = false;
+                    CompositionTarget.Rendering -= hTick;
+                }
+            };
+
+            // CRITICAL FIX: Nested WPF ScrollViewer swallows vertical MouseWheel even when VerticalScrollBarVisibility=Disabled!
+            // Shift+Wheel scrolls shelf horizontally; normal Wheel bubbles up to outer vertical page ScrollViewer.
+            sv.PreviewMouseWheel += delegate(object sender, MouseWheelEventArgs e)
+            {
+                if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0)
+                {
+                    e.Handled = true;
+                    smoothScrollH(-e.Delta * 1.4);
+                    return;
+                }
+                e.Handled = true;
+                var parent = sv.Parent as UIElement;
+                if (parent != null)
+                {
+                    var bubble = new MouseWheelEventArgs(e.MouseDevice, e.Timestamp, e.Delta)
+                    {
+                        RoutedEvent = UIElement.MouseWheelEvent,
+                        Source = sender
+                    };
+                    parent.RaiseEvent(bubble);
+                }
+            };
+
+            var btnL = CinemaTheme.CreateIconButton("back", 32, 15, CinemaTheme.MutedBrush);
+            var btnR = CinemaTheme.CreateIconButton("chevronRight", 32, 15, CinemaTheme.MutedBrush);
+            btnL.Click += delegate { smoothScrollH(-560); };
+            btnR.Click += delegate { smoothScrollH(560); };
+            right.Children.Add(btnL);
+            right.Children.Add(btnR);
+
+            if (onMore != null)
+            {
+                var more = new Button
+                {
+                    Content = new TextBlock { Text = "全部 ›", FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = CinemaTheme.MutedBrush },
+                    Background = Brushes.Transparent,
+                    BorderThickness = new Thickness(0),
+                    Padding = new Thickness(10, 4, 4, 4),
+                    Cursor = Cursors.Hand,
+                    Template = CinemaTheme.RoundedButtonTemplate(6)
+                };
+                more.MouseEnter += delegate { ((TextBlock)more.Content).Foreground = CinemaTheme.Accent2Brush; };
+                more.MouseLeave += delegate { ((TextBlock)more.Content).Foreground = CinemaTheme.MutedBrush; };
+                more.Click += delegate { onMore(); };
+                right.Children.Add(more);
+            }
+            head.Children.Add(right);
+            section.Children.Add(head);
+            section.Children.Add(sv);
+            return section;
+        }
+
+        /* =================================================================
+           HomeView
+           ================================================================= */
+        public static FrameworkElement BuildHomeView(
+            AppStore store,
+            MetadataService meta,
+            bool scanning,
+            Action<MediaItem> onOpen,
+            Action<MediaItem, string> onPlay,
+            Action<string> onNavigate,
+            Action onPickFolder,
+            Action onScanAll)
+        {
+            var items = store.Library;
+            if (items.Count == 0)
+            {
+                return BuildEmptyLibrary(scanning, onPickFolder, onScanAll);
+            }
+
+            var root = new StackPanel { Margin = new Thickness(0, 0, 0, 48) };
+
+            // 1. Full-bleed Hero showcase
+            var heroList = items
+                .OrderByDescending(delegate(MediaItem x) { return (string.IsNullOrEmpty(x.Cover) && string.IsNullOrEmpty(x.CoverRemote)) ? -1.0 : x.RatingValue; })
+                .Take(5)
+                .ToList();
+            root.Children.Add(BuildHeroBanner(heroList, store, meta, onOpen, onPlay));
+
+            var body = new StackPanel { MaxWidth = 1420, Margin = new Thickness(44, 10, 44, 0) };
+
+            // 2. Continue watching (16:9 wide cards)
+            var contPairs = new List<Tuple<MediaItem, ResumeSummary>>();
+            foreach (var it in items)
+            {
+                var r = GetResume(it, store);
+                if (r != null) contPairs.Add(Tuple.Create(it, r));
+            }
+            contPairs.Sort(delegate(Tuple<MediaItem, ResumeSummary> a, Tuple<MediaItem, ResumeSummary> b) { return b.Item2.At.CompareTo(a.Item2.At); });
+            if (contPairs.Count > 0)
+            {
+                var cCards = new List<FrameworkElement>();
+                foreach (var pair in contPairs.Take(10))
+                    cCards.Add(CreateContinueCard(pair.Item1, pair.Item2, store, meta, onOpen, onPlay));
+                body.Children.Add(CreateHorizontalShelf("继续观看", "从上次离开的瞬间接着看", cCards));
+            }
+
+            // 3. Recently added
+            var recent = items.OrderByDescending(delegate(MediaItem x) { return x.AddedAt; }).Take(14).ToList();
+            var rCards = new List<FrameworkElement>();
+            foreach (var it in recent) rCards.Add(CreatePosterCard(it, store, meta, onOpen, onPlay));
+            body.Children.Add(CreateHorizontalShelf("最近入库", "最新整理进入片库的影视", rCards, delegate { onNavigate("movies"); }));
+
+            // 4. Top movies
+            var movies = items.Where(delegate(MediaItem x) { return x.Kind == "movie"; })
+                .OrderByDescending(delegate(MediaItem x) { return x.RatingValue; }).Take(14).ToList();
+            if (movies.Count > 0)
+            {
+                var mCards = new List<FrameworkElement>();
+                foreach (var it in movies) mCards.Add(CreatePosterCard(it, store, meta, onOpen, onPlay));
+                body.Children.Add(CreateHorizontalShelf("高分电影", "精选高口碑电影", mCards, delegate { onNavigate("movies"); }));
+            }
+
+            // 5. Top TV
+            var tvs = items.Where(delegate(MediaItem x) { return x.Kind == "tv"; })
+                .OrderByDescending(delegate(MediaItem x) { return x.RatingValue; }).Take(14).ToList();
+            if (tvs.Count > 0)
+            {
+                var tCards = new List<FrameworkElement>();
+                foreach (var it in tvs) tCards.Add(CreatePosterCard(it, store, meta, onOpen, onPlay));
+                body.Children.Add(CreateHorizontalShelf("精选剧集", "沉浸追剧，自动记忆每集进度", tCards, delegate { onNavigate("tv"); }));
+            }
+
+            // Minimal footer
+            var foot = new Border
+            {
+                BorderBrush = CinemaTheme.LineBrush,
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(0, 20, 0, 0),
+                Margin = new Thickness(0, 10, 0, 0)
+            };
+            var fg = new Grid();
+            fg.Children.Add(new TextBlock
+            {
+                Text = "私人片库 · 已收录 " + items.Count + " 部作品",
+                FontSize = 12.5,
+                Foreground = CinemaTheme.Muted2Brush,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            var syncBtn = CinemaTheme.CreateGlassButton(scanning ? "正在同步…" : "同步夸克网盘", "refresh", 34, 12.5);
+            syncBtn.IsEnabled = !scanning;
+            syncBtn.HorizontalAlignment = HorizontalAlignment.Right;
+            syncBtn.Click += delegate { onScanAll(); };
+            fg.Children.Add(syncBtn);
+            foot.Child = fg;
+            body.Children.Add(foot);
+
+            root.Children.Add(body);
+            return root;
+        }
+
+        private static FrameworkElement BuildHeroBanner(
+            List<MediaItem> heroList,
+            AppStore store,
+            MetadataService meta,
+            Action<MediaItem> onOpen,
+            Action<MediaItem, string> onPlay)
+        {
+            int idx = 0;
+            var host = new Grid { Height = 490, ClipToBounds = true, Background = CinemaTheme.BgElevBrush };
+
+            var bgImg = new Image
+            {
+                Stretch = Stretch.UniformToFill,
+                Opacity = 0.55,
+                Effect = new BlurEffect { Radius = 36, KernelType = KernelType.Gaussian }
+            };
+            host.Children.Add(bgImg);
+
+            // Multi-layer cinema vignette
+            host.Children.Add(new Border
+            {
+                Background = new LinearGradientBrush(
+                    new GradientStopCollection
+                    {
+                        new GradientStop(Color.FromArgb(240, 9, 10, 15), 0),
+                        new GradientStop(Color.FromArgb(165, 9, 10, 15), 0.48),
+                        new GradientStop(Color.FromArgb(75, 9, 10, 15), 1)
+                    }, 0)
+            });
+            host.Children.Add(new Border
+            {
+                Background = new LinearGradientBrush(
+                    new GradientStopCollection
+                    {
+                        new GradientStop(Color.FromArgb(90, 9, 10, 15), 0),
+                        new GradientStop(Color.FromArgb(25, 9, 10, 15), 0.45),
+                        new GradientStop(Color.FromArgb(255, 9, 10, 15), 1)
+                    }, 90)
+            });
+
+            var contentWrap = new Grid
+            {
+                MaxWidth = 1420,
+                Margin = new Thickness(44, 78, 44, 42),
+                VerticalAlignment = VerticalAlignment.Bottom
+            };
+            contentWrap.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            contentWrap.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
+            contentWrap.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(216) });
+
+            var left = new StackPanel { VerticalAlignment = VerticalAlignment.Bottom };
+            var eyebrow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 12) };
+            var titleTb = new TextBlock { FontSize = 40, FontWeight = FontWeights.ExtraBold, Foreground = CinemaTheme.TextBrush, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 0, 0, 10) };
+            var metaRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 12) };
+            var introTb = new TextBlock { FontSize = 14, LineHeight = 23, Foreground = new SolidColorBrush(Color.FromArgb(204, 245, 246, 250)), TextWrapping = TextWrapping.Wrap, MaxWidth = 600, MaxHeight = 72, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 0, 0, 22) };
+            var actions = new StackPanel { Orientation = Orientation.Horizontal };
+
+            left.Children.Add(eyebrow);
+            left.Children.Add(titleTb);
+            left.Children.Add(metaRow);
+            left.Children.Add(introTb);
+            left.Children.Add(actions);
+            Grid.SetColumn(left, 0);
+            contentWrap.Children.Add(left);
+
+            var posterBorder = new Border
+            {
+                Width = 216,
+                Height = 324,
+                CornerRadius = new CornerRadius(15),
+                BorderBrush = CinemaTheme.LineStrongBrush,
+                BorderThickness = new Thickness(1),
+                Background = CinemaTheme.SurfaceBrush,
+                Cursor = Cursors.Hand,
+                ClipToBounds = true
+            };
+            var posterImg = new Image { Stretch = Stretch.UniformToFill, Clip = new RectangleGeometry(new Rect(0, 0, 216, 324), 14, 14) };
+            RenderOptions.SetBitmapScalingMode(posterImg, BitmapScalingMode.HighQuality);
+            posterBorder.Child = posterImg;
+            Grid.SetColumn(posterBorder, 2);
+            contentWrap.Children.Add(posterBorder);
+
+            host.Children.Add(contentWrap);
+
+            var dotsBar = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, 44, 16)
+            };
+            host.Children.Add(dotsBar);
+
+            Action renderSlide = null;
+            renderSlide = delegate
+            {
+                if (heroList.Count == 0) return;
+                var it = heroList[idx % heroList.Count];
+                var res = GetResume(it, store);
+
+                bgImg.Source = null;
+                posterImg.Source = null;
+                ImageCache.LoadCoverInto(bgImg, it, store, meta, 320);
+                ImageCache.LoadCoverInto(posterImg, it, store, meta, 420);
+
+                eyebrow.Children.Clear();
+                eyebrow.Children.Add(MakePill("精选 · " + (it.Kind == "tv" ? "剧集" : "电影"), CinemaTheme.AccentSoftBrush, CinemaTheme.AccentBorderBrush, CinemaTheme.Accent2Brush));
+                if (!string.IsNullOrEmpty(it.ResolutionBadge))
+                    eyebrow.Children.Add(MakePill(it.ResolutionBadge, CinemaTheme.GlassLightBrush, CinemaTheme.LineStrongBrush, CinemaTheme.TextBrush));
+                if (it.RatingValue > 0)
+                    eyebrow.Children.Add(MakePill("★ " + it.RatingValue.ToString("0.0"), new SolidColorBrush(Color.FromArgb(140, 9, 10, 15)), CinemaTheme.AccentBorderBrush, CinemaTheme.Accent2Brush));
+
+                titleTb.Text = it.DisplayTitle;
+
+                metaRow.Children.Clear();
+                if (it.Year.HasValue) metaRow.Children.Add(new TextBlock { Text = it.Year.Value.ToString(), FontSize = 13.5, Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center });
+                if (it.Meta != null && it.Meta.Durations.Count > 0) metaRow.Children.Add(new TextBlock { Text = it.Meta.Durations[0], FontSize = 13.5, Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center });
+                if (it.Kind == "tv" && it.EpisodeTotal > 0) metaRow.Children.Add(new TextBlock { Text = "全 " + it.EpisodeTotal + " 集", FontSize = 13.5, Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center });
+                if (it.Meta != null)
+                {
+                    foreach (var g in it.Meta.Genres.Take(3))
+                        metaRow.Children.Add(MakePill(g, CinemaTheme.GlassLightBrush, Brushes.Transparent, CinemaTheme.TextBrush));
+                }
+
+                introTb.Text = (it.Meta != null && !string.IsNullOrEmpty(it.Meta.Intro))
+                    ? it.Meta.Intro
+                    : "已收录至你的私人影院，点击立即开始高清流畅播放。";
+
+                actions.Children.Clear();
+                string playText = res != null ? ("继续观看" + (res.EpLabel.Length > 0 ? " · " + res.EpLabel : "")) : "立即播放";
+                var playBtn = CinemaTheme.CreateIvoryButton(playText, "play", 46, 15);
+                playBtn.Click += delegate { if (onPlay != null) onPlay(it, res != null ? res.Fid : null); };
+                var detailBtn = CinemaTheme.CreateGlassButton("影片详情", "info", 46, 14.5);
+                detailBtn.Margin = new Thickness(12, 0, 0, 0);
+                detailBtn.Click += delegate { if (onOpen != null) onOpen(it); };
+                actions.Children.Add(playBtn);
+                actions.Children.Add(detailBtn);
+
+                posterBorder.MouseLeftButtonUp += delegate { if (onOpen != null) onOpen(it); };
+
+                dotsBar.Children.Clear();
+                if (heroList.Count > 1)
+                {
+                    for (int i = 0; i < heroList.Count; i++)
+                    {
+                        int li = i;
+                        bool active = li == idx;
+                        var bar = new Border
+                        {
+                            Width = active ? 36 : 18,
+                            Height = 4,
+                            CornerRadius = new CornerRadius(2),
+                            Background = active ? CinemaTheme.AccentBrush : new SolidColorBrush(Color.FromArgb(72, 255, 255, 255)),
+                            Margin = new Thickness(6, 0, 0, 0),
+                            Cursor = Cursors.Hand
+                        };
+                        bar.MouseLeftButtonUp += delegate { idx = li; renderSlide(); };
+                        dotsBar.Children.Add(bar);
+                    }
+                }
+            };
+
+            renderSlide();
+
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(8.5) };
+            timer.Tick += delegate
+            {
+                if (heroList.Count > 1 && !host.IsMouseOver)
+                {
+                    idx = (idx + 1) % heroList.Count;
+                    renderSlide();
+                }
+            };
+            timer.Start();
+            host.Unloaded += delegate { timer.Stop(); };
+
+            return host;
+        }
+
+        private static Border MakePill(string text, Brush bg, Brush border, Brush fg)
+        {
+            return new Border
+            {
+                CornerRadius = new CornerRadius(999),
+                Background = bg,
+                BorderBrush = border,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 3, 10, 3),
+                Margin = new Thickness(0, 0, 8, 0),
+                Child = new TextBlock { Text = text, FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = fg }
+            };
+        }
+
+        private static FrameworkElement BuildEmptyLibrary(bool scanning, Action onPickFolder, Action onScanAll)
+        {
+            var stack = new StackPanel
+            {
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 130, 0, 80),
+                MaxWidth = 480
+            };
+            var iconBox = new Border
+            {
+                Width = 82,
+                Height = 82,
+                CornerRadius = new CornerRadius(22),
+                Background = CinemaTheme.AccentSoftBrush,
+                BorderBrush = CinemaTheme.AccentBorderBrush,
+                BorderThickness = new Thickness(1),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 0, 0, 22),
+                Child = CinemaTheme.MakeIcon(scanning ? "scan" : "film", 36, CinemaTheme.AccentBrush)
+            };
+            stack.Children.Add(iconBox);
+            stack.Children.Add(new TextBlock
+            {
+                Text = scanning ? "正在构建你的片库…" : "导入你的第一批影片",
+                FontSize = 24,
+                FontWeight = FontWeights.Bold,
+                Foreground = CinemaTheme.TextBrush,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 0, 0, 10)
+            });
+            stack.Children.Add(new TextBlock
+            {
+                Text = scanning
+                    ? "正在扫描夸克网盘里的电影与剧集，稍候会自动呈现海报墙。"
+                    : "选择夸克网盘中存放影视资源的文件夹，QuarkBox 会自动整理剧集并匹配精美海报墙。",
+                FontSize = 14,
+                LineHeight = 23,
+                Foreground = CinemaTheme.MutedBrush,
+                TextAlignment = TextAlignment.Center,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 26)
+            });
+            if (!scanning)
+            {
+                var btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
+                var pickBtn = CinemaTheme.CreateIvoryButton("选择文件夹导入", "folder", 44, 14.5);
+                pickBtn.Click += delegate { if (onPickFolder != null) onPickFolder(); };
+                var allBtn = CinemaTheme.CreateGlassButton("扫描整个网盘", "scan", 44, 14.5);
+                allBtn.Margin = new Thickness(12, 0, 0, 0);
+                allBtn.Click += delegate { if (onScanAll != null) onScanAll(); };
+                btns.Children.Add(pickBtn);
+                btns.Children.Add(allBtn);
+                stack.Children.Add(btns);
+            }
+            return stack;
+        }
+
+        /* =================================================================
+           LibraryView — Movies / TV / Search with Dynamic Genre Filter
+           ================================================================= */
+        public static FrameworkElement BuildLibraryView(
+            string kind,
+            string searchQuery,
+            AppStore store,
+            MetadataService meta,
+            bool scanning,
+            Action<MediaItem> onOpen,
+            Action<MediaItem, string> onPlay,
+            Action onClearSearch,
+            Action onPickFolder,
+            Action onScanAll)
+        {
+            if (store.Library.Count == 0)
+                return BuildEmptyLibrary(scanning, onPickFolder, onScanAll);
+
+            string curFilter = string.IsNullOrEmpty(kind) ? "all" : kind;
+            string curGenre = "all";
+            string curSort = "recent";
+
+            var root = new StackPanel { MaxWidth = 1420, Margin = new Thickness(44, 96, 44, 60) };
+
+            var head = new Grid { Margin = new Thickness(0, 0, 0, 20) };
+            var headLeft = new StackPanel();
+            var hTitle = new TextBlock
+            {
+                Text = !string.IsNullOrEmpty(searchQuery) ? ("搜索 “" + searchQuery + "”") : (kind == "tv" ? "剧集" : (kind == "movie" ? "电影" : "全部片库")),
+                FontSize = 30,
+                FontWeight = FontWeights.ExtraBold,
+                Foreground = CinemaTheme.TextBrush
+            };
+            var hSub = new TextBlock { FontSize = 13.5, Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(0, 4, 0, 0) };
+            headLeft.Children.Add(hTitle);
+            headLeft.Children.Add(hSub);
+            head.Children.Add(headLeft);
+
+            if (!string.IsNullOrEmpty(searchQuery))
+            {
+                var clr = CinemaTheme.CreateGlassButton("清除搜索", "close", 34, 13);
+                clr.HorizontalAlignment = HorizontalAlignment.Right;
+                clr.VerticalAlignment = VerticalAlignment.Center;
+                clr.Click += delegate { if (onClearSearch != null) onClearSearch(); };
+                head.Children.Add(clr);
+            }
+            root.Children.Add(head);
+
+            var toolbar = new Grid { Margin = new Thickness(0, 0, 0, 24) };
+            var leftBar = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+            var sortBar = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+            toolbar.Children.Add(leftBar);
+            toolbar.Children.Add(sortBar);
+            root.Children.Add(toolbar);
+
+            var gridPanel = new WrapPanel();
+            root.Children.Add(gridPanel);
+
+            Action rebuild = null;
+            rebuild = delegate
+            {
+                // Extract top genres for current type filter
+                var genreCounts = new Dictionary<string, int>();
+                foreach (var it in store.Library)
+                {
+                    if (curFilter != "all" && it.Kind != curFilter) continue;
+                    if (it.Meta == null) continue;
+                    foreach (var g in it.Meta.Genres)
+                    {
+                        int c;
+                        genreCounts.TryGetValue(g, out c);
+                        genreCounts[g] = c + 1;
+                    }
+                }
+                var topGenres = genreCounts.OrderByDescending(delegate(KeyValuePair<string, int> kv) { return kv.Value; })
+                    .Take(8).Select(delegate(KeyValuePair<string, int> kv) { return kv.Key; }).ToList();
+
+                // Toolbar type & genre chips
+                leftBar.Children.Clear();
+                string[][] types = { new[] { "all", "全部" }, new[] { "movie", "电影" }, new[] { "tv", "剧集" } };
+                var typePill = new Border
+                {
+                    CornerRadius = new CornerRadius(999),
+                    Background = CinemaTheme.SurfaceBrush,
+                    BorderBrush = CinemaTheme.LineBrush,
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(3),
+                    Margin = new Thickness(0, 0, 12, 6)
+                };
+                var typeRow = new StackPanel { Orientation = Orientation.Horizontal };
+                foreach (var tp in types)
+                {
+                    string tid = tp[0], tlabel = tp[1];
+                    bool act = curFilter == tid;
+                    var b = new Button
+                    {
+                        Content = new TextBlock { Text = tlabel, FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = act ? CinemaTheme.DarkTextBrush : CinemaTheme.MutedBrush },
+                        Height = 30,
+                        Padding = new Thickness(14, 0, 14, 0),
+                        Background = act ? CinemaTheme.IvoryBrush : Brushes.Transparent,
+                        BorderThickness = new Thickness(0),
+                        Cursor = Cursors.Hand,
+                        Template = CinemaTheme.RoundedButtonTemplate(15)
+                    };
+                    b.Click += delegate { curFilter = tid; curGenre = "all"; rebuild(); };
+                    typeRow.Children.Add(b);
+                }
+                typePill.Child = typeRow;
+                leftBar.Children.Add(typePill);
+
+                if (topGenres.Count > 1)
+                {
+                    var allG = new List<string> { "all" };
+                    allG.AddRange(topGenres);
+                    foreach (var g in allG)
+                    {
+                        string lg = g;
+                        bool act = curGenre == lg;
+                        var gb = new Button
+                        {
+                            Content = new TextBlock { Text = lg == "all" ? "全部类型" : lg, FontSize = 12.5, FontWeight = act ? FontWeights.SemiBold : FontWeights.Normal, Foreground = act ? CinemaTheme.Accent2Brush : CinemaTheme.MutedBrush },
+                            Height = 32,
+                            Padding = new Thickness(12, 0, 12, 0),
+                            Margin = new Thickness(0, 0, 6, 6),
+                            Background = act ? CinemaTheme.AccentSoftBrush : new SolidColorBrush(Color.FromArgb(14, 255, 255, 255)),
+                            BorderBrush = act ? CinemaTheme.AccentBorderBrush : CinemaTheme.LineBrush,
+                            BorderThickness = new Thickness(1),
+                            Cursor = Cursors.Hand,
+                            Template = CinemaTheme.RoundedButtonTemplate(16)
+                        };
+                        gb.Click += delegate { curGenre = (curGenre == lg && lg != "all") ? "all" : lg; rebuild(); };
+                        leftBar.Children.Add(gb);
+                    }
+                }
+
+                // Sort buttons
+                sortBar.Children.Clear();
+                string[][] sorts = { new[] { "recent", "最近入库" }, new[] { "rating", "高分" }, new[] { "year", "年份" }, new[] { "title", "片名" } };
+                foreach (var sp in sorts)
+                {
+                    string sid = sp[0], slabel = sp[1];
+                    bool act = curSort == sid;
+                    var sb = new Button
+                    {
+                        Content = new TextBlock { Text = slabel, FontSize = 12.5, FontWeight = act ? FontWeights.Bold : FontWeights.Normal, Foreground = act ? CinemaTheme.Accent2Brush : CinemaTheme.Muted2Brush },
+                        Background = act ? CinemaTheme.AccentSoftBrush : Brushes.Transparent,
+                        BorderThickness = new Thickness(0),
+                        Padding = new Thickness(10, 5, 10, 5),
+                        Margin = new Thickness(4, 0, 0, 0),
+                        Cursor = Cursors.Hand,
+                        Template = CinemaTheme.RoundedButtonTemplate(8)
+                    };
+                    sb.Click += delegate { curSort = sid; rebuild(); };
+                    sortBar.Children.Add(sb);
+                }
+
+                // Filter & sort items
+                IEnumerable<MediaItem> seq = store.Library;
+                if (curFilter != "all") seq = seq.Where(delegate(MediaItem x) { return x.Kind == curFilter; });
+                if (curGenre != "all") seq = seq.Where(delegate(MediaItem x) { return x.Meta != null && x.Meta.Genres.Contains(curGenre); });
+                if (!string.IsNullOrWhiteSpace(searchQuery))
+                {
+                    string q = searchQuery.Trim().ToLowerInvariant();
+                    seq = seq.Where(delegate(MediaItem x)
+                    {
+                        string hay = (x.Title + " " + x.DisplayTitle + " " +
+                            (x.Meta != null ? (x.Meta.OriginalTitle + " " + string.Join(" ", x.Meta.Directors.ToArray()) + " " + string.Join(" ", x.Meta.Actors.ToArray()) + " " + string.Join(" ", x.Meta.Genres.ToArray())) : "")).ToLowerInvariant();
+                        return hay.Contains(q);
+                    });
+                }
+
+                List<MediaItem> filtered;
+                if (curSort == "rating") filtered = seq.OrderByDescending(delegate(MediaItem x) { return x.RatingValue; }).ToList();
+                else if (curSort == "year") filtered = seq.OrderByDescending(delegate(MediaItem x) { return x.Year ?? 0; }).ToList();
+                else if (curSort == "title") filtered = seq.OrderBy(delegate(MediaItem x) { return x.DisplayTitle; }, StringComparer.CurrentCultureIgnoreCase).ToList();
+                else filtered = seq.OrderByDescending(delegate(MediaItem x) { return x.AddedAt; }).ToList();
+
+                if (string.IsNullOrEmpty(searchQuery))
+                    hTitle.Text = curFilter == "tv" ? "剧集" : (curFilter == "movie" ? "电影" : "全部片库");
+                hSub.Text = "共 " + filtered.Count + " 部作品";
+                gridPanel.Children.Clear();
+                if (filtered.Count == 0)
+                {
+                    gridPanel.Children.Add(new TextBlock
+                    {
+                        Text = "没有找到符合条件的影片，可切换筛选条件或在设置中同步更多文件夹。",
+                        FontSize = 14,
+                        Foreground = CinemaTheme.Muted2Brush,
+                        Margin = new Thickness(0, 60, 0, 0)
+                    });
+                    return;
+                }
+                foreach (var it in filtered)
+                    gridPanel.Children.Add(CreatePosterCard(it, store, meta, onOpen, onPlay));
+            };
+
+            rebuild();
+            return root;
+        }
+
+        /* =================================================================
+           DetailView — Cinema Detail & Episodes
+           ================================================================= */
+        public static FrameworkElement BuildDetailView(
+            MediaItem item,
+            AppStore store,
+            MetadataService meta,
+            Action onBack,
+            Action<MediaItem, string> onPlay,
+            Action<MediaItem> onRematch,
+            Action<MediaItem> onRefreshMeta)
+        {
+            if (item == null) return new Grid();
+            var resume = GetResume(item, store);
+
+            var root = new Grid();
+
+            // Blurred backdrop
+            var bgImg = new Image
+            {
+                Height = 520,
+                VerticalAlignment = VerticalAlignment.Top,
+                Stretch = Stretch.UniformToFill,
+                Opacity = 0.42,
+                Effect = new BlurEffect { Radius = 42, KernelType = KernelType.Gaussian }
+            };
+            ImageCache.LoadCoverInto(bgImg, item, store, meta, 320);
+            root.Children.Add(bgImg);
+
+            root.Children.Add(new Border
+            {
+                Height = 540,
+                VerticalAlignment = VerticalAlignment.Top,
+                Background = new LinearGradientBrush(
+                    new GradientStopCollection
+                    {
+                        new GradientStop(Color.FromArgb(95, 9, 10, 15), 0),
+                        new GradientStop(Color.FromArgb(205, 9, 10, 15), 0.65),
+                        new GradientStop(Color.FromArgb(255, 9, 10, 15), 1)
+                    }, 90)
+            });
+
+            var container = new StackPanel { MaxWidth = 1220, Margin = new Thickness(44, 92, 44, 64) };
+
+            var backBtn = CinemaTheme.CreateGlassButton("返回", "back", 34, 13);
+            backBtn.HorizontalAlignment = HorizontalAlignment.Left;
+            backBtn.Margin = new Thickness(0, 0, 0, 24);
+            backBtn.Click += delegate { if (onBack != null) onBack(); };
+            container.Children.Add(backBtn);
+
+            var heroGrid = new Grid();
+            heroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(252) });
+            heroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(38) });
+            heroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var posterBorder = new Border
+            {
+                Width = 252,
+                Height = 378,
+                CornerRadius = new CornerRadius(16),
+                Background = ImageCache.FallbackPosterBrush(item.DisplayTitle),
+                BorderBrush = CinemaTheme.LineStrongBrush,
+                BorderThickness = new Thickness(1),
+                VerticalAlignment = VerticalAlignment.Top,
+                ClipToBounds = true
+            };
+            var pImg = new Image { Stretch = Stretch.UniformToFill, Clip = new RectangleGeometry(new Rect(0, 0, 252, 378), 15, 15) };
+            RenderOptions.SetBitmapScalingMode(pImg, BitmapScalingMode.HighQuality);
+            ImageCache.LoadCoverInto(pImg, item, store, meta, 480);
+            posterBorder.Child = pImg;
+            Grid.SetColumn(posterBorder, 0);
+            heroGrid.Children.Add(posterBorder);
+
+            var info = new StackPanel();
+            var pills = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 10) };
+            pills.Children.Add(MakePill(item.Kind == "tv" ? "剧集" : "电影", CinemaTheme.AccentSoftBrush, CinemaTheme.AccentBorderBrush, CinemaTheme.Accent2Brush));
+            if (!string.IsNullOrEmpty(item.ResolutionBadge))
+                pills.Children.Add(MakePill(item.ResolutionBadge, CinemaTheme.GlassLightBrush, CinemaTheme.LineStrongBrush, CinemaTheme.TextBrush));
+            if (item.Subtitles != null && item.Subtitles.Count > 0)
+                pills.Children.Add(MakePill("含外挂字幕 (" + item.Subtitles.Count + ")", CinemaTheme.GreenSoftBrush, Brushes.Transparent, CinemaTheme.GreenBrush));
+            info.Children.Add(pills);
+
+            info.Children.Add(new TextBlock
+            {
+                Text = item.DisplayTitle,
+                FontSize = 36,
+                FontWeight = FontWeights.ExtraBold,
+                Foreground = CinemaTheme.TextBrush,
+                TextWrapping = TextWrapping.Wrap
+            });
+
+            if (item.Meta != null && !string.IsNullOrEmpty(item.Meta.OriginalTitle) && item.Meta.OriginalTitle != item.DisplayTitle)
+            {
+                info.Children.Add(new TextBlock
+                {
+                    Text = item.Meta.OriginalTitle,
+                    FontSize = 14,
+                    Foreground = CinemaTheme.Muted2Brush,
+                    Margin = new Thickness(0, 4, 0, 0)
+                });
+            }
+
+            var metaLine = new WrapPanel { Margin = new Thickness(0, 14, 0, 0) };
+            if (item.RatingValue > 0)
+            {
+                metaLine.Children.Add(new TextBlock
+                {
+                    Text = "★ " + item.RatingValue.ToString("0.0") + (item.Meta != null && item.Meta.RatingCount > 0 ? ("  (" + (item.Meta.RatingCount / 10000.0).ToString("0.0") + "万人评)") : ""),
+                    FontSize = 14,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = CinemaTheme.Accent2Brush,
+                    Margin = new Thickness(0, 0, 16, 4)
+                });
+            }
+            if (item.Year.HasValue) metaLine.Children.Add(new TextBlock { Text = item.Year.Value.ToString(), FontSize = 14, Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(0, 0, 14, 4) });
+            if (item.Meta != null && item.Meta.Durations.Count > 0) metaLine.Children.Add(new TextBlock { Text = item.Meta.Durations[0], FontSize = 14, Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(0, 0, 14, 4) });
+            if (item.Meta != null && item.Meta.Countries.Count > 0) metaLine.Children.Add(new TextBlock { Text = string.Join(" / ", item.Meta.Countries.ToArray()), FontSize = 14, Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(0, 0, 14, 4) });
+            info.Children.Add(metaLine);
+
+            if (item.Meta != null && item.Meta.Genres.Count > 0)
+            {
+                var gWrap = new WrapPanel { Margin = new Thickness(0, 12, 0, 0) };
+                foreach (var g in item.Meta.Genres) gWrap.Children.Add(MakePill(g, CinemaTheme.GlassLightBrush, CinemaTheme.LineBrush, CinemaTheme.TextBrush));
+                info.Children.Add(gWrap);
+            }
+
+            if (item.Meta != null)
+            {
+                if (item.Meta.Directors.Count > 0)
+                    info.Children.Add(MakePeopleLine("导演", string.Join(" / ", item.Meta.Directors.ToArray())));
+                if (item.Meta.Actors.Count > 0)
+                    info.Children.Add(MakePeopleLine("主演", string.Join(" / ", item.Meta.Actors.Take(8).ToArray())));
+            }
+
+            if (item.Meta != null && !string.IsNullOrEmpty(item.Meta.Intro))
+            {
+                info.Children.Add(new TextBlock
+                {
+                    Text = item.Meta.Intro,
+                    FontSize = 14,
+                    LineHeight = 24,
+                    Foreground = new SolidColorBrush(Color.FromArgb(215, 245, 246, 250)),
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 16, 0, 0),
+                    MaxWidth = 720
+                });
+            }
+
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 24, 0, 0) };
+            string playLbl = resume != null
+                ? ("继续观看 " + (resume.EpLabel.Length > 0 ? resume.EpLabel + " · " : "") + resume.Mins + " 分钟")
+                : "立即播放";
+            var playBtn = CinemaTheme.CreateIvoryButton(playLbl, "play", 46, 15);
+            playBtn.Click += delegate { if (onPlay != null) onPlay(item, resume != null ? resume.Fid : null); };
+            actions.Children.Add(playBtn);
+
+            var rematchBtn = CinemaTheme.CreateGlassButton("重新匹配", "search", 46, 14);
+            rematchBtn.Margin = new Thickness(12, 0, 0, 0);
+            rematchBtn.Click += delegate { if (onRematch != null) onRematch(item); };
+            actions.Children.Add(rematchBtn);
+
+            var refreshBtn = CinemaTheme.CreateGlassButton("刷新信息", "refresh", 46, 14);
+            refreshBtn.Margin = new Thickness(10, 0, 0, 0);
+            refreshBtn.Click += delegate { if (onRefreshMeta != null) onRefreshMeta(item); };
+            actions.Children.Add(refreshBtn);
+
+            info.Children.Add(actions);
+            Grid.SetColumn(info, 2);
+            heroGrid.Children.Add(info);
+            container.Children.Add(heroGrid);
+
+            // Episodes or file variants
+            if (item.Kind == "tv")
+            {
+                container.Children.Add(BuildEpisodeSection(item, store, onPlay));
+            }
+            else if (item.Files.Count > 1)
+            {
+                container.Children.Add(BuildVariantsSection(item, onPlay));
+            }
+
+            root.Children.Add(container);
+            return root;
+        }
+
+        private static FrameworkElement MakePeopleLine(string label, string text)
+        {
+            var g = new Grid { Margin = new Thickness(0, 8, 0, 0), MaxWidth = 720 };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.Children.Add(new TextBlock { Text = label, FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = CinemaTheme.Muted2Brush });
+            var tb = new TextBlock { Text = text, FontSize = 13, Foreground = CinemaTheme.MutedBrush, TextWrapping = TextWrapping.Wrap };
+            Grid.SetColumn(tb, 1);
+            g.Children.Add(tb);
+            return g;
+        }
+
+        private static FrameworkElement BuildEpisodeSection(MediaItem item, AppStore store, Action<MediaItem, string> onPlay)
+        {
+            var seasons = item.Files.Select(delegate(MediaFile f) { return f.Season ?? item.Season ?? 1; }).Distinct().OrderBy(delegate(int s) { return s; }).ToList();
+            int curSeason = seasons.Count > 0 ? seasons[0] : 1;
+
+            var card = new Border
+            {
+                Margin = new Thickness(0, 40, 0, 0),
+                Padding = new Thickness(24),
+                CornerRadius = new CornerRadius(20),
+                Background = new SolidColorBrush(Color.FromArgb(185, 19, 22, 34)),
+                BorderBrush = CinemaTheme.LineBrush,
+                BorderThickness = new Thickness(1)
+            };
+            var stack = new StackPanel();
+            var head = new Grid { Margin = new Thickness(0, 0, 0, 18) };
+            head.Children.Add(new TextBlock { Text = "选集播放", FontSize = 18, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush, VerticalAlignment = VerticalAlignment.Center });
+            var seasonPanel = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            head.Children.Add(seasonPanel);
+            stack.Children.Add(head);
+
+            var grid = new WrapPanel();
+            stack.Children.Add(grid);
+
+            Action renderSeason = null;
+            renderSeason = delegate
+            {
+                seasonPanel.Children.Clear();
+                if (seasons.Count > 1)
+                {
+                    foreach (var s in seasons)
+                    {
+                        int ls = s;
+                        bool act = ls == curSeason;
+                        var sb = act
+                            ? CinemaTheme.CreateIvoryButton("第 " + ls + " 季", null, 32, 13)
+                            : CinemaTheme.CreateGlassButton("第 " + ls + " 季", null, 32, 13);
+                        sb.Margin = new Thickness(8, 0, 0, 0);
+                        sb.Click += delegate { curSeason = ls; renderSeason(); };
+                        seasonPanel.Children.Add(sb);
+                    }
+                }
+                else
+                {
+                    seasonPanel.Children.Add(new TextBlock
+                    {
+                        Text = "第 " + curSeason + " 季 · 共 " + item.Files.Count + " 集",
+                        FontSize = 13,
+                        Foreground = CinemaTheme.Muted2Brush,
+                        VerticalAlignment = VerticalAlignment.Center
+                    });
+                }
+
+                grid.Children.Clear();
+                var eps = item.Files.Where(delegate(MediaFile f) { return (f.Season ?? item.Season ?? 1) == curSeason; })
+                    .OrderBy(delegate(MediaFile f) { return f.Episode ?? 0; }).ToList();
+
+                foreach (var ep in eps)
+                {
+                    var lep = ep;
+                    var pf = store.GetFileProgress(item.Id, lep.Fid);
+                    bool watched = pf != null && pf.Time > 20;
+                    bool watching = watched && (pf.Duration <= 0 || pf.Time < pf.Duration - 20);
+                    bool finished = watched && !watching;
+                    double pct = (watching && pf.Duration > 0) ? Math.Max(5, Math.Min(100, (pf.Time / pf.Duration) * 100.0)) : 0;
+
+                    var cell = new Grid { Width = 122, Height = 68 };
+                    var inner = new StackPanel { Margin = new Thickness(12, 10, 12, 8) };
+                    var top = new Grid();
+                    top.Children.Add(new TextBlock
+                    {
+                        Text = lep.Episode.HasValue ? lep.Episode.Value.ToString("00") : "—",
+                        FontSize = 18,
+                        FontWeight = FontWeights.ExtraBold,
+                        Foreground = CinemaTheme.TextBrush
+                    });
+                    if (watching)
+                    {
+                        top.Children.Add(new TextBlock
+                        {
+                            Text = "观看中",
+                            FontSize = 10.5,
+                            FontWeight = FontWeights.Bold,
+                            Foreground = CinemaTheme.Accent2Brush,
+                            HorizontalAlignment = HorizontalAlignment.Right,
+                            VerticalAlignment = VerticalAlignment.Center
+                        });
+                    }
+                    else if (finished)
+                    {
+                        var ck = CinemaTheme.MakeIcon("check", 13, CinemaTheme.GreenBrush);
+                        ck.HorizontalAlignment = HorizontalAlignment.Right;
+                        ck.VerticalAlignment = VerticalAlignment.Center;
+                        top.Children.Add(ck);
+                    }
+                    inner.Children.Add(top);
+
+                    var bot = new Grid { Margin = new Thickness(0, 6, 0, 0) };
+                    bot.Children.Add(new TextBlock
+                    {
+                        Text = (lep.Quality != null && !string.IsNullOrEmpty(lep.Quality.Resolution)) ? lep.Quality.Resolution : lep.Ext.ToUpperInvariant(),
+                        FontSize = 11,
+                        Foreground = CinemaTheme.MutedBrush
+                    });
+                    bot.Children.Add(new TextBlock
+                    {
+                        Text = JsonHelper.FormatBytes(lep.Size),
+                        FontSize = 11,
+                        Foreground = CinemaTheme.Muted2Brush,
+                        HorizontalAlignment = HorizontalAlignment.Right
+                    });
+                    inner.Children.Add(bot);
+                    cell.Children.Add(inner);
+
+                    if (pct > 0)
+                    {
+                        var bar = new Grid { VerticalAlignment = VerticalAlignment.Bottom, Height = 3, Background = new SolidColorBrush(Color.FromArgb(40, 255, 255, 255)) };
+                        bar.Children.Add(new Border { HorizontalAlignment = HorizontalAlignment.Left, Width = 122 * (pct / 100.0), Background = CinemaTheme.AccentBrush });
+                        cell.Children.Add(bar);
+                    }
+
+                    var btn = new Button
+                    {
+                        Content = cell,
+                        Padding = new Thickness(0),
+                        Margin = new Thickness(0, 0, 10, 10),
+                        Background = watching ? CinemaTheme.AccentSoftBrush : new SolidColorBrush(Color.FromArgb(14, 255, 255, 255)),
+                        BorderBrush = watching ? CinemaTheme.AccentBorderBrush : CinemaTheme.LineBrush,
+                        BorderThickness = new Thickness(1),
+                        Opacity = finished ? 0.72 : 1.0,
+                        ToolTip = lep.Name,
+                        Cursor = Cursors.Hand,
+                        Template = CinemaTheme.RoundedButtonTemplate(12)
+                    };
+                    btn.MouseEnter += delegate { btn.BorderBrush = CinemaTheme.AccentBorderBrush; btn.Background = CinemaTheme.Surface2Brush; };
+                    btn.MouseLeave += delegate { btn.BorderBrush = watching ? CinemaTheme.AccentBorderBrush : CinemaTheme.LineBrush; btn.Background = watching ? CinemaTheme.AccentSoftBrush : new SolidColorBrush(Color.FromArgb(14, 255, 255, 255)); };
+                    btn.Click += delegate { if (onPlay != null) onPlay(item, lep.Fid); };
+                    grid.Children.Add(btn);
+                }
+            };
+
+            renderSeason();
+            card.Child = stack;
+            return card;
+        }
+
+        private static FrameworkElement BuildVariantsSection(MediaItem item, Action<MediaItem, string> onPlay)
+        {
+            var card = new Border
+            {
+                Margin = new Thickness(0, 40, 0, 0),
+                Padding = new Thickness(24),
+                CornerRadius = new CornerRadius(20),
+                Background = new SolidColorBrush(Color.FromArgb(185, 19, 22, 34)),
+                BorderBrush = CinemaTheme.LineBrush,
+                BorderThickness = new Thickness(1)
+            };
+            var stack = new StackPanel();
+            stack.Children.Add(new TextBlock
+            {
+                Text = "片源版本 (" + item.Files.Count + ")",
+                FontSize = 18,
+                FontWeight = FontWeights.Bold,
+                Foreground = CinemaTheme.TextBrush,
+                Margin = new Thickness(0, 0, 0, 16)
+            });
+
+            foreach (var f in item.Files)
+            {
+                var lf = f;
+                var row = new Grid();
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var ic = new Border
+                {
+                    Width = 38,
+                    Height = 38,
+                    CornerRadius = new CornerRadius(10),
+                    Background = CinemaTheme.AccentSoftBrush,
+                    Margin = new Thickness(0, 0, 14, 0),
+                    Child = CinemaTheme.MakeIcon("film", 18, CinemaTheme.AccentBrush)
+                };
+                Grid.SetColumn(ic, 0);
+                row.Children.Add(ic);
+
+                var tx = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                tx.Children.Add(new TextBlock { Text = lf.Name, FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = CinemaTheme.TextBrush, TextTrimming = TextTrimming.CharacterEllipsis });
+                string meta = string.Join(" · ", new[]
+                {
+                    lf.Quality != null ? lf.Quality.Resolution : "",
+                    lf.Quality != null ? lf.Quality.Source : "",
+                    lf.Ext.ToUpperInvariant(),
+                    JsonHelper.FormatBytes(lf.Size)
+                }.Where(delegate(string x) { return !string.IsNullOrEmpty(x); }).ToArray());
+                tx.Children.Add(new TextBlock { Text = meta, FontSize = 12, Foreground = CinemaTheme.Muted2Brush, Margin = new Thickness(0, 3, 0, 0) });
+                Grid.SetColumn(tx, 1);
+                row.Children.Add(tx);
+
+                var playIc = CinemaTheme.MakeIcon("play", 16, CinemaTheme.AccentBrush);
+                playIc.Margin = new Thickness(12, 0, 4, 0);
+                Grid.SetColumn(playIc, 2);
+                row.Children.Add(playIc);
+
+                var btn = new Button
+                {
+                    Content = row,
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                    Padding = new Thickness(14, 12, 14, 12),
+                    Margin = new Thickness(0, 0, 0, 10),
+                    Background = new SolidColorBrush(Color.FromArgb(12, 255, 255, 255)),
+                    BorderBrush = CinemaTheme.LineBrush,
+                    BorderThickness = new Thickness(1),
+                    Cursor = Cursors.Hand,
+                    Template = CinemaTheme.RoundedButtonTemplate(12)
+                };
+                btn.MouseEnter += delegate { btn.BorderBrush = CinemaTheme.AccentBorderBrush; btn.Background = CinemaTheme.Surface2Brush; };
+                btn.MouseLeave += delegate { btn.BorderBrush = CinemaTheme.LineBrush; btn.Background = new SolidColorBrush(Color.FromArgb(12, 255, 255, 255)); };
+                btn.Click += delegate { if (onPlay != null) onPlay(item, lf.Fid); };
+                stack.Children.Add(btn);
+            }
+            card.Child = stack;
+            return card;
+        }
+
+        /* =================================================================
+           SettingsView — Clean Commercial Control Center
+           ================================================================= */
+        public static FrameworkElement BuildSettingsView(
+            AppStore store,
+            MetadataService meta,
+            bool scanning,
+            Action onRefreshAccount,
+            Action onLogout,
+            Action onAddRoot,
+            Action<string> onRemoveRoot,
+            Action<bool> onToggleAutoMatch,
+            Action onStartScan,
+            Action onScanAll,
+            Action onCancelScan,
+            Action onEnrich,
+            Action onClearLibrary)
+        {
+            var root = new StackPanel { MaxWidth = 980, Margin = new Thickness(44, 96, 44, 60) };
+            root.Children.Add(new TextBlock { Text = "设置", FontSize = 30, FontWeight = FontWeights.ExtraBold, Foreground = CinemaTheme.TextBrush });
+            root.Children.Add(new TextBlock { Text = "管理夸克账号与片库扫描范围", FontSize = 13.5, Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(0, 4, 0, 24) });
+
+            var topGrid = new Grid { Margin = new Thickness(0, 0, 0, 18) };
+            topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(18) });
+            topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            /* ---- Card 1: Account ---- */
+            var accCard = MakeSettingsCard("user", "夸克账号", "刷新状态", onRefreshAccount);
+            var accStack = (StackPanel)accCard.Child;
+
+            var u = store.Config.User;
+            var m = store.Config.Member;
+            var accRow = new Border
+            {
+                CornerRadius = new CornerRadius(14),
+                Background = new SolidColorBrush(Color.FromArgb(12, 255, 255, 255)),
+                BorderBrush = CinemaTheme.LineBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(14)
+            };
+            var ag = new Grid();
+            ag.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            ag.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            ag.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var avBorder = new Border
+            {
+                Width = 44,
+                Height = 44,
+                CornerRadius = new CornerRadius(22),
+                Background = CinemaTheme.AccentBrush,
+                ClipToBounds = true,
+                Margin = new Thickness(0, 0, 14, 0)
+            };
+            string nick = u != null && !string.IsNullOrEmpty(u.Nickname) ? u.Nickname : "夸克用户";
+            var avGrid = new Grid { Clip = new EllipseGeometry(new Point(22, 22), 22, 22) };
+            avGrid.Children.Add(new TextBlock { Text = nick.Substring(0, 1), FontSize = 18, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.DarkTextBrush, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center });
+            if (u != null && !string.IsNullOrEmpty(u.Avatar))
+            {
+                var avImg = new Image { Stretch = Stretch.UniformToFill };
+                ImageCache.LoadRemoteUrlInto(avImg, u.Avatar, store, meta, 96);
+                avGrid.Children.Add(avImg);
+            }
+            avBorder.Child = avGrid;
+            Grid.SetColumn(avBorder, 0);
+            ag.Children.Add(avBorder);
+
+            var accInfo = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            accInfo.Children.Add(new TextBlock { Text = nick, FontSize = 15, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush });
+            accInfo.Children.Add(new TextBlock { Text = ((m != null && !string.IsNullOrEmpty(m.MemberType)) ? m.MemberType : "夸克网盘") + " · 已连接", FontSize = 12, Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(0, 2, 0, 0) });
+            Grid.SetColumn(accInfo, 1);
+            ag.Children.Add(accInfo);
+
+            var dot = new Ellipse { Width = 9, Height = 9, Fill = CinemaTheme.GreenBrush, VerticalAlignment = VerticalAlignment.Center };
+            Grid.SetColumn(dot, 2);
+            ag.Children.Add(dot);
+            accRow.Child = ag;
+            accStack.Children.Add(accRow);
+
+            if (m != null && m.TotalCapacity > 0)
+            {
+                double pct = Math.Min(1.0, (double)m.UseCapacity / m.TotalCapacity);
+                var capStack = new StackPanel { Margin = new Thickness(0, 16, 0, 0) };
+                var capLbl = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+                capLbl.Children.Add(new TextBlock { Text = "网盘空间", FontSize = 12, Foreground = CinemaTheme.MutedBrush });
+                capLbl.Children.Add(new TextBlock { Text = JsonHelper.FormatBytes(m.UseCapacity) + " / " + JsonHelper.FormatBytes(m.TotalCapacity), FontSize = 12, Foreground = CinemaTheme.MutedBrush, HorizontalAlignment = HorizontalAlignment.Right });
+                capStack.Children.Add(capLbl);
+                var barBg = new Border { Height = 6, CornerRadius = new CornerRadius(3), Background = new SolidColorBrush(Color.FromArgb(26, 255, 255, 255)), ClipToBounds = true };
+                var barFg = new Border { Height = 6, CornerRadius = new CornerRadius(3), Background = CinemaTheme.AccentBrush, HorizontalAlignment = HorizontalAlignment.Left };
+                barBg.SizeChanged += delegate { barFg.Width = barBg.ActualWidth * pct; };
+                barBg.Child = barFg;
+                capStack.Children.Add(barBg);
+                accStack.Children.Add(capStack);
+            }
+
+            var logoutBtn = CinemaTheme.CreateGlassButton("退出登录", "logout", 36, 13, true);
+            logoutBtn.HorizontalAlignment = HorizontalAlignment.Left;
+            logoutBtn.Margin = new Thickness(0, 18, 0, 0);
+            logoutBtn.Click += delegate { if (onLogout != null) onLogout(); };
+            accStack.Children.Add(logoutBtn);
+
+            Grid.SetColumn(accCard, 0);
+            topGrid.Children.Add(accCard);
+
+            /* ---- Card 2: Stats ---- */
+            int movies = 0, tvs = 0, files = 0, unmatched = 0;
+            long totalBytes = 0;
+            foreach (var it in store.Library)
+            {
+                if (it.Kind == "tv") tvs++; else movies++;
+                files += it.Files.Count;
+                foreach (var f in it.Files) totalBytes += f.Size;
+                if (it.Meta == null) unmatched++;
+            }
+
+            var statCard = MakeSettingsCard("film", "片库概览", null, null);
+            var statStack = (StackPanel)statCard.Child;
+
+            var sGrid = new Grid();
+            for (int i = 0; i < 4; i++) sGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            AddStatTile(sGrid, 0, movies.ToString(), "电影");
+            AddStatTile(sGrid, 1, tvs.ToString(), "剧集");
+            AddStatTile(sGrid, 2, files.ToString(), "视频文件");
+            AddStatTile(sGrid, 3, JsonHelper.FormatBytes(totalBytes).Length > 0 ? JsonHelper.FormatBytes(totalBytes) : "0", "片源体积");
+            statStack.Children.Add(sGrid);
+
+            var note = new Border
+            {
+                Margin = new Thickness(0, 16, 0, 0),
+                Padding = new Thickness(12, 9, 12, 9),
+                CornerRadius = new CornerRadius(11),
+                Background = unmatched == 0 ? CinemaTheme.GreenSoftBrush : new SolidColorBrush(Color.FromArgb(12, 255, 255, 255)),
+                BorderBrush = unmatched == 0 ? Brushes.Transparent : CinemaTheme.LineBrush,
+                BorderThickness = new Thickness(1)
+            };
+            var ng = new Grid();
+            ng.Children.Add(new TextBlock
+            {
+                Text = unmatched > 0 ? ("有 " + unmatched + " 部影片暂未匹配海报") : "✓ 全部影片均已匹配海报与评分",
+                FontSize = 12.5,
+                Foreground = unmatched == 0 ? CinemaTheme.GreenBrush : CinemaTheme.MutedBrush,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            if (unmatched > 0)
+            {
+                var enrBtn = new Button
+                {
+                    Content = new TextBlock { Text = "一键补全", FontSize = 12.5, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.AccentBrush },
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    Background = Brushes.Transparent,
+                    BorderThickness = new Thickness(0),
+                    Cursor = Cursors.Hand,
+                    Template = CinemaTheme.RoundedButtonTemplate(6)
+                };
+                enrBtn.Click += delegate { if (onEnrich != null) onEnrich(); };
+                ng.Children.Add(enrBtn);
+            }
+            note.Child = ng;
+            statStack.Children.Add(note);
+
+            var clrBtn = CinemaTheme.CreateGlassButton("清空片库", "trash", 36, 13, true);
+            clrBtn.HorizontalAlignment = HorizontalAlignment.Left;
+            clrBtn.Margin = new Thickness(0, 18, 0, 0);
+            clrBtn.Click += delegate { if (onClearLibrary != null) onClearLibrary(); };
+            statStack.Children.Add(clrBtn);
+
+            Grid.SetColumn(statCard, 2);
+            topGrid.Children.Add(statCard);
+            root.Children.Add(topGrid);
+
+            /* ---- Card 3: Scan Folders ---- */
+            var scanCard = MakeSettingsCard("folder", "扫描文件夹", "+ 添加文件夹", onAddRoot);
+            var scanStack = (StackPanel)scanCard.Child;
+
+            if (store.Config.ScanRoots.Count == 0)
+            {
+                scanStack.Children.Add(new Border
+                {
+                    Padding = new Thickness(14),
+                    CornerRadius = new CornerRadius(11),
+                    BorderBrush = CinemaTheme.LineStrongBrush,
+                    BorderThickness = new Thickness(1),
+                    Child = new TextBlock { Text = "尚未指定扫描文件夹，默认同步整个夸克网盘中的视频文件。", FontSize = 13, Foreground = CinemaTheme.Muted2Brush }
+                });
+            }
+            else
+            {
+                foreach (var r in store.Config.ScanRoots)
+                {
+                    var lr = r;
+                    var row = new Border
+                    {
+                        Padding = new Thickness(12, 10, 12, 10),
+                        Margin = new Thickness(0, 0, 0, 8),
+                        CornerRadius = new CornerRadius(11),
+                        Background = new SolidColorBrush(Color.FromArgb(12, 255, 255, 255)),
+                        BorderBrush = CinemaTheme.LineBrush,
+                        BorderThickness = new Thickness(1)
+                    };
+                    var rg = new Grid();
+                    rg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    rg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    rg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                    var ric = new Border
+                    {
+                        Width = 34,
+                        Height = 34,
+                        CornerRadius = new CornerRadius(9),
+                        Background = CinemaTheme.AccentSoftBrush,
+                        Margin = new Thickness(0, 0, 12, 0),
+                        Child = CinemaTheme.MakeIcon("folder", 16, CinemaTheme.AccentBrush)
+                    };
+                    Grid.SetColumn(ric, 0);
+                    rg.Children.Add(ric);
+
+                    var rm = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                    rm.Children.Add(new TextBlock { Text = lr.Name, FontSize = 13.5, FontWeight = FontWeights.SemiBold, Foreground = CinemaTheme.TextBrush });
+                    rm.Children.Add(new TextBlock { Text = lr.Path, FontSize = 12, Foreground = CinemaTheme.Muted2Brush });
+                    Grid.SetColumn(rm, 1);
+                    rg.Children.Add(rm);
+
+                    var del = CinemaTheme.CreateIconButton("close", 28, 13, CinemaTheme.Muted2Brush);
+                    del.Click += delegate { if (onRemoveRoot != null) onRemoveRoot(lr.Fid); };
+                    Grid.SetColumn(del, 2);
+                    rg.Children.Add(del);
+
+                    row.Child = rg;
+                    scanStack.Children.Add(row);
+                }
+            }
+
+            var autoChk = new CheckBox
+            {
+                Content = new TextBlock { Text = "同步时自动匹配海报、简介与评分", FontSize = 13.5, Foreground = CinemaTheme.TextBrush, Margin = new Thickness(4, 0, 0, 0) },
+                IsChecked = store.Config.AutoMatch,
+                Margin = new Thickness(0, 12, 0, 16)
+            };
+            autoChk.Checked += delegate { if (onToggleAutoMatch != null) onToggleAutoMatch(true); };
+            autoChk.Unchecked += delegate { if (onToggleAutoMatch != null) onToggleAutoMatch(false); };
+            scanStack.Children.Add(autoChk);
+
+            var scanBtns = new StackPanel { Orientation = Orientation.Horizontal };
+            var goBtn = CinemaTheme.CreateIvoryButton(scanning ? "正在同步…" : "立即同步片库", "scan", 40, 13.5);
+            goBtn.IsEnabled = !scanning;
+            goBtn.Click += delegate { if (onStartScan != null) onStartScan(); };
+            scanBtns.Children.Add(goBtn);
+
+            var allBtn = CinemaTheme.CreateGlassButton("扫描整个网盘", null, 40, 13);
+            allBtn.IsEnabled = !scanning;
+            allBtn.Margin = new Thickness(10, 0, 0, 0);
+            allBtn.Click += delegate { if (onScanAll != null) onScanAll(); };
+            scanBtns.Children.Add(allBtn);
+
+            if (scanning)
+            {
+                var cancelBtn = CinemaTheme.CreateGlassButton("取消同步", "close", 40, 13, true);
+                cancelBtn.Margin = new Thickness(10, 0, 0, 0);
+                cancelBtn.Click += delegate { if (onCancelScan != null) onCancelScan(); };
+                scanBtns.Children.Add(cancelBtn);
+            }
+            scanStack.Children.Add(scanBtns);
+
+            if (store.Config.LastScanAt > 0)
+            {
+                var dt = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(store.Config.LastScanAt).ToLocalTime();
+                scanStack.Children.Add(new TextBlock
+                {
+                    Text = "上次同步：" + dt.ToString("yyyy-MM-dd HH:mm:ss"),
+                    FontSize = 12,
+                    Foreground = CinemaTheme.Muted2Brush,
+                    Margin = new Thickness(0, 12, 0, 0)
+                });
+            }
+
+            root.Children.Add(scanCard);
+
+            root.Children.Add(new TextBlock
+            {
+                Text = "QuarkBox Native v2.0 · 原生 Windows 桌面影院（WPF + libmpv 硬件解码）· 数据仅存本机",
+                FontSize = 12,
+                Foreground = CinemaTheme.Muted2Brush,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 28, 0, 0)
+            });
+
+            return root;
+        }
+
+        private static Border MakeSettingsCard(string icon, string title, string actionText, Action onAction)
+        {
+            var stack = new StackPanel();
+            var head = new Grid { Margin = new Thickness(0, 0, 0, 16) };
+            var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            left.Children.Add(CinemaTheme.MakeIcon(icon, 17, CinemaTheme.AccentBrush));
+            left.Children.Add(new TextBlock { Text = title, FontSize = 16, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush, Margin = new Thickness(9, 0, 0, 0) });
+            head.Children.Add(left);
+
+            if (!string.IsNullOrEmpty(actionText))
+            {
+                var btn = new Button
+                {
+                    Content = new TextBlock { Text = actionText, FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = CinemaTheme.AccentBrush },
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    Background = Brushes.Transparent,
+                    BorderThickness = new Thickness(0),
+                    Padding = new Thickness(8, 4, 8, 4),
+                    Cursor = Cursors.Hand,
+                    Template = CinemaTheme.RoundedButtonTemplate(7)
+                };
+                btn.MouseEnter += delegate { btn.Background = CinemaTheme.AccentSoftBrush; };
+                btn.MouseLeave += delegate { btn.Background = Brushes.Transparent; };
+                btn.Click += delegate { if (onAction != null) onAction(); };
+                head.Children.Add(btn);
+            }
+            stack.Children.Add(head);
+
+            return new Border
+            {
+                Padding = new Thickness(22),
+                CornerRadius = new CornerRadius(20),
+                Background = CinemaTheme.SurfaceBrush,
+                BorderBrush = CinemaTheme.LineBrush,
+                BorderThickness = new Thickness(1),
+                Child = stack
+            };
+        }
+
+        private static void AddStatTile(Grid g, int col, string val, string label)
+        {
+            var b = new Border
+            {
+                Margin = new Thickness(col == 0 ? 0 : 4, 0, col == 3 ? 0 : 4, 0),
+                Padding = new Thickness(6, 12, 6, 12),
+                CornerRadius = new CornerRadius(12),
+                Background = new SolidColorBrush(Color.FromArgb(12, 255, 255, 255)),
+                BorderBrush = CinemaTheme.LineBrush,
+                BorderThickness = new Thickness(1)
+            };
+            var sp = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
+            sp.Children.Add(new TextBlock { Text = val, FontSize = 17, FontWeight = FontWeights.ExtraBold, Foreground = CinemaTheme.TextBrush, HorizontalAlignment = HorizontalAlignment.Center });
+            sp.Children.Add(new TextBlock { Text = label, FontSize = 11, Foreground = CinemaTheme.Muted2Brush, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 3, 0, 0) });
+            b.Child = sp;
+            Grid.SetColumn(b, col);
+            g.Children.Add(b);
+        }
+    }
+}

@@ -1,0 +1,180 @@
+'use strict';
+
+/**
+ * 构建 QuarkBox 2.0 原生 Windows 桌面客户端（纯原生 WPF + libmpv-2.dll）
+ *
+ * 特点：
+ *   - 零浏览器内核（不依赖 Chrome / Edge / WebView2 / Electron / Qt）
+ *   - 零 Node.js（无需打包 89MB node.exe 与后台本地端口服务）
+ *   - 原生 DirectX WPF 界面 + 原生 libmpv 硬件解码（D3D11）与 libass 字幕渲染
+ *
+ * 用法：
+ *   node scripts/build-native.cjs
+ */
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const ROOT = path.join(__dirname, '..');
+const NATIVE_DIR = path.join(ROOT, 'native');
+const OUT_ROOT = path.join(ROOT, 'release');
+const STAGE = path.join(OUT_ROOT, 'QuarkBox-Native');
+const STAGE_NAME = 'QuarkBox-Native';
+const VERSION = '2.2.0';
+
+const FW_DIR = path.join(
+  process.env.SystemRoot || 'C:\\Windows',
+  'Microsoft.NET',
+  'Framework64',
+  'v4.0.30319'
+);
+const CSC = path.join(FW_DIR, 'csc.exe');
+const WPF_DIR = path.join(FW_DIR, 'WPF');
+const LIBMPV_CACHE = path.join(ROOT, '.cache', 'libmpv', 'libmpv-2.dll');
+
+function log(msg) {
+  console.log(`[native-build] ${msg}`);
+}
+
+function copyTree(from, to) {
+  if (!fs.existsSync(from)) return;
+  fs.mkdirSync(to, { recursive: true });
+  for (const e of fs.readdirSync(from, { withFileTypes: true })) {
+    const s = path.join(from, e.name);
+    const d = path.join(to, e.name);
+    if (e.isDirectory()) copyTree(s, d);
+    else fs.copyFileSync(s, d);
+  }
+}
+
+function main() {
+  const t0 = Date.now();
+  log(`构建 QuarkBox Native ${VERSION}（纯原生 Windows WPF + libmpv）`);
+
+  if (!fs.existsSync(CSC)) {
+    throw new Error(`找不到 C# 编译器：${CSC}`);
+  }
+  if (!fs.existsSync(LIBMPV_CACHE)) {
+    throw new Error(`找不到 libmpv-2.dll：${LIBMPV_CACHE}`);
+  }
+
+  // 备份本地已有登录数据（优先取 QuarkBox-Native，其次从旧版 release/QuarkBox 继承）
+  const localDataDir = path.join(STAGE, 'userdata', 'data');
+  const legacyDataDir = path.join(OUT_ROOT, 'QuarkBox', 'userdata', 'data');
+  const dataBackup = path.join(ROOT, '.tmp', 'native-data-bak-' + Date.now());
+  let backedUp = false;
+  if (fs.existsSync(localDataDir)) {
+    copyTree(localDataDir, dataBackup);
+    backedUp = true;
+    log('已临时备份本地 userdata/data');
+  } else if (fs.existsSync(legacyDataDir)) {
+    copyTree(legacyDataDir, dataBackup);
+    backedUp = true;
+    log('已从旧版 release/QuarkBox 继承登录态与片库数据');
+  }
+
+  fs.rmSync(STAGE, { recursive: true, force: true });
+  fs.mkdirSync(STAGE, { recursive: true });
+
+  const sources = fs
+    .readdirSync(NATIVE_DIR)
+    .filter((f) => f.endsWith('.cs'))
+    .sort()
+    .map((f) => path.join(NATIVE_DIR, f));
+
+  const outExe = path.join(STAGE, 'QuarkBox.exe');
+  const args = [
+    '/nologo',
+    '/target:winexe',
+    '/platform:x64',
+    '/optimize+',
+    '/utf8output',
+    `/out:${outExe}`,
+    `/lib:${FW_DIR}`,
+    `/lib:${WPF_DIR}`,
+    '/reference:PresentationFramework.dll',
+    '/reference:PresentationCore.dll',
+    '/reference:WindowsBase.dll',
+    '/reference:System.Xaml.dll',
+    '/reference:System.Net.Http.dll',
+    '/reference:System.Web.Extensions.dll',
+    `/win32icon:${path.join(ROOT, 'assets', 'icon.ico')}`,
+    ...sources
+  ];
+
+  log(`编译 ${sources.length} 个 C# 源文件…`);
+  const res = spawnSync(CSC, args, { encoding: 'utf8' });
+  if (res.stdout && res.stdout.trim()) console.log(res.stdout.trim());
+  if (res.stderr && res.stderr.trim()) console.error(res.stderr.trim());
+  if (res.error) throw res.error;
+  if (res.status !== 0) {
+    throw new Error(`编译失败（退出码 ${res.status}）`);
+  }
+  log(`  QuarkBox.exe  ${(fs.statSync(outExe).size / 1024).toFixed(0)} KB`);
+
+  // 复制 libmpv-2.dll 原生视频引擎
+  const destDll = path.join(STAGE, 'libmpv-2.dll');
+  fs.copyFileSync(LIBMPV_CACHE, destDll);
+  log(`  libmpv-2.dll  ${(fs.statSync(destDll).size / 1024 / 1024).toFixed(1)} MB`);
+
+  // 写入简洁说明
+  const readme = `QuarkBox ${VERSION} · 原生 Windows 私人影院
+
+架构特点
+--------
+- 100% 原生 Windows 应用（WPF DirectX 界面 + libmpv 硬件解码引擎）
+- 彻底脱离浏览器、WebView 与 Node.js，启动更快、内存更低、无白屏兼容问题
+- 完整支持 4K / 超清 / 高清 / 标清 / 流畅无缝切换（切换时自动保持播放进度）
+- 原生 libass 字幕渲染引擎：自动加载夸克网盘外挂字幕（ASS / SSA / SRT / VTT），
+  支持内挂字幕切换、本地字幕拖拽加载、实时调整字号与时间同步
+
+使用方式
+--------
+1. 解压压缩包到任意文件夹（例如 D:\\QuarkBox）
+2. 双击 QuarkBox.exe
+3. 手机夸克 App 扫一扫登录即可自动构建私人海报墙
+
+快捷键（播放时）
+----------------
+  空格 / K      播放 / 暂停
+  ← / →        后退 / 快进 10 秒
+  ↑ / ↓ / 滚轮  调节音量
+  M             静音
+  F / 双击画面  全屏 / 退出全屏
+  Esc           关闭菜单 / 退出全屏 / 返回片库
+`;
+  fs.writeFileSync(path.join(STAGE, '使用说明.txt'), readme, 'utf8');
+
+  // 压缩纯净分发包（不含个人 userdata）
+  const zipPath = path.join(OUT_ROOT, `QuarkBox-${VERSION}-win-x64-native.zip`);
+  fs.rmSync(zipPath, { force: true });
+  const tarExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+  log('正在压缩分发包…');
+  const z = spawnSync(tarExe, ['-a', '-c', '-f', zipPath, '-C', OUT_ROOT, STAGE_NAME], {
+    encoding: 'utf8'
+  });
+  if (z.status !== 0) {
+    log('警告：压缩失败：' + (z.stderr || z.error));
+  } else {
+    log(`  ${path.basename(zipPath)}  ${(fs.statSync(zipPath).size / 1024 / 1024).toFixed(1)} MB`);
+  }
+
+  // 还原本地 userdata/data，用户直接双击即可保留登录态与片库
+  if (backedUp) {
+    copyTree(dataBackup, localDataDir);
+    fs.rmSync(dataBackup, { recursive: true, force: true });
+    log('已还原本地 userdata/data（压缩包内保持纯净不含个人数据）');
+  }
+
+  log(`全部完成，耗时 ${((Date.now() - t0) / 1000).toFixed(1)} 秒`);
+  log(`可执行目录：${STAGE}`);
+  log(`纯净压缩包：${zipPath}`);
+}
+
+try {
+  main();
+} catch (err) {
+  console.error('[native-build] 失败:', err.message);
+  process.exit(1);
+}

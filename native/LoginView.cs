@@ -1,0 +1,408 @@
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+
+namespace QuarkBoxNative
+{
+    public class LoginView : Grid
+    {
+        private readonly QuarkClient _quark;
+        private readonly Action _onLoginSuccess;
+        private readonly Action _onCookieClick;
+
+        private readonly Image _qrImage;
+        private readonly Border _qrOverlay;
+        private readonly TextBlock _qrOverlayText;
+        private readonly Button _qrRefreshBtn;
+        private readonly TextBlock _statusText;
+        private readonly TextBlock _countdownText;
+        private readonly Ellipse _statusDot;
+        private readonly TextBlock _errorBanner;
+
+        private readonly DispatcherTimer _pollTimer;
+        private readonly DispatcherTimer _secTimer;
+        private QrSessionInfo _session;
+        private int _remainSec;
+        private bool _polling;
+        private bool _disposed;
+
+        public LoginView(QuarkClient quark, string initialError, Action onLoginSuccess, Action onCookieClick)
+        {
+            _quark = quark;
+            _onLoginSuccess = onLoginSuccess;
+            _onCookieClick = onCookieClick;
+
+            Background = new LinearGradientBrush(
+                Color.FromRgb(7, 8, 13),
+                Color.FromRgb(11, 13, 21),
+                135);
+
+            // Ambient warm glow top-left
+            var glow1 = new Ellipse
+            {
+                Width = 620,
+                Height = 620,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(-180, -220, 0, 0),
+                IsHitTestVisible = false,
+                Fill = new RadialGradientBrush(Color.FromArgb(44, 245, 181, 71), Color.FromArgb(0, 245, 181, 71))
+            };
+            var glow2 = new Ellipse
+            {
+                Width = 580,
+                Height = 580,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, -180, -220),
+                IsHitTestVisible = false,
+                Fill = new RadialGradientBrush(Color.FromArgb(34, 99, 130, 246), Color.FromArgb(0, 99, 130, 246))
+            };
+            Children.Add(glow1);
+            Children.Add(glow2);
+
+            var center = new Grid
+            {
+                MaxWidth = 1000,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(40)
+            };
+            center.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star) });
+            center.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(56) });
+            center.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(385) });
+
+            /* ---- Left editorial column ---- */
+            var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+
+            var brandRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 26) };
+            brandRow.Children.Add(CinemaTheme.CreateLogo(40));
+            var bName = new TextBlock { FontSize = 22, FontWeight = FontWeights.ExtraBold, Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+            bName.Inlines.Add(new System.Windows.Documents.Run("Quark") { Foreground = CinemaTheme.TextBrush });
+            bName.Inlines.Add(new System.Windows.Documents.Run("Box") { Foreground = CinemaTheme.AccentBrush });
+            brandRow.Children.Add(bName);
+            left.Children.Add(brandRow);
+
+            var h1 = new TextBlock
+            {
+                FontSize = 42,
+                FontWeight = FontWeights.ExtraBold,
+                LineHeight = 52,
+                Foreground = CinemaTheme.TextBrush,
+                Margin = new Thickness(0, 0, 0, 16)
+            };
+            h1.Inlines.Add(new System.Windows.Documents.Run("连接夸克网盘，\n开启你的"));
+            h1.Inlines.Add(new System.Windows.Documents.Run("私人影院") { Foreground = CinemaTheme.AccentBrush });
+            left.Children.Add(h1);
+
+            left.Children.Add(new TextBlock
+            {
+                Text = "Windows 原生桌面影院客户端。无需浏览器与网盘客户端，扫码登录一次，即可自动整理电影剧集、匹配精美海报墙并流畅播放 4K 片源。",
+                FontSize = 14.5,
+                LineHeight = 24,
+                Foreground = CinemaTheme.MutedBrush,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 28)
+            });
+
+            left.Children.Add(BuildPillar("cloud", "原生直连网盘", "无需下载占硬盘，4K / 超清 / 高清自由无缝切换"));
+            left.Children.Add(BuildPillar("sparkles", "智能海报墙", "自动识别剧集分季、匹配海报评分与演职员表"));
+            left.Children.Add(BuildPillar("subtitles", "原生 libmpv 硬件解码", "完美渲染 ASS / SSA / SRT 字幕，支持拖拽加载与同步微调"));
+
+            _errorBanner = new TextBlock
+            {
+                Text = initialError ?? "",
+                FontSize = 13,
+                Foreground = CinemaTheme.DangerBrush,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 14, 0, 0),
+                Visibility = string.IsNullOrEmpty(initialError) ? Visibility.Collapsed : Visibility.Visible
+            };
+            left.Children.Add(_errorBanner);
+
+            Grid.SetColumn(left, 0);
+            center.Children.Add(left);
+
+            /* ---- Right QR Login Card ---- */
+            var card = new Border
+            {
+                CornerRadius = new CornerRadius(22),
+                Background = new LinearGradientBrush(
+                    Color.FromRgb(22, 26, 40),
+                    Color.FromRgb(14, 17, 27),
+                    90),
+                BorderBrush = CinemaTheme.LineStrongBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(28, 30, 28, 22)
+            };
+            var cardStack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
+
+            cardStack.Children.Add(new TextBlock
+            {
+                Text = "夸克扫码登录",
+                FontSize = 20,
+                FontWeight = FontWeights.Bold,
+                Foreground = CinemaTheme.TextBrush,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 0, 0, 6)
+            });
+            cardStack.Children.Add(new TextBlock
+            {
+                Text = "打开手机夸克 App，点击「扫一扫」确认登录",
+                FontSize = 12.5,
+                Foreground = CinemaTheme.MutedBrush,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 0, 0, 22)
+            });
+
+            var qrFrame = new Border
+            {
+                Width = 228,
+                Height = 228,
+                CornerRadius = new CornerRadius(18),
+                Background = Brushes.White,
+                BorderBrush = CinemaTheme.AccentBorderBrush,
+                BorderThickness = new Thickness(1.5),
+                Padding = new Thickness(12),
+                ClipToBounds = true
+            };
+            var qrGrid = new Grid();
+            _qrImage = new Image { Stretch = Stretch.Uniform };
+            RenderOptions.SetBitmapScalingMode(_qrImage, BitmapScalingMode.NearestNeighbor);
+            qrGrid.Children.Add(_qrImage);
+
+            _qrOverlay = new Border
+            {
+                Background = new SolidColorBrush(Color.FromArgb(232, 11, 13, 20)),
+                CornerRadius = new CornerRadius(10)
+            };
+            var ovStack = new StackPanel
+            {
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _qrOverlayText = new TextBlock
+            {
+                Text = "正在获取二维码…",
+                FontSize = 13,
+                Foreground = CinemaTheme.TextBrush,
+                TextAlignment = TextAlignment.Center,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(12, 0, 12, 12)
+            };
+            _qrRefreshBtn = CinemaTheme.CreateIvoryButton("刷新二维码", "refresh", 34, 12.5);
+            _qrRefreshBtn.Visibility = Visibility.Collapsed;
+            _qrRefreshBtn.Click += delegate { LoadQrAsync(); };
+            ovStack.Children.Add(_qrOverlayText);
+            ovStack.Children.Add(_qrRefreshBtn);
+            _qrOverlay.Child = ovStack;
+            qrGrid.Children.Add(_qrOverlay);
+
+            qrFrame.Child = qrGrid;
+            cardStack.Children.Add(qrFrame);
+
+            var statusPill = new Border
+            {
+                CornerRadius = new CornerRadius(999),
+                Background = CinemaTheme.GlassLightBrush,
+                Padding = new Thickness(14, 6, 14, 6),
+                Margin = new Thickness(0, 18, 0, 0),
+                HorizontalAlignment = HorizontalAlignment.Center
+            };
+            var statusRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _statusDot = new Ellipse { Width = 7, Height = 7, Fill = CinemaTheme.AccentBrush, Margin = new Thickness(0, 0, 8, 0) };
+            _statusText = new TextBlock { Text = "等待扫码确认", FontSize = 12.5, Foreground = CinemaTheme.MutedBrush };
+            _countdownText = new TextBlock { Text = "", FontSize = 12.5, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.AccentBrush, Margin = new Thickness(8, 0, 0, 0) };
+            statusRow.Children.Add(_statusDot);
+            statusRow.Children.Add(_statusText);
+            statusRow.Children.Add(_countdownText);
+            statusPill.Child = statusRow;
+            cardStack.Children.Add(statusPill);
+
+            cardStack.Children.Add(new Border { Height = 1, Background = CinemaTheme.LineBrush, Margin = new Thickness(0, 22, 0, 14) });
+            cardStack.Children.Add(new TextBlock
+            {
+                Text = "登录凭据仅保存在本机，绝不上传至第三方服务器",
+                FontSize = 11.5,
+                Foreground = CinemaTheme.Muted2Brush,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 0, 0, 8)
+            });
+
+            var cookieLink = new Button
+            {
+                Content = new TextBlock { Text = "改用 Cookie 登录", FontSize = 12.5, Foreground = CinemaTheme.MutedBrush },
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Cursor = System.Windows.Input.Cursors.Hand,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Padding = new Thickness(8, 4, 8, 4),
+                Template = CinemaTheme.RoundedButtonTemplate(6)
+            };
+            cookieLink.MouseEnter += delegate { ((TextBlock)cookieLink.Content).Foreground = CinemaTheme.AccentBrush; };
+            cookieLink.MouseLeave += delegate { ((TextBlock)cookieLink.Content).Foreground = CinemaTheme.MutedBrush; };
+            cookieLink.Click += delegate { if (_onCookieClick != null) _onCookieClick(); };
+            cardStack.Children.Add(cookieLink);
+
+            card.Child = cardStack;
+            Grid.SetColumn(card, 2);
+            center.Children.Add(card);
+            Children.Add(center);
+
+            _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1800) };
+            _pollTimer.Tick += OnPollTick;
+
+            _secTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            _secTimer.Tick += delegate
+            {
+                if (_remainSec <= 1)
+                {
+                    _remainSec = 0;
+                    _secTimer.Stop();
+                    _pollTimer.Stop();
+                    ShowExpired("二维码已过期，请刷新");
+                }
+                else
+                {
+                    _remainSec--;
+                    UpdateCountdown();
+                }
+            };
+
+            Unloaded += delegate { StopTimers(); };
+            LoadQrAsync();
+        }
+
+        private static Border BuildPillar(string icon, string title, string desc)
+        {
+            var b = new Border
+            {
+                CornerRadius = new CornerRadius(13),
+                Background = new SolidColorBrush(Color.FromArgb(14, 255, 255, 255)),
+                BorderBrush = CinemaTheme.LineBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(14, 11, 14, 11),
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            var g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var icBox = new Border
+            {
+                Width = 36,
+                Height = 36,
+                CornerRadius = new CornerRadius(10),
+                Background = CinemaTheme.AccentSoftBrush,
+                Margin = new Thickness(0, 0, 14, 0),
+                Child = CinemaTheme.MakeIcon(icon, 17, CinemaTheme.AccentBrush)
+            };
+            Grid.SetColumn(icBox, 0);
+            g.Children.Add(icBox);
+
+            var sp = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            sp.Children.Add(new TextBlock { Text = title, FontSize = 13.5, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush });
+            sp.Children.Add(new TextBlock { Text = desc, FontSize = 12, Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(0, 2, 0, 0) });
+            Grid.SetColumn(sp, 1);
+            g.Children.Add(sp);
+
+            b.Child = g;
+            return b;
+        }
+
+        public void StopTimers()
+        {
+            _disposed = true;
+            _pollTimer.Stop();
+            _secTimer.Stop();
+        }
+
+        private async void LoadQrAsync()
+        {
+            _pollTimer.Stop();
+            _secTimer.Stop();
+            _qrOverlay.Visibility = Visibility.Visible;
+            _qrOverlayText.Text = "正在获取二维码…";
+            _qrRefreshBtn.Visibility = Visibility.Collapsed;
+            _statusText.Text = "正在连接夸克…";
+            _countdownText.Text = "";
+
+            try
+            {
+                var sess = await _quark.StartQrLoginAsync();
+                if (_disposed) return;
+                _session = sess;
+                _qrImage.Source = QrCodeEncoder.RenderToBitmap(sess.QrUrl, 6, 2);
+                _qrOverlay.Visibility = Visibility.Collapsed;
+                _remainSec = Math.Max(30, (int)((sess.ExpiresAt - JsonHelper.NowMs()) / 1000));
+                _statusDot.Fill = CinemaTheme.AccentBrush;
+                _statusText.Text = "等待扫码确认";
+                UpdateCountdown();
+                _secTimer.Start();
+                _pollTimer.Start();
+            }
+            catch (Exception ex)
+            {
+                if (_disposed) return;
+                ShowExpired("获取二维码失败：" + ex.Message);
+            }
+        }
+
+        private void ShowExpired(string msg)
+        {
+            _qrOverlay.Visibility = Visibility.Visible;
+            _qrOverlayText.Text = msg;
+            _qrRefreshBtn.Visibility = Visibility.Visible;
+            _statusDot.Fill = CinemaTheme.Muted2Brush;
+            _statusText.Text = "请刷新二维码";
+            _countdownText.Text = "";
+        }
+
+        private void UpdateCountdown()
+        {
+            _countdownText.Text = string.Format("{0}:{1:00}", _remainSec / 60, _remainSec % 60);
+        }
+
+        private async void OnPollTick(object sender, EventArgs e)
+        {
+            if (_polling || _session == null || _disposed) return;
+            _polling = true;
+            try
+            {
+                var res = await _quark.PollQrLoginAsync(_session.Token);
+                if (_disposed) return;
+                if (res.Status == "success")
+                {
+                    _pollTimer.Stop();
+                    _secTimer.Stop();
+                    _statusDot.Fill = CinemaTheme.GreenBrush;
+                    _statusText.Text = "登录成功，正在进入影院…";
+                    _countdownText.Text = "";
+                    _qrOverlay.Visibility = Visibility.Visible;
+                    _qrOverlay.Background = new SolidColorBrush(Color.FromArgb(230, 10, 28, 22));
+                    _qrOverlayText.Foreground = CinemaTheme.GreenBrush;
+                    _qrOverlayText.Text = "✓ 登录成功";
+                    _qrRefreshBtn.Visibility = Visibility.Collapsed;
+                    await Task.Delay(500);
+                    if (!_disposed && _onLoginSuccess != null) _onLoginSuccess();
+                }
+                else if (res.Status == "expired" || res.Status == "failed")
+                {
+                    _pollTimer.Stop();
+                    _secTimer.Stop();
+                    ShowExpired(res.Message);
+                }
+            }
+            catch { }
+            finally
+            {
+                _polling = false;
+            }
+        }
+    }
+}

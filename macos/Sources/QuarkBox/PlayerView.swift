@@ -1,0 +1,1380 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+
+private struct CenterFeedbackState: Equatable {
+    let id = UUID()
+    let icon: String
+    let label: String
+}
+
+private struct PulsingCinemaDots: View {
+    @State private var pulse = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(0..<3, id: \.self) { idx in
+                Circle()
+                    .fill(CinemaTheme.amber)
+                    .frame(width: 8, height: 8)
+                    .scaleEffect(pulse ? 1.15 : 0.72)
+                    .opacity(pulse ? 1.0 : 0.3)
+                    .animation(
+                        .easeInOut(duration: 0.55)
+                            .repeatForever(autoreverses: true)
+                            .delay(Double(idx) * 0.16),
+                        value: pulse
+                    )
+            }
+        }
+        .onAppear { pulse = true }
+    }
+}
+
+struct PlayerView: View {
+    @EnvironmentObject var app: AppState
+    let session: PlaybackSession
+
+    enum ActivePopup: Equatable {
+        case none, quality, subtitle, speed, audio, episodes
+    }
+
+    @StateObject private var engine = MpvPlayerEngine()
+
+    @State private var currentItem: MediaItem
+    @State private var currentFile: MediaFile
+    @State private var streamInfo: PlayStreamInfo?
+    @State private var currentVariant: VideoVariant?
+
+    @State private var loadingText: String = "正在获取夸克视频流…"
+    @State private var errorMessage: String = ""
+    @State private var playerToast: String = ""
+    @State private var toastWorkItem: DispatchWorkItem?
+
+    // Playback state polled cleanly from libmpv
+    @State private var timePos: Double = 0
+    @State private var duration: Double = 0
+    @State private var cacheTime: Double = 0
+    @State private var isPaused: Bool = false
+    @State private var isBuffering: Bool = true
+    @State private var volume: Double = 100
+    @State private var isMuted: Bool = false
+    @State private var speed: Double = 1.0
+    @State private var tracks: [MpvTrackInfo] = []
+    @State private var clockText: String = PlayerView.currentClock()
+
+    // Subtitles
+    @State private var cloudSubs: [SubtitleTrack] = []
+    @State private var activeCloudSubFid: String = ""
+    @State private var activeExternalSubPath: String = ""
+    @State private var subEnabled: Bool = true
+    @State private var subScale: Double = 1.0
+    @State private var subDelay: Double = 0.0
+
+    // HUD & cinema micro-interactions
+    @State private var hudVisible: Bool = true
+    @State private var activePopup: ActivePopup = .none
+    @State private var isDraggingSeek: Bool = false
+    @State private var isHoveringSeek: Bool = false
+    @State private var dragSeekPos: Double = 0
+    @State private var hoverSeekRatio: Double?
+    @State private var loadGeneration: Int = 0
+    @State private var lastProgressSaveMs: Int64 = 0
+    @State private var eofHandled: Bool = false
+    @State private var hideHudWorkItem: DispatchWorkItem?
+    @State private var keyMonitor: Any?
+
+    @State private var centerFeedback: CenterFeedbackState?
+    @State private var centerFeedbackWork: DispatchWorkItem?
+    @State private var showVolHud: Bool = false
+    @State private var volHudWork: DispatchWorkItem?
+
+    private let pollTimer = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
+
+    init(session: PlaybackSession) {
+        self.session = session
+        _currentItem = State(initialValue: session.item)
+        _currentFile = State(initialValue: session.file)
+    }
+
+    private static func currentClock() -> String {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f.string(from: Date())
+    }
+
+    private var audioTracks: [MpvTrackInfo] { tracks.filter { $0.type == "audio" } }
+    private var mpvSubTracks: [MpvTrackInfo] { tracks.filter { $0.type == "sub" } }
+    private var showControls: Bool { hudVisible || activePopup != .none || isPaused }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            if engine.isReady {
+                MpvVideoRepresentable(engine: engine)
+                    .ignoresSafeArea()
+                    .onTapGesture(count: 2) {
+                        toggleFullscreen()
+                    }
+                    .onTapGesture(count: 1) {
+                        if activePopup != .none {
+                            withAnimation(.easeOut(duration: 0.18)) { activePopup = .none }
+                        } else {
+                            togglePlayPauseWithFeedback()
+                        }
+                    }
+            } else {
+                missingMpvView
+            }
+
+            // Pulsing Amber Cinema Loader
+            if !loadingText.isEmpty && errorMessage.isEmpty && engine.isReady {
+                HStack(spacing: 14) {
+                    PulsingCinemaDots()
+                    Text(loadingText)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(CinemaTheme.ivory)
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 16)
+                .background(CinemaTheme.surface.opacity(0.9))
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(CinemaTheme.amber.opacity(0.42), lineWidth: 1))
+                .shadow(color: Color.black.opacity(0.6), radius: 24, y: 8)
+                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+            }
+
+            // Center Play/Pause & Seek Micro-Interaction Badge
+            if let fb = centerFeedback {
+                HStack(spacing: 10) {
+                    Image(systemName: fb.icon)
+                        .font(.system(size: 24, weight: .bold))
+                        .foregroundColor(CinemaTheme.amber)
+                    Text(fb.label)
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(CinemaTheme.ivory)
+                }
+                .padding(.horizontal, 24)
+                .frame(height: 76)
+                .background(CinemaTheme.surface.opacity(0.86))
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(CinemaTheme.amber.opacity(0.55), lineWidth: 1.2))
+                .shadow(color: Color.black.opacity(0.6), radius: 26, y: 8)
+                .allowsHitTesting(false)
+                .transition(.opacity.combined(with: .scale(scale: 0.8)))
+                .id(fb.id)
+            }
+
+            // Top-center Animated Volume HUD Capsule
+            if showVolHud {
+                VStack {
+                    HStack(spacing: 10) {
+                        Image(systemName: (isMuted || volume <= 0.1) ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(CinemaTheme.amber)
+                        GeometryReader { geo in
+                            let pct = isMuted ? 0.0 : max(0.0, min(1.0, volume / 100.0))
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color.white.opacity(0.2))
+                                Capsule().fill(CinemaTheme.amber)
+                                    .frame(width: geo.size.width * CGFloat(pct))
+                            }
+                        }
+                        .frame(width: 112, height: 5)
+                        Text(isMuted ? "静音" : "\(Int(volume.rounded()))%")
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                            .foregroundColor(CinemaTheme.ivory)
+                            .frame(width: 38, alignment: .trailing)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .background(CinemaTheme.surface.opacity(0.9))
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(CinemaTheme.lineStrong, lineWidth: 1))
+                    .shadow(color: Color.black.opacity(0.5), radius: 16, y: 6)
+                    .padding(.top, 76)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity.combined(with: .offset(y: -8)))
+            }
+
+            // Error overlay
+            if !errorMessage.isEmpty {
+                VStack(spacing: 14) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 32))
+                        .foregroundColor(CinemaTheme.danger)
+                    Text("播放失败")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundColor(CinemaTheme.ivory)
+                    Text(errorMessage)
+                        .font(.system(size: 13))
+                        .foregroundColor(CinemaTheme.muted)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                    HStack(spacing: 12) {
+                        Button("重试") { openMedia(item: currentItem, file: currentFile) }
+                            .buttonStyle(PrimaryAmberButtonStyle(compact: true))
+                        Button("返回片库") { closeAndCleanup() }
+                            .buttonStyle(GlassPillButtonStyle(compact: true))
+                    }
+                }
+                .padding(28)
+                .background(CinemaTheme.surface.opacity(0.96))
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+
+            // Animated Toast inside player
+            if !playerToast.isEmpty {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Text(playerToast)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(CinemaTheme.amber)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+                            .background(CinemaTheme.surface.opacity(0.92))
+                            .clipShape(Capsule())
+                            .overlay(Capsule().stroke(CinemaTheme.amber.opacity(0.5), lineWidth: 1))
+                            .shadow(color: Color.black.opacity(0.5), radius: 16, y: 6)
+                        Spacer()
+                    }
+                    .padding(.leading, 34)
+                    .padding(.bottom, 134)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity.combined(with: .offset(y: 10)))
+            }
+
+            // Backdrop to dismiss popups on outside click
+            if activePopup != .none {
+                Color.black.opacity(0.01)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        withAnimation(.easeOut(duration: 0.18)) { activePopup = .none }
+                        wakeHud()
+                    }
+            }
+
+            // Top Header & Floating Cinema Glass Dock with smooth slide + fade transitions
+            VStack(spacing: 0) {
+                topBar
+                    .opacity(showControls ? 1.0 : 0.0)
+                    .offset(y: showControls ? 0 : -18)
+                    .allowsHitTesting(showControls)
+                    .animation(.easeOut(duration: 0.26), value: showControls)
+
+                Spacer()
+
+                floatingBottomDock
+                    .opacity(showControls ? 1.0 : 0.0)
+                    .offset(y: showControls ? 0 : 22)
+                    .allowsHitTesting(showControls)
+                    .animation(.easeOut(duration: 0.28), value: showControls)
+            }
+
+            // Floating Animated Popups (bottom-right)
+            if activePopup != .none && activePopup != .episodes {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        popupPanel
+                            .padding(.trailing, 32)
+                            .padding(.bottom, 118)
+                    }
+                }
+                .transition(
+                    .opacity
+                        .combined(with: .scale(scale: 0.94, anchor: .bottomTrailing))
+                        .combined(with: .offset(y: 12))
+                )
+            }
+
+            // Animated Episode Drawer (right side)
+            if activePopup == .episodes {
+                HStack {
+                    Spacer()
+                    episodeDrawer
+                }
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+        .animation(.easeOut(duration: 0.22), value: activePopup)
+        .animation(.easeOut(duration: 0.22), value: playerToast)
+        .animation(.easeOut(duration: 0.2), value: showVolHud)
+        .animation(.easeOut(duration: 0.2), value: centerFeedback)
+        .onContinuousHover { phase in
+            switch phase {
+            case .active: wakeHud()
+            case .ended: break
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+            handleDroppedSubtitle(providers: providers)
+        }
+        .onAppear {
+            volume = app.store.getPrefDouble("volume", fallback: 100)
+            speed = app.store.getPrefDouble("speed", fallback: 1.0)
+            subScale = app.store.getPrefDouble("subScale", fallback: 1.0)
+            installKeyMonitor()
+            if engine.isReady {
+                openMedia(item: currentItem, file: currentFile)
+            }
+        }
+        .onDisappear {
+            removeKeyMonitor()
+            saveProgressNow()
+            engine.stopPlayback()
+            engine.shutdown()
+        }
+        .onReceive(pollTimer) { _ in
+            pollPlayback()
+        }
+    }
+
+    private var missingMpvView: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "film.circle")
+                .font(.system(size: 48))
+                .foregroundColor(CinemaTheme.amber)
+            Text("未检测到 libmpv 原生解码引擎")
+                .font(.system(size: 20, weight: .bold))
+                .foregroundColor(CinemaTheme.ivory)
+            Text(engine.initError)
+                .font(.system(size: 13))
+                .foregroundColor(CinemaTheme.muted)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 460)
+            Text("brew install mpv")
+                .font(.system(size: 14, weight: .bold, design: .monospaced))
+                .foregroundColor(CinemaTheme.amber)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(CinemaTheme.surface)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            Button("返回片库") { closeAndCleanup() }
+                .buttonStyle(GlassPillButtonStyle())
+        }
+        .padding(32)
+    }
+
+    /* ==================== Top Bar & Signature Floating Cinema Dock ==================== */
+
+    private var topBar: some View {
+        HStack(spacing: 14) {
+            Button {
+                closeAndCleanup()
+            } label: {
+                Label("返回", systemImage: "chevron.left")
+            }
+            .buttonStyle(GlassPillButtonStyle(compact: true))
+
+            Text(currentItem.kind == "tv" ? "\(currentItem.displayTitle) · \(currentFile.episodeLabel)" : currentItem.displayTitle)
+                .font(.system(size: 16, weight: .bold))
+                .foregroundColor(CinemaTheme.ivory)
+                .lineLimit(1)
+
+            Spacer()
+
+            if let v = currentVariant {
+                let text = (v.width > 0 && v.height > 0) ? "\(v.shortLabel) · \(v.width)×\(v.height)" : v.displayLabel
+                Text(text)
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundColor(CinemaTheme.amber)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .background(CinemaTheme.surface.opacity(0.75))
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(CinemaTheme.amber.opacity(0.55), lineWidth: 1))
+            }
+
+            Text(clockText)
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .foregroundColor(CinemaTheme.muted)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(CinemaTheme.surface.opacity(0.65))
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(CinemaTheme.line, lineWidth: 1))
+        }
+        .padding(.horizontal, 26)
+        .padding(.top, 36)
+        .padding(.bottom, 26)
+        .background(
+            LinearGradient(
+                colors: [Color.black.opacity(0.84), Color.clear],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
+    }
+
+    private var floatingBottomDock: some View {
+        ZStack(alignment: .bottom) {
+            LinearGradient(
+                colors: [Color.clear, Color.black.opacity(0.78)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 160)
+            .allowsHitTesting(false)
+
+            VStack(spacing: 11) {
+                seekBar
+
+                HStack(spacing: 12) {
+                    Button {
+                        togglePlayPauseWithFeedback()
+                    } label: {
+                        Image(systemName: isPaused ? "play.fill" : "pause.fill")
+                            .font(.system(size: 17, weight: .bold))
+                            .foregroundColor(CinemaTheme.ivory)
+                            .frame(width: 34, height: 34)
+                            .background(Color.white.opacity(0.08))
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button("-10s") { seekWithFeedback(-10) }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(CinemaTheme.muted)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+
+                    Button("+10s") { seekWithFeedback(10) }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(CinemaTheme.muted)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+
+                    if currentItem.kind == "tv" && nextEpisode() != nil {
+                        Button {
+                            if let next = nextEpisode() { openMedia(item: currentItem, file: next) }
+                        } label: {
+                            Image(systemName: "forward.end.fill")
+                                .font(.system(size: 15))
+                                .foregroundColor(CinemaTheme.ivory)
+                        }
+                        .buttonStyle(.plain)
+                        .help("下一集")
+                    }
+
+                    // Volume
+                    HStack(spacing: 8) {
+                        Button {
+                            isMuted.toggle()
+                            engine.setMute(isMuted)
+                            triggerVolumeHud()
+                        } label: {
+                            Image(systemName: (isMuted || volume <= 0.1) ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                .font(.system(size: 14))
+                                .foregroundColor(CinemaTheme.ivory)
+                        }
+                        .buttonStyle(.plain)
+
+                        Slider(value: Binding(
+                            get: { isMuted ? 0 : volume },
+                            set: { v in
+                                volume = v
+                                isMuted = v <= 0.1
+                                engine.setMute(isMuted)
+                                engine.setVolume(v)
+                                app.store.savePref("volume", v)
+                            }
+                        ), in: 0...100)
+                        .tint(CinemaTheme.amber)
+                        .frame(width: 80)
+                    }
+
+                    let shownPos = isDraggingSeek ? dragSeekPos : timePos
+                    HStack(spacing: 8) {
+                        Text("\(JsonHelper.formatTime(shownPos)) / \(JsonHelper.formatTime(duration))")
+                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(CinemaTheme.ivory)
+                        if duration > shownPos + 1 {
+                            Text("剩余 \(JsonHelper.formatTime(duration - shownPos))")
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundColor(CinemaTheme.muted2)
+                        }
+                    }
+
+                    Spacer()
+
+                    if currentItem.kind == "tv" && currentItem.files.count > 1 {
+                        hudPill("选集", active: activePopup == .episodes) {
+                            togglePopup(.episodes)
+                        }
+                    }
+
+                    if audioTracks.count > 1 {
+                        hudPill("音轨", active: activePopup == .audio) {
+                            togglePopup(.audio)
+                        }
+                    }
+
+                    hudPill(String(format: "%g×", speed), active: activePopup == .speed) {
+                        togglePopup(.speed)
+                    }
+
+                    let subActive = subEnabled && (mpvSubTracks.contains(where: { $0.selected }) || !activeExternalSubPath.isEmpty)
+                    hudPill("字幕", icon: "captions.bubble", active: activePopup == .subtitle || subActive) {
+                        togglePopup(.subtitle)
+                    }
+
+                    hudPill(currentVariant?.shortLabel ?? "画质", active: activePopup == .quality) {
+                        togglePopup(.quality)
+                    }
+
+                    Button {
+                        toggleFullscreen()
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(CinemaTheme.ivory)
+                            .frame(width: 30, height: 30)
+                    }
+                    .buttonStyle(.plain)
+                    .help("全屏 (F)")
+                }
+            }
+            .padding(.horizontal, 22)
+            .padding(.top, 12)
+            .padding(.bottom, 14)
+            .background(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(CinemaTheme.surface.opacity(0.86))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .stroke(Color.white.opacity(0.16), lineWidth: 1)
+            )
+            .shadow(color: Color.black.opacity(0.65), radius: 28, y: 10)
+            .padding(.horizontal, 26)
+            .padding(.bottom, 20)
+        }
+    }
+
+    private var seekBar: some View {
+        GeometryReader { geo in
+            let w = max(1, geo.size.width)
+            let displayTime = isDraggingSeek ? dragSeekPos : timePos
+            let pct = duration > 0 ? max(0, min(1, displayTime / duration)) : 0
+            let bufPct = duration > 0 ? max(0, min(1, cacheTime / duration)) : 0
+            let barH: CGFloat = (isHoveringSeek || isDraggingSeek) ? 7 : 4
+
+            ZStack(alignment: .leading) {
+                if let hr = hoverSeekRatio, duration > 0 {
+                    Text(JsonHelper.formatTime(hr * duration))
+                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(CinemaTheme.amber)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(CinemaTheme.surface.opacity(0.95))
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(CinemaTheme.amber.opacity(0.45), lineWidth: 1))
+                        .position(x: max(30, min(w - 30, CGFloat(hr) * w)), y: -15)
+                }
+
+                Capsule().fill(Color.white.opacity(0.22)).frame(height: barH)
+                Capsule().fill(Color.white.opacity(0.4)).frame(width: w * CGFloat(bufPct), height: barH)
+                Capsule()
+                    .fill(
+                        LinearGradient(
+                            colors: [CinemaTheme.amberGlow, CinemaTheme.amber, Color(hex: 0xFFD580)],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .frame(width: w * CGFloat(pct), height: barH)
+
+                Circle()
+                    .fill(CinemaTheme.amber)
+                    .frame(width: 14, height: 14)
+                    .shadow(color: CinemaTheme.amber.opacity(0.75), radius: 8)
+                    .opacity((isHoveringSeek || isDraggingSeek) ? 1.0 : 0.0)
+                    .offset(x: max(0, min(w - 14, w * CGFloat(pct) - 7)))
+            }
+            .animation(.easeOut(duration: 0.16), value: isHoveringSeek)
+            .frame(height: 22)
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let loc):
+                    isHoveringSeek = true
+                    hoverSeekRatio = max(0, min(1, Double(loc.x / w)))
+                    wakeHud()
+                case .ended:
+                    isHoveringSeek = false
+                    hoverSeekRatio = nil
+                }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { val in
+                        guard duration > 0 else { return }
+                        isDraggingSeek = true
+                        let r = max(0, min(1, Double(val.location.x / w)))
+                        dragSeekPos = r * duration
+                        wakeHud()
+                    }
+                    .onEnded { val in
+                        guard duration > 0 else { return }
+                        let r = max(0, min(1, Double(val.location.x / w)))
+                        let target = r * duration
+                        timePos = target
+                        isDraggingSeek = false
+                        engine.seekAbsolute(target)
+                    }
+            )
+        }
+        .frame(height: 22)
+    }
+
+    private func hudPill(_ title: String, icon: String? = nil, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let ic = icon {
+                    Image(systemName: ic).font(.system(size: 12))
+                }
+                Text(title).font(.system(size: 12.5, weight: .semibold))
+            }
+            .foregroundColor(active ? CinemaTheme.amber : CinemaTheme.ivory)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(active ? CinemaTheme.amberSoft : Color.white.opacity(0.09))
+            .clipShape(Capsule())
+            .overlay(
+                Capsule().stroke(active ? CinemaTheme.amber.opacity(0.75) : Color.white.opacity(0.16), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    /* ==================== Popups ==================== */
+
+    @ViewBuilder
+    private var popupPanel: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            switch activePopup {
+            case .quality: qualityPopupContent
+            case .subtitle: subtitlePopupContent
+            case .speed: speedPopupContent
+            case .audio: audioPopupContent
+            default: EmptyView()
+            }
+        }
+        .padding(14)
+        .frame(width: activePopup == .subtitle ? 290 : 230)
+        .background(CinemaTheme.surface.opacity(0.96))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(CinemaTheme.lineStrong, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.65), radius: 26, y: 10)
+    }
+
+    @ViewBuilder
+    private var qualityPopupContent: some View {
+        popupHeader("清晰度切换")
+        if let list = streamInfo?.all, !list.isEmpty {
+            ForEach(list) { v in
+                let active = currentVariant?.resolution == v.resolution
+                let sub = v.height > 0 ? "\(v.width)×\(v.height)" : v.format.uppercased()
+                popupItem(title: v.displayLabel, badge: sub, active: active) {
+                    switchResolution(to: v)
+                }
+            }
+        } else {
+            Text("当前片源无其他分辨率")
+                .font(.system(size: 12.5))
+                .foregroundColor(CinemaTheme.muted)
+                .padding(8)
+        }
+    }
+
+    @ViewBuilder
+    private var subtitlePopupContent: some View {
+        popupHeader("字幕轨道")
+
+        let anySelected = subEnabled && mpvSubTracks.contains(where: { $0.selected })
+        popupItem(title: "关闭字幕", badge: "", active: !anySelected) {
+            subEnabled = false
+            activeCloudSubFid = ""
+            activeExternalSubPath = ""
+            engine.setSubTrack(0)
+            engine.setSubVisible(false)
+            showPlayerToast("已关闭字幕")
+            activePopup = .none
+        }
+
+        ForEach(cloudSubs) { cs in
+            let active = subEnabled && activeCloudSubFid == cs.fid && anySelected
+            let shortName = (cs.name as NSString).deletingPathExtension
+            popupItem(title: shortName, badge: "网盘 · \(cs.ext.uppercased())", active: active) {
+                activePopup = .none
+                showPlayerToast("正在加载网盘字幕…")
+                let gen = loadGeneration
+                Task { await attachCloudSubtitle(cs, generation: gen, silent: false) }
+            }
+        }
+
+        ForEach(mpvSubTracks) { ms in
+            if !(ms.external && !activeExternalSubPath.isEmpty && ms.externalFilename == activeExternalSubPath) {
+                popupItem(title: ms.displayName, badge: ms.external ? "本地" : "内挂", active: subEnabled && ms.selected) {
+                    subEnabled = true
+                    activeCloudSubFid = ""
+                    activeExternalSubPath = ms.external ? ms.externalFilename : ""
+                    engine.setSubTrack(ms.id)
+                    engine.setSubVisible(true)
+                    showPlayerToast("已切换字幕：\(ms.displayName)")
+                    activePopup = .none
+                }
+            }
+        }
+
+        popupItem(title: "+ 加载本地字幕文件…", badge: "SRT / ASS", active: false) {
+            activePopup = .none
+            pickLocalSubtitle()
+        }
+
+        Divider().background(CinemaTheme.line).padding(.vertical, 4)
+
+        tuneRow(label: "字号", valueText: "\(Int((subScale * 100).rounded()))%") {
+            subScale = max(0.5, ((subScale - 0.1) * 10).rounded() / 10)
+            engine.setSubScale(subScale)
+            app.store.savePref("subScale", subScale)
+        } onPlus: {
+            subScale = min(2.2, ((subScale + 0.1) * 10).rounded() / 10)
+            engine.setSubScale(subScale)
+            app.store.savePref("subScale", subScale)
+        }
+
+        tuneRow(label: "同步", valueText: String(format: "%@%.1fs", subDelay >= 0 ? "+" : "", subDelay)) {
+            subDelay = ((subDelay - 0.5) * 10).rounded() / 10
+            engine.setSubDelay(subDelay)
+        } onPlus: {
+            subDelay = ((subDelay + 0.5) * 10).rounded() / 10
+            engine.setSubDelay(subDelay)
+        }
+
+        Text("提示：也可以直接把本地 .ass / .srt 字幕拖入播放画面")
+            .font(.system(size: 11))
+            .foregroundColor(CinemaTheme.muted2)
+            .padding(.horizontal, 6)
+            .padding(.top, 2)
+    }
+
+    @ViewBuilder
+    private var speedPopupContent: some View {
+        popupHeader("播放倍速")
+        ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { sp in
+            popupItem(title: String(format: "%g×", sp), badge: sp == 1.0 ? "正常" : "", active: abs(speed - sp) < 0.01) {
+                speed = sp
+                engine.setSpeed(sp)
+                app.store.savePref("speed", sp)
+                showPlayerToast(String(format: "播放速度 %g×", sp))
+                activePopup = .none
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var audioPopupContent: some View {
+        popupHeader("音轨切换")
+        ForEach(audioTracks) { a in
+            popupItem(title: a.displayName, badge: a.codec.uppercased(), active: a.selected) {
+                engine.setAudioTrack(a.id)
+                showPlayerToast("已切换音轨：\(a.displayName)")
+                activePopup = .none
+            }
+        }
+    }
+
+    private var episodeDrawer: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("选集（共 \(currentItem.files.count) 集）")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(CinemaTheme.ivory)
+                Spacer()
+                Button { activePopup = .none } label: {
+                    Image(systemName: "xmark").foregroundColor(CinemaTheme.muted)
+                }
+                .buttonStyle(.plain)
+            }
+            Divider().background(CinemaTheme.line)
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    ForEach(currentItem.files) { f in
+                        let playing = f.fid == currentFile.fid
+                        Button {
+                            activePopup = .none
+                            openMedia(item: currentItem, file: f)
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(f.episodeLabel)
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundColor(playing ? CinemaTheme.amber : CinemaTheme.ivory)
+                                    Text(f.name)
+                                        .font(.system(size: 11))
+                                        .foregroundColor(CinemaTheme.muted2)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                if playing {
+                                    Image(systemName: "waveform")
+                                        .foregroundColor(CinemaTheme.amber)
+                                }
+                            }
+                            .padding(10)
+                            .background(playing ? CinemaTheme.amberSoft : CinemaTheme.bg.opacity(0.6))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(18)
+        .frame(width: 310)
+        .frame(maxHeight: .infinity)
+        .background(CinemaTheme.surface.opacity(0.96))
+        .overlay(Rectangle().fill(CinemaTheme.lineStrong).frame(width: 1), alignment: .leading)
+    }
+
+    private func popupHeader(_ title: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.system(size: 11.5, weight: .bold))
+                .foregroundColor(CinemaTheme.muted2)
+                .padding(.horizontal, 8)
+            Divider().background(CinemaTheme.line)
+        }
+    }
+
+    private func popupItem(title: String, badge: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.system(size: 13, weight: active ? .bold : .regular))
+                    .foregroundColor(active ? CinemaTheme.amber : CinemaTheme.text)
+                    .lineLimit(1)
+                Spacer()
+                if !badge.isEmpty {
+                    Text(badge)
+                        .font(.system(size: 11))
+                        .foregroundColor(CinemaTheme.muted2)
+                }
+                if active {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(CinemaTheme.amber)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(active ? CinemaTheme.amberSoft : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func tuneRow(label: String, valueText: String, onMinus: @escaping () -> Void, onPlus: @escaping () -> Void) -> some View {
+        HStack {
+            Text(label)
+                .font(.system(size: 12.5))
+                .foregroundColor(CinemaTheme.muted)
+            Spacer()
+            Button("-") { onMinus() }
+                .buttonStyle(GlassPillButtonStyle(compact: true))
+            Text(valueText)
+                .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                .foregroundColor(CinemaTheme.ivory)
+                .frame(width: 54, alignment: .center)
+            Button("+") { onPlus() }
+                .buttonStyle(GlassPillButtonStyle(compact: true))
+        }
+        .padding(.horizontal, 6)
+    }
+
+    /* ==================== Playback & Micro-Feedback Logic ==================== */
+
+    @MainActor
+    private func togglePlayPauseWithFeedback() {
+        let willPause = !engine.getPaused()
+        engine.togglePause()
+        triggerCenterFeedback(icon: willPause ? "pause.fill" : "play.fill", label: willPause ? "已暂停" : "继续播放")
+        wakeHud()
+    }
+
+    @MainActor
+    private func seekWithFeedback(_ delta: Double) {
+        engine.seekRelative(delta)
+        let label = delta > 0 ? "+\(Int(delta))s" : "\(Int(delta))s"
+        triggerCenterFeedback(icon: delta > 0 ? "goforward.10" : "gobackward.10", label: label)
+        wakeHud()
+    }
+
+    @MainActor
+    private func triggerCenterFeedback(icon: String, label: String) {
+        centerFeedbackWork?.cancel()
+        centerFeedback = CenterFeedbackState(icon: icon, label: label)
+        let work = DispatchWorkItem {
+            Task { @MainActor in centerFeedback = nil }
+        }
+        centerFeedbackWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.65, execute: work)
+    }
+
+    @MainActor
+    private func triggerVolumeHud() {
+        volHudWork?.cancel()
+        showVolHud = true
+        let work = DispatchWorkItem {
+            Task { @MainActor in showVolHud = false }
+        }
+        volHudWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+    }
+
+    @MainActor
+    private func openMedia(item: MediaItem, file: MediaFile) {
+        saveProgressNow()
+        currentItem = item
+        currentFile = file
+        cloudSubs = item.subtitles
+        activeCloudSubFid = ""
+        activeExternalSubPath = ""
+        subEnabled = true
+        eofHandled = false
+        errorMessage = ""
+        timePos = 0
+        duration = 0
+        cacheTime = 0
+        loadingText = "正在获取夸克高清片源…"
+        wakeHud()
+
+        loadGeneration += 1
+        let gen = loadGeneration
+        let prefer = app.store.getPrefStr("quality", fallback: "auto")
+
+        Task {
+            do {
+                var info = try await app.quark.getTranscodeStream(fid: file.fid, prefer: prefer)
+                guard gen == loadGeneration else { return }
+
+                if info == nil || info?.selected == nil {
+                    let dlUrl = try await app.quark.getDownloadUrl(fid: file.fid)
+                    guard gen == loadGeneration else { return }
+                    let direct = VideoVariant(resolution: "direct", url: dlUrl, format: file.ext)
+                    info = PlayStreamInfo(fid: file.fid, selected: direct, all: [direct])
+                }
+
+                guard let finalInfo = info, let picked = finalInfo.selected else {
+                    errorMessage = "无法解析视频播放地址"
+                    loadingText = ""
+                    return
+                }
+
+                streamInfo = finalInfo
+                currentVariant = picked
+
+                var startSec: Double = 0
+                if let saved = app.store.getFileProgress(itemId: item.id, fid: file.fid),
+                   saved.time > 20,
+                   saved.duration <= 0 || saved.time < saved.duration - 20 {
+                    startSec = saved.time
+                    showPlayerToast("已从 \(JsonHelper.formatTime(startSec)) 继续播放")
+                }
+
+                engine.setCookieHeaders(app.quark.cookie)
+                engine.setVolume(volume)
+                engine.setMute(isMuted)
+                engine.setSpeed(speed)
+                engine.setSubScale(subScale)
+                engine.setSubDelay(subDelay)
+                engine.loadMedia(url: picked.url, startSeconds: startSec)
+
+                if let defSub = pickBestSubtitle(for: file) {
+                    await attachCloudSubtitle(defSub, generation: gen, silent: true)
+                }
+            } catch {
+                guard gen == loadGeneration else { return }
+                loadingText = ""
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func pickBestSubtitle(for file: MediaFile) -> SubtitleTrack? {
+        guard !cloudSubs.isEmpty else { return nil }
+        if let ep = file.episode {
+            let pattern = "(?:[Ee][Pp]?0?\(ep)\\b|第\\s*0?\(ep)\\s*[集话話])"
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                if let hit = cloudSubs.first(where: { s in
+                    let ns = s.name as NSString
+                    return regex.firstMatch(in: s.name, range: NSRange(location: 0, length: ns.length)) != nil
+                }) {
+                    return hit
+                }
+            }
+        }
+        let stem = (file.name as NSString).deletingPathExtension.lowercased()
+        let prefix = String(stem.prefix(18))
+        if prefix.count >= 4, let hit = cloudSubs.first(where: { $0.name.lowercased().hasPrefix(prefix) }) {
+            return hit
+        }
+        return cloudSubs.first(where: { $0.isDefault }) ?? cloudSubs.first
+    }
+
+    @MainActor
+    private func attachCloudSubtitle(_ sub: SubtitleTrack, generation gen: Int, silent: Bool) async {
+        do {
+            let localUrl = try await app.quark.downloadSubtitleToLocal(sub)
+            guard gen == loadGeneration else { return }
+            activeExternalSubPath = localUrl.path
+            activeCloudSubFid = sub.fid
+            subEnabled = true
+
+            for _ in 0..<40 {
+                guard gen == loadGeneration else { return }
+                if engine.getDuration() > 0 && engine.getInt64("video-params/w") > 0 { break }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            guard gen == loadGeneration else { return }
+
+            engine.addSubtitle(localPath: localUrl.path, select: true)
+            engine.setSubScale(subScale)
+            engine.setSubDelay(subDelay)
+            tracks = engine.getTracks()
+            let cleanName = (sub.name as NSString).deletingPathExtension
+            showPlayerToast(silent ? "已加载字幕：\(cleanName)" : "已切换字幕：\(cleanName)")
+        } catch {
+            if !silent { showPlayerToast("字幕加载失败：\(error.localizedDescription)") }
+        }
+    }
+
+    @MainActor
+    private func switchResolution(to target: VideoVariant) {
+        guard streamInfo != nil else { return }
+        activePopup = .none
+
+        let keepTime = max(engine.getTimePos(), timePos)
+        let wasPaused = engine.getPaused()
+
+        // Snapshot active audio & embedded subtitle selection before stream reload
+        let preTracks = engine.getTracks()
+        let activeAudio = preTracks.first(where: { $0.type == "audio" && $0.selected })
+        let activeEmbSub = preTracks.first(where: { $0.type == "sub" && $0.selected && !$0.external })
+        let keepAudioKey = activeAudio.map { "\($0.lang)|\($0.title)" } ?? ""
+        let keepEmbSubKey = (activeExternalSubPath.isEmpty ? activeEmbSub.map { "\($0.lang)|\($0.title)" } : nil) ?? ""
+
+        currentVariant = target
+        app.store.savePref("quality", target.resolution)
+        loadingText = "正在切换至 \(target.displayLabel)…"
+
+        loadGeneration += 1
+        let gen = loadGeneration
+        let needReattachSub = !activeExternalSubPath.isEmpty
+        let subPathCopy = activeExternalSubPath
+        let subOnCopy = subEnabled
+
+        Task {
+            do {
+                if let si = streamInfo, si.expiresAt - JsonHelper.nowMs() < 60_000 {
+                    if let refreshed = try await app.quark.getTranscodeStream(fid: currentFile.fid, prefer: target.resolution, forceRefresh: true) {
+                        guard gen == loadGeneration else { return }
+                        streamInfo = refreshed
+                        if let sel = refreshed.selected { currentVariant = sel }
+                    }
+                }
+
+                guard let activeVar = currentVariant else { return }
+                engine.setCookieHeaders(app.quark.cookie)
+                engine.loadMedia(url: activeVar.url, startSeconds: keepTime)
+                if wasPaused { engine.setPaused(true) }
+
+                let targetUrl = activeVar.url
+                for _ in 0..<40 {
+                    guard gen == loadGeneration else { return }
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    if engine.getString("path") == targetUrl && engine.getDuration() > 0 && engine.getInt64("video-params/w") > 0 {
+                        engine.setSpeed(speed)
+                        if !subOnCopy {
+                            engine.setSubTrack(0)
+                            engine.setSubVisible(false)
+                        } else if needReattachSub {
+                            engine.addSubtitle(localPath: subPathCopy, select: true)
+                            engine.setSubScale(subScale)
+                            engine.setSubDelay(subDelay)
+                        } else if !keepEmbSubKey.isEmpty {
+                            let postSubs = engine.getTracks().filter { $0.type == "sub" && !$0.external }
+                            if let matchSub = postSubs.first(where: { "\($0.lang)|\($0.title)" == keepEmbSubKey }) {
+                                engine.setSubTrack(matchSub.id)
+                                engine.setSubScale(subScale)
+                                engine.setSubDelay(subDelay)
+                            }
+                        }
+
+                        if !keepAudioKey.isEmpty {
+                            let postAudios = engine.getTracks().filter { $0.type == "audio" }
+                            if let matchAud = postAudios.first(where: { "\($0.lang)|\($0.title)" == keepAudioKey }), !matchAud.selected {
+                                engine.setAudioTrack(matchAud.id)
+                            }
+                        }
+
+                        tracks = engine.getTracks()
+                        loadingText = ""
+                        break
+                    }
+                }
+
+                showPlayerToast("已切换至 \(activeVar.displayLabel)" + (activeVar.height > 0 ? " (\(activeVar.height)p)" : ""))
+            } catch {
+                guard gen == loadGeneration else { return }
+                loadingText = ""
+                showPlayerToast("画质切换失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    @MainActor
+    private func pickLocalSubtitle() {
+        let panel = NSOpenPanel()
+        panel.title = "选择本地字幕文件"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [
+            UTType(filenameExtension: "srt") ?? .plainText,
+            UTType(filenameExtension: "ass") ?? .plainText,
+            UTType(filenameExtension: "ssa") ?? .plainText,
+            UTType(filenameExtension: "vtt") ?? .plainText
+        ]
+        if panel.runModal() == .OK, let url = panel.url {
+            loadLocalSubtitle(url: url)
+        }
+    }
+
+    private func handleDroppedSubtitle(providers: [NSItemProvider]) -> Bool {
+        for provider in providers {
+            if provider.canLoadObject(ofClass: URL.self) {
+                _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                    guard let url = url, MediaParser.isSubtitle(url.lastPathComponent) else { return }
+                    Task { @MainActor in
+                        self.loadLocalSubtitle(url: url)
+                    }
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    @MainActor
+    private func loadLocalSubtitle(url: URL) {
+        do {
+            let data = try Data(contentsOf: url)
+            let saved = app.store.saveSubtitleUtf8(fid: "local:\(url.path)", fileName: url.lastPathComponent, rawData: data)
+            activeExternalSubPath = saved.path
+            activeCloudSubFid = ""
+            subEnabled = true
+            engine.addSubtitle(localPath: saved.path, select: true)
+            engine.setSubScale(subScale)
+            engine.setSubDelay(subDelay)
+            tracks = engine.getTracks()
+            showPlayerToast("已加载本地字幕：\(url.lastPathComponent)")
+        } catch {
+            showPlayerToast("加载字幕失败：\(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    private func pollPlayback() {
+        guard engine.isReady else { return }
+        let pos = engine.getTimePos()
+        let dur = engine.getDuration()
+        let cache = engine.getCacheDuration()
+        let paused = engine.getPaused()
+        let buf = engine.isBuffering()
+
+        if !isDraggingSeek { timePos = pos }
+        duration = dur
+        cacheTime = cache
+        isPaused = paused
+        isBuffering = buf
+        tracks = engine.getTracks()
+        clockText = Self.currentClock()
+
+        if dur > 0 && (!buf || paused) && !loadingText.isEmpty {
+            loadingText = ""
+        } else if dur > 0 && buf && !paused && loadingText.isEmpty {
+            loadingText = "缓冲中…"
+        }
+
+        let now = JsonHelper.nowMs()
+        if dur > 30 && pos > 5 && now - lastProgressSaveMs >= 5000 {
+            lastProgressSaveMs = now
+            app.recordProgress(itemId: currentItem.id, fid: currentFile.fid, time: pos, duration: dur)
+        }
+
+        if engine.isEofReached() && !eofHandled && dur > 10 {
+            eofHandled = true
+            saveProgressNow()
+            if let next = nextEpisode() {
+                showPlayerToast("即将播放下一集…")
+                openMedia(item: currentItem, file: next)
+            } else {
+                wakeHud()
+            }
+        }
+    }
+
+    private func nextEpisode() -> MediaFile? {
+        guard currentItem.kind == "tv",
+              let idx = currentItem.files.firstIndex(where: { $0.fid == currentFile.fid }),
+              idx + 1 < currentItem.files.count else { return nil }
+        return currentItem.files[idx + 1]
+    }
+
+    @MainActor
+    private func saveProgressNow() {
+        let pos = max(engine.getTimePos(), timePos)
+        let dur = max(engine.getDuration(), duration)
+        if dur > 20 && pos > 5 {
+            app.recordProgress(itemId: currentItem.id, fid: currentFile.fid, time: pos, duration: dur)
+        }
+    }
+
+    @MainActor
+    private func closeAndCleanup() {
+        saveProgressNow()
+        if let win = NSApp.keyWindow, win.styleMask.contains(.fullScreen) {
+            win.toggleFullScreen(nil)
+        }
+        engine.stopPlayback()
+        app.closePlayer()
+    }
+
+    @MainActor
+    private func toggleFullscreen() {
+        NSApp.keyWindow?.toggleFullScreen(nil)
+    }
+
+    @MainActor
+    private func togglePopup(_ kind: ActivePopup) {
+        withAnimation(.easeOut(duration: 0.2)) {
+            activePopup = (activePopup == kind) ? .none : kind
+        }
+        wakeHud()
+    }
+
+    @MainActor
+    private func wakeHud() {
+        hudVisible = true
+        hideHudWorkItem?.cancel()
+        let work = DispatchWorkItem {
+            Task { @MainActor in
+                if !isPaused && activePopup == .none && !isDraggingSeek {
+                    hudVisible = false
+                }
+            }
+        }
+        hideHudWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
+    }
+
+    @MainActor
+    private func showPlayerToast(_ msg: String) {
+        toastWorkItem?.cancel()
+        playerToast = msg
+        let work = DispatchWorkItem {
+            Task { @MainActor in playerToast = "" }
+        }
+        toastWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4, execute: work)
+    }
+
+    @MainActor
+    private func installKeyMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if NSApp.keyWindow?.firstResponder is NSTextView {
+                return event
+            }
+            switch event.keyCode {
+            case 49: // Space
+                Task { @MainActor in togglePlayPauseWithFeedback() }
+                return nil
+            case 123: // Left arrow
+                Task { @MainActor in seekWithFeedback(-10) }
+                return nil
+            case 124: // Right arrow
+                Task { @MainActor in seekWithFeedback(10) }
+                return nil
+            case 126: // Up arrow
+                Task { @MainActor in
+                    volume = min(100, volume + 5)
+                    isMuted = false
+                    engine.setMute(false)
+                    engine.setVolume(volume)
+                    triggerVolumeHud()
+                    wakeHud()
+                }
+                return nil
+            case 125: // Down arrow
+                Task { @MainActor in
+                    volume = max(0, volume - 5)
+                    engine.setVolume(volume)
+                    triggerVolumeHud()
+                    wakeHud()
+                }
+                return nil
+            case 53: // Esc
+                Task { @MainActor in
+                    if activePopup != .none {
+                        activePopup = .none
+                    } else if let win = NSApp.keyWindow, win.styleMask.contains(.fullScreen) {
+                        win.toggleFullScreen(nil)
+                    } else {
+                        closeAndCleanup()
+                    }
+                }
+                return nil
+            default:
+                break
+            }
+
+            if let ch = event.charactersIgnoringModifiers?.lowercased() {
+                if ch == "f" {
+                    Task { @MainActor in toggleFullscreen() }
+                    return nil
+                } else if ch == "m" {
+                    Task { @MainActor in
+                        isMuted.toggle()
+                        engine.setMute(isMuted)
+                        triggerVolumeHud()
+                    }
+                    return nil
+                }
+            }
+            return event
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let m = keyMonitor {
+            NSEvent.removeMonitor(m)
+            keyMonitor = nil
+        }
+    }
+}
