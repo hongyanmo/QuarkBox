@@ -61,6 +61,12 @@ namespace QuarkBoxNative
             @"[\u4e00-\u9fa5]-[\u4e00-\u9fa5]-[\u4e00-\u9fa5]|--");
         private static readonly Regex SpacedCjkRe = new Regex(
             @"(?:^|[\s/])[\u4e00-\u9fa5](?:\s+[\u4e00-\u9fa5]){2,}(?:$|[\s/])");
+        private static readonly Regex TwoCharSpacedCjkRe = new Regex(
+            @"^[\u4e00-\u9fa5]\s+[\u4e00-\u9fa5]$");
+        // CJK single-stroke radicals (丨 U+4E28, 丶 U+4E36, 丿 U+4E3F, 亅 U+4E85...) & vertical bars/symbols
+        // inserted between CJK characters to bypass cloud-drive keyword filters (e.g. 黑丨镜, 权|力|的|游|戏)
+        private static readonly Regex CjkAntiCensorSepRe = new Regex(
+            @"(?<=[\u4e00-\u9fa5])\s*[丨丶丿乀乁乚乛亅\|｜¦‖╱╲★☆※➕✚✖✕]\s*(?=[\u4e00-\u9fa5])");
 
         // Composite technical/edition/subtitle/danmaku token stripper (for detecting edition-only folders & cleaning titles)
         private static readonly Regex EditionTokenRe = new Regex(
@@ -99,14 +105,32 @@ namespace QuarkBoxNative
             return SandwichedMaskRe.IsMatch(s)
                 || LeadingIndexMaskRe.IsMatch(s)
                 || HyphenObfuscatedRe.IsMatch(s)
-                || SpacedCjkRe.IsMatch(s);
+                || SpacedCjkRe.IsMatch(s)
+                || CjkAntiCensorSepRe.IsMatch(s);
+        }
+
+        public static string StripCjkAntiCensorSeparators(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            string cur = s;
+            for (int i = 0; i < 6; i++)
+            {
+                string next = CjkAntiCensorSepRe.Replace(cur, "");
+                if (next == cur) break;
+                cur = next;
+            }
+            return cur;
         }
 
         public static string CollapseSpacedCjk(string s)
         {
             if (string.IsNullOrEmpty(s)) return "";
-            if (!SpacedCjkRe.IsMatch(s)) return s;
-            return Regex.Replace(s, @"(?<=[\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])", "");
+            string t = StripCjkAntiCensorSeparators(s);
+            if (SpacedCjkRe.IsMatch(t) || TwoCharSpacedCjkRe.IsMatch(t.Trim()))
+            {
+                return Regex.Replace(t, @"(?<=[\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])", "");
+            }
+            return t;
         }
 
         public static bool IsTechnicalOrEditionOnly(string folderName)
@@ -731,7 +755,7 @@ namespace QuarkBoxNative
         {
             string s = raw ?? "";
             s = Regex.Replace(s, @"\b(3840x2160|1920x1080|1280x720|2160p|1440p|1080[pi]|1020p|720p|480p|4k|2k|uhd|hdr10?\+?|sdr|dovi|dv|blu-?ray|bdrip|bdremux|web-?dl|webrip|remux|extended|directors?\.?cut|uncut|unrated|x\.?265|x\.?264|h\.?265|h\.?264|hevc|avc|10bit|8bit|atmos|truehd|flac|aac\d*(?:\.\d+)?|dts(?:-?hd)?|ddp\d*(?:\.\d+)?|ac3|2audio|v\d+(?:\.\d+)?)\b.*$", "", RegexOptions.IgnoreCase);
-            s = Regex.Replace(s, @"((?:全|无)?弹幕版?|(?:内嵌|内封|外挂|软|硬|特效|人工|官方|原版)(?:双语|简英|繁英|中英|中日|简中|繁中|简体|繁体|多国|纯英|国英|国粤)?(?:字幕|中字|双字|简中|繁中)?|限定版|加长版|导演剪辑版|未删减版?|蓝光原盘|修复版|深度修复|4K修复|珍藏版|收藏版|高码率|国英双语|国粤双语|国英多音轨|中英双字|简英双语字幕|英语中字|已更新|全\d+集|共\d+集|\d+-\d+季|\d+(?:\.\d+)?G).*$", "", RegexOptions.IgnoreCase);
+            s = Regex.Replace(s, @"((?:全|无)?弹幕版?|(?:内嵌|内封|外挂|软|硬|特效|人工|官方|原版)(?:双语|简英|繁英|中英|中日|简中|繁中|简体|繁体|多国|纯英|国英|国粤)?(?:字幕|中字|双字|简中|繁中)?|限定版|加长版|导演剪辑版|未删减版?|蓝光原盘|修复版|深度修复|4K修复|珍藏版|收藏版|高码率|国英双语|国粤双语|国英多音轨|中英双字|简英双语字幕|英语中字|已更新|全\d+集|共\d+集|全\d+季|共\d+季|全?\d+-\d+季|\d+(?:\.\d+)?G).*$", "", RegexOptions.IgnoreCase);
             return s;
         }
 
@@ -777,7 +801,7 @@ namespace QuarkBoxNative
             s = Regex.Replace(s, @"《([^》]+)》", "$1 ");
             s = Regex.Replace(s, @"\[[^\]]*\]|【[^】]*】|「[^」]*」|『[^』]*』", " ");
             s = Regex.Replace(s, @"[\(（]\s*(19[4-9]\d|20[0-3]\d)(?:-\d{1,2})?\s*[\)）].*$", "");
-            s = Regex.Replace(s, @"[\(（][^\)）]*(已更新|全\d+集|共\d+集|4k|1080|1020|hdr|未删减|修复|字幕|弹幕)[^\)）]*[\)）]", " ", RegexOptions.IgnoreCase);
+            s = Regex.Replace(s, @"[\(（][^\)）]*(已更新|全\d+集|共\d+集|全\d+季|共\d+季|全?\d+-\d+季|4k|1080|1020|hdr|未删减|修复|字幕|弹幕)[^\)）]*[\)）]", " ", RegexOptions.IgnoreCase);
             s = StripTechnicalTags(s);
             s = Regex.Replace(s, @"(?<!\d)(19[4-9]\d|20[0-3]\d)(?!\d).*$", "").Trim();
             if (isTv)
@@ -791,7 +815,8 @@ namespace QuarkBoxNative
 
         public static string NormalizeKey(string title)
         {
-            return Regex.Replace((title ?? "").ToLowerInvariant(), @"[\s\p{P}\p{S}]+", "");
+            string s = StripCjkAntiCensorSeparators(title ?? "");
+            return Regex.Replace(s.ToLowerInvariant(), @"[\s\p{P}\p{S}丨丶丿乀乁乚乛亅]+", "");
         }
 
         private static string GetParentDir(string path)

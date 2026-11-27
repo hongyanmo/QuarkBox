@@ -67,6 +67,8 @@ object MediaParser {
     private val leadingIndexMaskRegex = Regex("""^[A-Za-z]\s+[\u4e00-\u9fa5]{1,8}[A-Z](?:$|[\s(（])""")
     private val hyphenObfuscatedRegex = Regex("""[\u4e00-\u9fa5]-[\u4e00-\u9fa5]-[\u4e00-\u9fa5]|--""")
     private val spacedCjkRegex = Regex("""(?:^|[\s/])[\u4e00-\u9fa5](?:\s+[\u4e00-\u9fa5]){2,}(?:$|[\s/])""")
+    private val twoCharSpacedCjkRegex = Regex("""^[\u4e00-\u9fa5]\s+[\u4e00-\u9fa5]$""")
+    private val cjkAntiCensorSepRegex = Regex("""(?<=[\u4e00-\u9fa5])\s*[丨丶丿乀乁乚乛亅\|｜¦‖╱╲★☆※➕✚✖✕]\s*(?=[\u4e00-\u9fa5])""")
 
     private val editionTokenRegex = Regex(
         """((?:全|无)?弹幕版?|(?:内嵌|内封|外挂|软|硬|特效|人工|官方|原版|双语|简英|繁英|中英|中日|简中|繁中|简体|繁体|多国|纯英|国英|国粤|国语|粤语|英语|中文){1,5}(?:字幕|中字|双字|音轨|配音|简中|繁中)?|(?:4K|2K|AI|深度|高清)?修复版?|(?:蓝光|原盘|高清|纯净|无水印|限定|加长|未删减|重制|重映|珍藏|收藏|导演剪辑|真人)版?|字幕不遮挡原视频|高码率|已更新|全\d+-\d+部(?:合集)?|全\d+集|共\d+集|\d+-\d+季|\d+\s*部|合集|全系列|剧场版|\d+(?:\.\d+)?\s*(?:GB|MB|G)\b|\b(?:3840x2160|1920x1080|1280x720|2160p|1440p|1080[pi]|1020p|720p|480p|4k|2k|uhd|hdr10?\+?|sdr|dovi|dv|blu-?ray|bdrip|bdremux|web-?dl|webrip|remux|extended|directors?\.?cut|uncut|unrated|x\.?265|x\.?264|h\.?265|h\.?264|hevc|avc|10bit|8bit|atmos|truehd|flac|aac\d*(?:\.\d+)?|dts(?:-?hd)?|ddp\d*(?:\.\d+)?|ac3|2audio|v\d+(?:\.\d+)?)\b)""",
@@ -95,12 +97,28 @@ object MediaParser {
         return sandwichedMaskRegex.containsMatchIn(s) ||
             leadingIndexMaskRegex.containsMatchIn(s) ||
             hyphenObfuscatedRegex.containsMatchIn(s) ||
-            spacedCjkRegex.containsMatchIn(s)
+            spacedCjkRegex.containsMatchIn(s) ||
+            cjkAntiCensorSepRegex.containsMatchIn(s)
+    }
+
+    fun stripCjkAntiCensorSeparators(s: String): String {
+        if (s.isEmpty()) return ""
+        var cur = s
+        repeat(6) {
+            val next = cjkAntiCensorSepRegex.replace(cur, "")
+            if (next == cur) return cur
+            cur = next
+        }
+        return cur
     }
 
     fun collapseSpacedCjk(s: String): String {
-        if (s.isEmpty() || !spacedCjkRegex.containsMatchIn(s)) return s
-        return Regex("""(?<=[\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])""").replace(s, "")
+        if (s.isEmpty()) return ""
+        val t = stripCjkAntiCensorSeparators(s)
+        if (spacedCjkRegex.containsMatchIn(t) || twoCharSpacedCjkRegex.matches(t.trim())) {
+            return Regex("""(?<=[\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])""").replace(t, "")
+        }
+        return t
     }
 
     fun isTechnicalOrEditionOnly(folderName: String): Boolean {
@@ -622,7 +640,7 @@ object MediaParser {
     private fun stripTechnicalTags(raw: String): String {
         var s = raw
         s = Regex("""\b(3840x2160|1920x1080|1280x720|2160p|1440p|1080[pi]|1020p|720p|480p|4k|2k|uhd|hdr10?\+?|sdr|dovi|dv|blu-?ray|bdrip|bdremux|web-?dl|webrip|remux|extended|directors?\.?cut|uncut|unrated|x\.?265|x\.?264|h\.?265|h\.?264|hevc|avc|10bit|8bit|atmos|truehd|flac|aac\d*(?:\.\d+)?|dts(?:-?hd)?|ddp\d*(?:\.\d+)?|ac3|2audio|v\d+(?:\.\d+)?)\b.*$""", RegexOption.IGNORE_CASE).replace(s, "")
-        s = Regex("""((?:全|无)?弹幕版?|(?:内嵌|内封|外挂|软|硬|特效|人工|官方|原版)(?:双语|简英|繁英|中英|中日|简中|繁中|简体|繁体|多国|纯英|国英|国粤)?(?:字幕|中字|双字|简中|繁中)?|限定版|加长版|导演剪辑版|未删减版?|蓝光原盘|修复版|深度修复|4K修复|珍藏版|收藏版|高码率|国英双语|国粤双语|国英多音轨|中英双字|简英双语字幕|英语中字|已更新|全\d+集|共\d+集|\d+-\d+季|\d+(?:\.\d+)?G).*$""", RegexOption.IGNORE_CASE).replace(s, "")
+        s = Regex("""((?:全|无)?弹幕版?|(?:内嵌|内封|外挂|软|硬|特效|人工|官方|原版)(?:双语|简英|繁英|中英|中日|简中|繁中|简体|繁体|多国|纯英|国英|国粤)?(?:字幕|中字|双字|简中|繁中)?|限定版|加长版|导演剪辑版|未删减版?|蓝光原盘|修复版|深度修复|4K修复|珍藏版|收藏版|高码率|国英双语|国粤双语|国英多音轨|中英双字|简英双语字幕|英语中字|已更新|全\d+集|共\d+集|全\d+季|共\d+季|全?\d+-\d+季|\d+(?:\.\d+)?G).*$""", RegexOption.IGNORE_CASE).replace(s, "")
         return s
     }
 
@@ -666,7 +684,7 @@ object MediaParser {
         s = Regex("""《([^》]+)》""").replace(s, "$1 ")
         s = Regex("""\[[^\]]*]|【[^】]*】|「[^」]*」|『[^』]*』""").replace(s, " ")
         s = Regex("""[\(（]\s*(19[4-9]\d|20[0-3]\d)(?:-\d{1,2})?\s*[\)）].*$""").replace(s, "")
-        s = Regex("""[\(（][^\)）]*(已更新|全\d+集|共\d+集|4k|1080|1020|hdr|未删减|修复|字幕|弹幕)[^\)）]*[\)）]""", RegexOption.IGNORE_CASE).replace(s, " ")
+        s = Regex("""[\(（][^\)）]*(已更新|全\d+集|共\d+集|全\d+季|共\d+季|全?\d+-\d+季|4k|1080|1020|hdr|未删减|修复|字幕|弹幕)[^\)）]*[\)）]""", RegexOption.IGNORE_CASE).replace(s, " ")
         s = stripTechnicalTags(s)
         s = Regex("""(?<!\d)(19[4-9]\d|20[0-3]\d)(?!\d).*$""").replace(s, "").trim()
         if (isTv) {
@@ -680,7 +698,7 @@ object MediaParser {
     fun hasCjk(s: String): Boolean = s.any { it in '\u4E00'..'\u9FFF' }
 
     fun normalizeKey(title: String): String =
-        Regex("""[\s\p{P}\p{S}]+""").replace(title.lowercase(), "")
+        Regex("""[\s\p{P}\p{S}丨丶丿乀乁乚乛亅]+""").replace(stripCjkAntiCensorSeparators(title).lowercase(), "")
 
     private fun parentDir(path: String): String {
         if (path.isBlank()) return "/"

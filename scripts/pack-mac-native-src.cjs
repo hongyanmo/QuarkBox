@@ -7,7 +7,7 @@ const mz = require('./mac-zip.cjs');
 const ROOT = path.join(__dirname, '..');
 const MACOS_DIR = path.join(ROOT, 'macos');
 const RELEASE_DIR = path.join(ROOT, 'release');
-const OUT_ZIP = path.join(RELEASE_DIR, 'QuarkBox-2.3.0-mac-arm64-native-src.zip');
+const OUT_ZIP = path.join(RELEASE_DIR, 'QuarkBox-2.3.1-mac-arm64-native-src.zip');
 
 // 1. Copy icon.icns into macos/Resources/
 const srcIcon = path.join(ROOT, 'assets', 'icon.icns');

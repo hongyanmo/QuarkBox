@@ -19,9 +19,9 @@
 ### 1. 100% 纯原生架构（三端无浏览器、无 Electron、无 Node 后台）
 | 平台 | 技术栈 | 视频解码引擎 | 当前版本 |
 |---|---|---|---|
-| **Windows (x64)** | C# WPF (DirectX) | 原生 `libmpv-2.dll`（D3D11 硬件解码 + `libass`） | `v2.3.0` |
-| **macOS (Apple Silicon M1–M4)** | SwiftUI + AppKit + C Bridge | 原生 `libmpv.2.dylib`（VideoToolbox 硬件解码 + `libass`） | `v2.3.0` |
-| **Android (手机 / 折叠屏 / 平板)** | Kotlin + Jetpack Compose | Media3 (ExoPlayer) + OkHttp HLS + 自适应双栏/平板布局 | `v3.3.0` |
+| **Windows (x64)** | C# WPF (DirectX) | 原生 `libmpv-2.dll`（D3D11 硬件解码 + `libass`） | `v2.3.1` |
+| **macOS (Apple Silicon M1–M4)** | SwiftUI + AppKit + C Bridge | 原生 `libmpv.2.dylib`（VideoToolbox 硬件解码 + `libass`） | `v2.3.1` |
+| **Android (手机 / 折叠屏 / 平板)** | Kotlin + Jetpack Compose | Media3 (ExoPlayer) + OkHttp HLS + 自适应双栏/平板布局 | `v3.3.1` |
 
 ### 2. 智能影视意图识别与海报精准匹配引擎（v3）
 针对网盘资源命名杂乱、防和谐替换字、多版别嵌套等痛点，内置三端算法完全一致的 v3 识别引擎：
@@ -80,7 +80,7 @@ QuarkBox/
    ```bash
    node scripts/build-native.cjs
    ```
-3. 构建产物位于 `release/QuarkBox-Native/QuarkBox.exe` 与纯净分发包 `release/QuarkBox-2.3.0-win-x64-native.zip`。
+3. 构建产物位于 `release/QuarkBox-Native/QuarkBox.exe` 与纯净分发包 `release/QuarkBox-2.3.1-win-x64-native.zip`。
 
 ### macOS（Apple Silicon M1–M4）
 在 Mac 上安装 Xcode Command Line Tools 与 Homebrew 后，直接双击 `macos/一键编译打包 QuarkBox.command`，或在终端运行：
@@ -89,7 +89,7 @@ cd macos
 chmod +x build-macos.sh
 ./build-macos.sh
 ```
-脚本会自动编译 `arm64` 原生二进制、递归打包 `libmpv.2.dylib` 及依赖库并完成本地 `codesign`，输出 `macos/dist/QuarkBox.app` 与 `macos/dist/QuarkBox-2.3.0-mac-arm64.dmg`。
+脚本会自动编译 `arm64` 原生二进制、递归打包 `libmpv.2.dylib` 及依赖库并完成本地 `codesign`，输出 `macos/dist/QuarkBox.app` 与 `macos/dist/QuarkBox-2.3.1-mac-arm64.dmg`。
 
 ### Android（手机 / 平板，免 Root）
 需要 JDK 17+、Android SDK (API 35) 与 Gradle 8.10+（或直接用 Android Studio 打开 `android-native/`）：

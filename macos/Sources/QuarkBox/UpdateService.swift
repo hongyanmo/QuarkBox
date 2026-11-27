@@ -32,7 +32,7 @@ public enum UpdateError: LocalizedError {
 }
 
 public enum UpdateService {
-    public static let fallbackVersion = "2.3.0"
+    public static let fallbackVersion = "2.3.1"
     public static let repoUrl = "https://github.com/hongyanmo/QuarkBox"
     private static let latestApiUrl = "https://api.github.com/repos/hongyanmo/QuarkBox/releases/latest"
     private static let listApiUrl = "https://api.github.com/repos/hongyanmo/QuarkBox/releases?per_page=1"
