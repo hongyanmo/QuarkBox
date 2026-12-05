@@ -8,6 +8,7 @@ import coil.memory.MemoryCache
 import com.quarkbox.app.data.AppStore
 import com.quarkbox.app.data.LibraryScanner
 import com.quarkbox.app.data.MetadataService
+import com.quarkbox.app.data.Netdisk115Client
 import com.quarkbox.app.data.QuarkClient
 import okhttp3.OkHttpClient
 import java.io.File
@@ -19,6 +20,8 @@ class QuarkBoxApp : Application(), ImageLoaderFactory {
         private set
     lateinit var quarkClient: QuarkClient
         private set
+    lateinit var netdisk115Client: Netdisk115Client
+        private set
     lateinit var metadataService: MetadataService
         private set
     lateinit var scanner: LibraryScanner
@@ -29,8 +32,9 @@ class QuarkBoxApp : Application(), ImageLoaderFactory {
         instance = this
         store = AppStore(this)
         quarkClient = QuarkClient(store)
+        netdisk115Client = Netdisk115Client(store)
         metadataService = MetadataService(store)
-        scanner = LibraryScanner(store, quarkClient, metadataService)
+        scanner = LibraryScanner(store, quarkClient, netdisk115Client, metadataService)
     }
 
     override fun newImageLoader(): ImageLoader {

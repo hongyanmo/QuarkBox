@@ -8,8 +8,12 @@ namespace QuarkBoxNative
         public string Cookies = "";
         public QuarkUser User;
         public QuarkMember Member;
+        public string Cookies115 = "";
+        public QuarkUser User115;
+        public QuarkMember Member115;
         public List<ScanRoot> ScanRoots = new List<ScanRoot>();
         public bool AutoMatch = true;
+        public bool PreferOriginalStream = false;
         public long LastScanAt;
     }
 
@@ -30,6 +34,7 @@ namespace QuarkBoxNative
 
     public class ScanRoot
     {
+        public string Provider = "quark"; // "quark" | "115"
         public string Fid = "0";
         public string Name = "全部文件";
         public string Path = "/";
@@ -37,7 +42,9 @@ namespace QuarkBoxNative
 
     public class QuarkFileEntry
     {
+        public string Provider = "quark"; // "quark" | "115"
         public string Fid = "";
+        public string PickCode = "";
         public string Name = "";
         public long Size;
         public bool IsDir;
@@ -57,7 +64,9 @@ namespace QuarkBoxNative
 
     public class MediaFile
     {
+        public string Provider = "quark"; // "quark" | "115"
         public string Fid = "";
+        public string PickCode = "";
         public string Name = "";
         public string Path = "";
         public long Size;
@@ -70,7 +79,9 @@ namespace QuarkBoxNative
 
     public class SubtitleTrack
     {
+        public string Provider = "quark"; // "quark" | "115"
         public string Fid = "";
+        public string PickCode = "";
         public string Name = "";
         public string Ext = "";
         public bool IsDefault;
@@ -104,6 +115,8 @@ namespace QuarkBoxNative
     {
         public string Id = "";
         public string Key = "";
+        public string Provider = "quark"; // "quark" | "115"
+        public bool ManualLocked = false; // prevents auto-scan from overwriting user's local title/match
         public string Kind = "movie"; // "movie" | "tv"
         public string Category = "";  // "movie" | "tv" | "anime" | "documentary" | "variety"
         public string Title = "";
@@ -178,7 +191,7 @@ namespace QuarkBoxNative
 
     public class VideoVariant
     {
-        public string Resolution = ""; // 4k, 2k, super, high, normal, low
+        public string Resolution = ""; // raw, 4k, 2k, super, high, normal, low
         public string Url = "";
         public int Width;
         public int Height;
@@ -188,6 +201,9 @@ namespace QuarkBoxNative
         public string Codec = "";
         public string AudioCodec = "";
         public long Bitrate;
+        public string UserAgent = "";
+        public string Cookie = "";
+        public string Referer = "";
 
         public string DisplayLabel
         {
@@ -195,6 +211,8 @@ namespace QuarkBoxNative
             {
                 switch ((Resolution ?? "").ToLowerInvariant())
                 {
+                    case "raw":
+                    case "original": return "原画直链";
                     case "4k": return "4K 超高清";
                     case "2k": return "2K 臻彩";
                     case "super": return "超清";
@@ -212,6 +230,8 @@ namespace QuarkBoxNative
             {
                 switch ((Resolution ?? "").ToLowerInvariant())
                 {
+                    case "raw":
+                    case "original": return "原画";
                     case "4k": return "4K";
                     case "2k": return "2K";
                     case "super": return "超清";
@@ -222,6 +242,15 @@ namespace QuarkBoxNative
                 }
             }
         }
+    }
+
+    public class ManualEditResult
+    {
+        public string Action = ""; // "save_title" | "apply_meta" | "unlock"
+        public string Title = "";
+        public int? Year;
+        public string Kind = "movie";
+        public MetaSearchResult PickedMeta;
     }
 
     public class PlayStreamInfo

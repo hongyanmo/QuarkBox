@@ -81,6 +81,7 @@ public final class QuarkClient {
         setCookie("", persist: true)
         store.config.user = nil
         store.config.member = nil
+        store.config.scanRoots.removeAll { $0.provider.lowercased() != "115" }
         store.saveConfig()
     }
 
@@ -298,7 +299,10 @@ public final class QuarkClient {
     }
 
     public func getTranscodeStream(fid: String, prefer: String = "auto", forceRefresh: Bool = false) async throws -> PlayStreamInfo? {
-        let key = "\(fid):\(prefer)"
+        let effPrefer = (prefer.isEmpty || prefer.lowercased() == "auto")
+            ? (store.config.preferOriginalStream ? "raw" : "auto")
+            : prefer
+        let key = "\(fid):\(effPrefer)"
         cacheLock.lock()
         if !forceRefresh, let cached = streamCache[key], cached.expiresAt > JsonHelper.nowMs() {
             cacheLock.unlock()
@@ -311,44 +315,59 @@ public final class QuarkClient {
             "resolutions": "low,normal,high,super,2k,4k",
             "supports": "fmp4,m3u8"
         ]
-        let json = try await requestJson(urlString: "\(Self.pcAPI)/file/v2/play", method: "POST", bodyObj: body)
-        let data = JsonHelper.dict(json, "data")
-        let vlist = JsonHelper.list(data, "video_list")
         var videos: [VideoVariant] = []
+        var defaultRes = ""
 
-        for obj in vlist {
-            guard let v = obj as? [String: Any],
-                  let vi = JsonHelper.dict(v, "video_info") else { continue }
-            let u = JsonHelper.str(vi, "url")
-            if u.isEmpty { continue }
-            let audio = JsonHelper.dict(vi, "audio")
+        if let json = try? await requestJson(urlString: "\(Self.pcAPI)/file/v2/play", method: "POST", bodyObj: body) {
+            let data = JsonHelper.dict(json, "data")
+            defaultRes = JsonHelper.str(data, "default_resolution")
+            let vlist = JsonHelper.list(data, "video_list")
+            for obj in vlist {
+                guard let v = obj as? [String: Any],
+                      let vi = JsonHelper.dict(v, "video_info") else { continue }
+                let u = JsonHelper.str(vi, "url")
+                if u.isEmpty { continue }
+                let audio = JsonHelper.dict(vi, "audio")
+                videos.append(VideoVariant(
+                    resolution: JsonHelper.str(v, "resolution", JsonHelper.str(vi, "resolution")),
+                    url: u,
+                    width: JsonHelper.intVal(vi, "width"),
+                    height: JsonHelper.intVal(vi, "height"),
+                    duration: JsonHelper.doubleVal(vi, "duration"),
+                    size: JsonHelper.int64Val(vi, "size"),
+                    format: JsonHelper.str(vi, "format"),
+                    codec: JsonHelper.str(vi, "codec"),
+                    audioCodec: JsonHelper.str(audio, "codec"),
+                    bitrate: JsonHelper.int64Val(vi, "bitrate")
+                ))
+            }
+        }
+
+        // Also fetch Original Direct URL ("原画直链") so users can play MKV embedded subtitles / multi-audio / DV!
+        if let rawUrl = try? await getDownloadUrl(fid: fid, force: forceRefresh), !rawUrl.isEmpty {
             videos.append(VideoVariant(
-                resolution: JsonHelper.str(v, "resolution", JsonHelper.str(vi, "resolution")),
-                url: u,
-                width: JsonHelper.intVal(vi, "width"),
-                height: JsonHelper.intVal(vi, "height"),
-                duration: JsonHelper.doubleVal(vi, "duration"),
-                size: JsonHelper.int64Val(vi, "size"),
-                format: JsonHelper.str(vi, "format"),
-                codec: JsonHelper.str(vi, "codec"),
-                audioCodec: JsonHelper.str(audio, "codec"),
-                bitrate: JsonHelper.int64Val(vi, "bitrate")
+                resolution: "raw",
+                url: rawUrl,
+                format: "direct"
             ))
         }
 
         if videos.isEmpty { return nil }
 
-        let rank: [String: Int] = ["4k": 6, "2k": 5, "super": 4, "high": 3, "normal": 2, "low": 1]
+        let rank: [String: Int] = ["raw": 7, "direct": 7, "original": 7, "4k": 6, "2k": 5, "super": 4, "high": 3, "normal": 2, "low": 1]
         videos.sort { (rank[$0.resolution.lowercased()] ?? 0) > (rank[$1.resolution.lowercased()] ?? 0) }
 
         let picked: VideoVariant
-        if prefer.isEmpty || prefer == "auto" {
+        if effPrefer.lowercased() == "raw" || effPrefer.lowercased() == "direct" || effPrefer.lowercased() == "original" {
+            picked = videos.first(where: { $0.isOriginal }) ?? videos[0]
+        } else if effPrefer.isEmpty || effPrefer.lowercased() == "auto" {
             picked = videos.first(where: { $0.resolution.lowercased() == "4k" })
                 ?? videos.first(where: { $0.resolution.lowercased() == "2k" })
                 ?? videos.first(where: { $0.resolution.lowercased() == "super" })
+                ?? videos.first(where: { !$0.isOriginal })
                 ?? videos[0]
         } else {
-            picked = videos.first(where: { $0.resolution.caseInsensitiveCompare(prefer) == .orderedSame })
+            picked = videos.first(where: { $0.resolution.caseInsensitiveCompare(effPrefer) == .orderedSame })
                 ?? videos[0]
         }
 
@@ -356,7 +375,7 @@ public final class QuarkClient {
             fid: fid,
             selected: picked,
             all: videos,
-            defaultResolution: JsonHelper.str(data, "default_resolution"),
+            defaultResolution: defaultRes,
             expiresAt: JsonHelper.nowMs() + 7 * 60 * 1000
         )
         cacheLock.lock()

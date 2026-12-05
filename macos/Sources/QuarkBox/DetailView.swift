@@ -74,6 +74,8 @@ struct DetailView: View {
                                             .background(CinemaTheme.amber)
                                             .clipShape(Capsule())
                                     }
+                                    if item.provider.lowercased() == "115" { tagChip("115 网盘", amber: true) }
+                                    if item.manualLocked { tagChip("已手动锁定") }
                                     if let yr = item.displayYear { tagChip("\(yr)") }
                                     if let dur = item.meta?.durations.first { tagChip(dur) }
                                     if !item.primaryQuality.label.isEmpty { tagChip(item.primaryQuality.label, amber: true) }
@@ -118,7 +120,7 @@ struct DetailView: View {
                                     Button {
                                         app.rematchTarget = item
                                     } label: {
-                                        Label("手动匹配海报", systemImage: "wand.and.stars")
+                                        Label("编辑片名 / 手动识别", systemImage: "wand.and.stars")
                                     }
                                     .buttonStyle(GlassPillButtonStyle())
 

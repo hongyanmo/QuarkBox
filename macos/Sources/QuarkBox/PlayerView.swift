@@ -686,7 +686,9 @@ struct PlayerView: View {
         if let list = streamInfo?.all, !list.isEmpty {
             ForEach(list) { v in
                 let active = currentVariant?.resolution == v.resolution
-                let sub = v.height > 0 ? "\(v.width)×\(v.height)" : v.format.uppercased()
+                let sub = v.isOriginal
+                    ? "含内嵌字幕/多音轨/杜比视界"
+                    : (v.height > 0 ? "\(v.width)×\(v.height)" : v.format.uppercased())
                 popupItem(title: v.displayLabel, badge: sub, active: active) {
                     switchResolution(to: v)
                 }
@@ -702,6 +704,29 @@ struct PlayerView: View {
     @ViewBuilder
     private var subtitlePopupContent: some View {
         popupHeader("字幕轨道")
+
+        let embeddedSubs = mpvSubTracks.filter { !$0.external }
+        if let curVar = currentVariant, !curVar.isOriginal, embeddedSubs.isEmpty,
+           let rawVar = streamInfo?.all.first(where: { $0.isOriginal }) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("提示：网盘云端转码流会剥离 MKV 内嵌字幕")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(CinemaTheme.amber)
+                Button {
+                    subEnabled = true
+                    switchResolution(to: rawVar)
+                } label: {
+                    Text("一键切换「原画直链」加载内嵌字幕")
+                        .font(.system(size: 12, weight: .bold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(PrimaryAmberButtonStyle(compact: true))
+            }
+            .padding(8)
+            .background(CinemaTheme.amberSoft)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(CinemaTheme.amber.opacity(0.45), lineWidth: 1))
+        }
 
         let anySelected = subEnabled && mpvSubTracks.contains(where: { $0.selected })
         popupItem(title: "关闭字幕", badge: "", active: !anySelected) {
@@ -960,7 +985,9 @@ struct PlayerView: View {
         timePos = 0
         duration = 0
         cacheTime = 0
-        loadingText = "正在获取夸克高清片源…"
+        let fileProvider = file.provider.isEmpty ? (item.provider.isEmpty ? "quark" : item.provider) : file.provider
+        let is115 = fileProvider.lowercased() == "115"
+        loadingText = is115 ? "正在获取 115 高清片源…" : "正在获取夸克高清片源…"
         wakeHud()
 
         loadGeneration += 1
@@ -969,13 +996,19 @@ struct PlayerView: View {
 
         Task {
             do {
-                var info = try await app.quark.getTranscodeStream(fid: file.fid, prefer: prefer)
+                var info: PlayStreamInfo?
+                if is115 {
+                    let pc = file.pickCode.isEmpty ? file.fid : file.pickCode
+                    info = try await app.net115.getPlayStream(pickCode: pc, prefer: prefer)
+                } else {
+                    info = try await app.quark.getTranscodeStream(fid: file.fid, prefer: prefer)
+                }
                 guard gen == loadGeneration else { return }
 
-                if info == nil || info?.selected == nil {
+                if !is115 && (info == nil || info?.selected == nil) {
                     let dlUrl = try await app.quark.getDownloadUrl(fid: file.fid)
                     guard gen == loadGeneration else { return }
-                    let direct = VideoVariant(resolution: "direct", url: dlUrl, format: file.ext)
+                    let direct = VideoVariant(resolution: "raw", url: dlUrl, format: file.ext)
                     info = PlayStreamInfo(fid: file.fid, selected: direct, all: [direct])
                 }
 
@@ -996,7 +1029,7 @@ struct PlayerView: View {
                     showPlayerToast("已从 \(JsonHelper.formatTime(startSec)) 继续播放")
                 }
 
-                engine.setCookieHeaders(app.quark.cookie)
+                applyHeaders(for: picked, is115: is115)
                 engine.setVolume(volume)
                 engine.setMute(isMuted)
                 engine.setSpeed(speed)
@@ -1006,6 +1039,8 @@ struct PlayerView: View {
 
                 if let defSub = pickBestSubtitle(for: file) {
                     await attachCloudSubtitle(defSub, generation: gen, silent: true)
+                } else {
+                    await ensureBestEmbeddedSubtitle(generation: gen)
                 }
             } catch {
                 guard gen == loadGeneration else { return }
@@ -1013,6 +1048,61 @@ struct PlayerView: View {
                 errorMessage = error.localizedDescription
             }
         }
+    }
+
+    private func applyHeaders(for variant: VideoVariant, is115: Bool) {
+        if is115 {
+            engine.setCookieHeaders(
+                variant.cookie.isEmpty ? app.net115.cookie : variant.cookie,
+                referer: variant.referer.isEmpty ? Netdisk115Client.referer115 : variant.referer,
+                origin: Netdisk115Client.origin115,
+                userAgent: variant.userAgent.isEmpty ? Netdisk115Client.ua115Browser : variant.userAgent
+            )
+        } else {
+            engine.setCookieHeaders(app.quark.cookie)
+        }
+    }
+
+    @MainActor
+    private func ensureBestEmbeddedSubtitle(generation gen: Int) async {
+        for _ in 0..<24 {
+            guard gen == loadGeneration else { return }
+            if !activeExternalSubPath.isEmpty || !subEnabled { return }
+            let curTracks = engine.getTracks()
+            let embSubs = curTracks.filter { $0.type == "sub" && !$0.external }
+            if !embSubs.isEmpty {
+                tracks = curTracks
+                if let zh = embSubs.first(where: { isChineseSubTrack($0) }) {
+                    if !zh.selected { engine.setSubTrack(zh.id) }
+                } else if !embSubs.contains(where: { $0.selected }) {
+                    engine.setSubTrack(embSubs[0].id)
+                }
+                engine.setSubVisible(true)
+                engine.setSubScale(subScale)
+                engine.setSubDelay(subDelay)
+                tracks = engine.getTracks()
+                return
+            }
+            if engine.getDuration() > 0 && engine.getInt64("video-params/w") > 0 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                let lateSubs = engine.getTracks().filter { $0.type == "sub" && !$0.external }
+                if !lateSubs.isEmpty {
+                    let chosen = lateSubs.first(where: { isChineseSubTrack($0) }) ?? lateSubs[0]
+                    engine.setSubTrack(chosen.id)
+                    engine.setSubVisible(true)
+                    tracks = engine.getTracks()
+                }
+                return
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+    }
+
+    private func isChineseSubTrack(_ t: MpvTrackInfo) -> Bool {
+        let s = "\(t.lang) \(t.title)".lowercased()
+        return s.contains("zh") || s.contains("chi") || s.contains("chs") || s.contains("cht")
+            || s.contains("zho") || s.contains("cmn") || s.contains("中文") || s.contains("简")
+            || s.contains("繁") || s.contains("双语") || s.contains("国语")
     }
 
     private func pickBestSubtitle(for file: MediaFile) -> SubtitleTrack? {
@@ -1039,7 +1129,12 @@ struct PlayerView: View {
     @MainActor
     private func attachCloudSubtitle(_ sub: SubtitleTrack, generation gen: Int, silent: Bool) async {
         do {
-            let localUrl = try await app.quark.downloadSubtitleToLocal(sub)
+            let localUrl: URL
+            if sub.provider.lowercased() == "115" {
+                localUrl = try await app.net115.downloadSubtitleToLocal(sub)
+            } else {
+                localUrl = try await app.quark.downloadSubtitleToLocal(sub)
+            }
             guard gen == loadGeneration else { return }
             activeExternalSubPath = localUrl.path
             activeCloudSubFid = sub.fid
@@ -1088,10 +1183,17 @@ struct PlayerView: View {
         let subPathCopy = activeExternalSubPath
         let subOnCopy = subEnabled
 
+        let fileProv = currentFile.provider.isEmpty ? (currentItem.provider.isEmpty ? "quark" : currentItem.provider) : currentFile.provider
+        let is115 = fileProv.lowercased() == "115"
+        let pc = currentFile.pickCode.isEmpty ? currentFile.fid : currentFile.pickCode
+
         Task {
             do {
                 if let si = streamInfo, si.expiresAt - JsonHelper.nowMs() < 60_000 {
-                    if let refreshed = try await app.quark.getTranscodeStream(fid: currentFile.fid, prefer: target.resolution, forceRefresh: true) {
+                    let refreshed: PlayStreamInfo? = is115
+                        ? try await app.net115.getPlayStream(pickCode: pc, prefer: target.resolution, forceRefresh: true)
+                        : try await app.quark.getTranscodeStream(fid: currentFile.fid, prefer: target.resolution, forceRefresh: true)
+                    if let refreshed = refreshed {
                         guard gen == loadGeneration else { return }
                         streamInfo = refreshed
                         if let sel = refreshed.selected { currentVariant = sel }
@@ -1099,7 +1201,7 @@ struct PlayerView: View {
                 }
 
                 guard let activeVar = currentVariant else { return }
-                engine.setCookieHeaders(app.quark.cookie)
+                applyHeaders(for: activeVar, is115: is115)
                 engine.loadMedia(url: activeVar.url, startSeconds: keepTime)
                 if wasPaused { engine.setPaused(true) }
 
@@ -1116,10 +1218,16 @@ struct PlayerView: View {
                             engine.addSubtitle(localPath: subPathCopy, select: true)
                             engine.setSubScale(subScale)
                             engine.setSubDelay(subDelay)
-                        } else if !keepEmbSubKey.isEmpty {
+                        } else {
                             let postSubs = engine.getTracks().filter { $0.type == "sub" && !$0.external }
-                            if let matchSub = postSubs.first(where: { "\($0.lang)|\($0.title)" == keepEmbSubKey }) {
+                            if !keepEmbSubKey.isEmpty,
+                               let matchSub = postSubs.first(where: { "\($0.lang)|\($0.title)" == keepEmbSubKey }) {
                                 engine.setSubTrack(matchSub.id)
+                                engine.setSubScale(subScale)
+                                engine.setSubDelay(subDelay)
+                            } else if let autoSub = postSubs.first(where: { isChineseSubTrack($0) }) ?? postSubs.first {
+                                engine.setSubTrack(autoSub.id)
+                                engine.setSubVisible(true)
                                 engine.setSubScale(subScale)
                                 engine.setSubDelay(subDelay)
                             }

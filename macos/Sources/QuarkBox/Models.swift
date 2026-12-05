@@ -14,18 +14,23 @@ public struct QuarkMember: Equatable {
 }
 
 public struct ScanRoot: Identifiable, Equatable {
-    public var id: String { fid }
+    public var id: String { "\(provider):\(fid)" }
     public var fid: String = ""
     public var name: String = ""
     public var path: String = ""
+    public var provider: String = "quark" // "quark" | "115"
 }
 
 public struct AppConfig {
     public var cookies: String = ""
     public var user: QuarkUser?
     public var member: QuarkMember?
+    public var cookies115: String = ""
+    public var user115: QuarkUser?
+    public var member115: QuarkMember?
     public var scanRoots: [ScanRoot] = []
     public var autoMatch: Bool = true
+    public var preferOriginalStream: Bool = false
     public var lastScanAt: Int64 = 0
 }
 
@@ -48,6 +53,8 @@ public struct MediaFile: Identifiable, Equatable, Sendable {
     public var quality: MediaQuality = MediaQuality()
     public var ext: String = ""
     public var updatedAt: Int64 = 0
+    public var provider: String = "quark"
+    public var pickCode: String = ""
 
     public var episodeLabel: String {
         if let e = episode {
@@ -67,6 +74,8 @@ public struct SubtitleTrack: Identifiable, Equatable, Sendable {
     public var ext: String = ""
     public var isDefault: Bool = false
     public var localPath: String = ""
+    public var provider: String = "quark"
+    public var pickCode: String = ""
 }
 
 public struct MediaMeta: Equatable, Sendable {
@@ -94,6 +103,8 @@ public struct MediaMeta: Equatable, Sendable {
 public struct MediaItem: Identifiable, Equatable, Sendable {
     public var id: String = ""
     public var key: String = ""
+    public var provider: String = "quark"
+    public var manualLocked: Bool = false
     public var kind: String = "movie" // movie | tv
     public var category: String = ""  // movie | tv | anime | documentary | variety
     public var title: String = ""
@@ -150,7 +161,7 @@ public struct ItemProgress: Equatable {
 }
 
 public struct QuarkFileEntry: Identifiable, Equatable {
-    public var id: String { fid }
+    public var id: String { "\(provider):\(fid)" }
     public var fid: String = ""
     public var name: String = ""
     public var size: Int64 = 0
@@ -158,11 +169,13 @@ public struct QuarkFileEntry: Identifiable, Equatable {
     public var category: Int = 0
     public var updatedAt: Int64 = 0
     public var path: String = ""
+    public var provider: String = "quark"
+    public var pickCode: String = ""
 }
 
 public struct VideoVariant: Identifiable, Equatable {
     public var id: String { "\(resolution):\(width)x\(height)" }
-    public var resolution: String = "" // 4k, 2k, super, high, normal, low, direct
+    public var resolution: String = "" // raw, 4k, 2k, super, high, normal, low, direct
     public var url: String = ""
     public var width: Int = 0
     public var height: Int = 0
@@ -172,6 +185,14 @@ public struct VideoVariant: Identifiable, Equatable {
     public var codec: String = ""
     public var audioCodec: String = ""
     public var bitrate: Int64 = 0
+    public var userAgent: String = ""
+    public var cookie: String = ""
+    public var referer: String = ""
+
+    public var isOriginal: Bool {
+        let r = resolution.lowercased()
+        return r == "raw" || r == "direct" || r == "original"
+    }
 
     public var displayLabel: String {
         switch resolution.lowercased() {
@@ -181,7 +202,7 @@ public struct VideoVariant: Identifiable, Equatable {
         case "high": return "高清 720P"
         case "normal": return "标清"
         case "low": return "流畅"
-        case "direct": return "原画直链"
+        case "raw", "direct", "original": return "原画直链"
         default: return resolution.uppercased()
         }
     }
@@ -194,7 +215,7 @@ public struct VideoVariant: Identifiable, Equatable {
         case "high": return "高清"
         case "normal": return "标清"
         case "low": return "流畅"
-        case "direct": return "原画"
+        case "raw", "direct", "original": return "原画"
         default: return resolution.isEmpty ? "自动" : resolution.uppercased()
         }
     }

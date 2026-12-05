@@ -3,11 +3,13 @@ import Foundation
 public final class LibraryScanner {
     private let store: AppStore
     private let quark: QuarkClient
+    private let net115: Netdisk115Client
     private let meta: MetadataService
 
-    public init(store: AppStore, quark: QuarkClient, meta: MetadataService) {
+    public init(store: AppStore, quark: QuarkClient, net115: Netdisk115Client, meta: MetadataService) {
         self.store = store
         self.quark = quark
+        self.net115 = net115
         self.meta = meta
     }
 
@@ -20,12 +22,20 @@ public final class LibraryScanner {
 
         var roots = store.config.scanRoots
         if roots.isEmpty {
-            roots = [ScanRoot(fid: "0", name: "全部文件", path: "/")]
+            if quark.hasCookie { roots.append(ScanRoot(fid: "0", name: "夸克全部文件", path: "/", provider: "quark")) }
+            if net115.hasAuth { roots.append(ScanRoot(fid: "0", name: "115 全部文件", path: "/", provider: "115")) }
+            if roots.isEmpty { roots = [ScanRoot(fid: "0", name: "全部文件", path: "/", provider: "quark")] }
         }
 
         var oldByKey: [String: MediaItem] = [:]
+        var oldLockedByFid: [String: MediaItem] = [:]
         for it in store.library {
             oldByKey[it.key] = it
+            if it.manualLocked {
+                for f in it.files where !f.fid.isEmpty {
+                    oldLockedByFid[f.fid] = it
+                }
+            }
         }
 
         var mergedByKey: [String: MediaItem] = [:]
@@ -33,24 +43,33 @@ public final class LibraryScanner {
 
         for root in roots {
             try Task.checkCancellation()
-            progress.phase = "正在扫描「\(root.name)」"
+            let prov = root.provider.isEmpty ? "quark" : root.provider
+            let provPrefix = prov == "115" ? "[115] " : ""
+            progress.phase = "正在扫描\(provPrefix)「\(root.name)」"
             onProgress(progress)
 
             var videos: [QuarkFileEntry] = []
             var subs: [QuarkFileEntry] = []
+            var visited: Set<String> = []
             var queue: [(fid: String, path: String, depth: Int)] = [(root.fid, "/" + root.name, 0)]
 
             while !queue.isEmpty {
                 try Task.checkCancellation()
                 let cur = queue.removeFirst()
                 if cur.depth > 8 { continue }
+                let vKey = "\(prov):\(cur.fid)"
+                if visited.contains(vKey) { continue }
+                visited.insert(vKey)
 
                 progress.detail = cur.path
                 onProgress(progress)
 
-                let entries = try await quark.listDir(fid: cur.fid)
+                let entries = prov == "115"
+                    ? try await net115.listDir(cid: cur.fid)
+                    : try await quark.listDir(fid: cur.fid)
                 for var entry in entries {
                     entry.path = cur.path + "/" + entry.name
+                    entry.provider = prov
                     if entry.isDir {
                         queue.append((entry.fid, entry.path, cur.depth + 1))
                     } else {
@@ -69,8 +88,25 @@ public final class LibraryScanner {
             let grpRes = MediaParser.groupMediaWithIntent(videos: videos, subs: subs, rootName: root.name, smartIntentFilter: true)
             totalFilteredNoise += grpRes.filteredNoiseCount
             for var it in grpRes.items {
-                if let prev = oldByKey[it.key], let pm = prev.meta,
-                   MetadataService.isMetaConsistentWithLocal(item: it, meta: pm) {
+                let lockedPrev: MediaItem? = {
+                    if let p = oldByKey[it.key], p.manualLocked { return p }
+                    for f in it.files {
+                        if let p = oldLockedByFid[f.fid] { return p }
+                    }
+                    return nil
+                }()
+
+                if let prev = lockedPrev {
+                    it.manualLocked = true
+                    if !prev.title.isEmpty { it.title = prev.title }
+                    if !prev.kind.isEmpty { it.kind = prev.kind }
+                    if !prev.category.isEmpty { it.category = prev.category }
+                    if let py = prev.year { it.year = py }
+                    it.meta = prev.meta
+                    if !prev.cover.isEmpty { it.cover = prev.cover }
+                    if !prev.coverRemote.isEmpty { it.coverRemote = prev.coverRemote }
+                } else if let prev = oldByKey[it.key], let pm = prev.meta,
+                          MetadataService.isMetaConsistentWithLocal(item: it, meta: pm) {
                     it.meta = pm
                     if !prev.cover.isEmpty { it.cover = prev.cover }
                     if !prev.coverRemote.isEmpty { it.coverRemote = prev.coverRemote }
@@ -97,6 +133,7 @@ public final class LibraryScanner {
         if store.config.autoMatch {
             let needIndices = finalList.indices.filter { idx in
                 let it = finalList[idx]
+                if it.manualLocked { return false }
                 if let m = it.meta, !MetadataService.isMetaConsistentWithLocal(item: it, meta: m) { return true }
                 return it.meta == nil || store.resolveLocalCoverPath(for: it) == nil
             }
@@ -144,9 +181,9 @@ public final class LibraryScanner {
         var working = items
         var absorbed: Set<Int> = []
 
-        // Pass 1: Sibling obfuscated mask unification (e.g. 是II相 S1 1986 -> matched 是，首相 S2 1987)
+        // Pass 1: Sibling obfuscated mask unification (never absorb manually locked items)
         for i in 0..<working.count {
-            if working[i].meta != nil { continue }
+            if working[i].meta != nil || working[i].manualLocked { continue }
             let raw = working[i].rawTitle.isEmpty ? working[i].title : working[i].rawTitle
             for j in 0..<working.count {
                 if i == j || absorbed.contains(j) { continue }
@@ -252,6 +289,7 @@ public final class LibraryScanner {
             seenSubs.insert(s.fid)
             target.subtitles.append(s)
         }
+        if src.manualLocked { target.manualLocked = true }
         if target.defaultSubtitle.isEmpty, let firstSub = target.subtitles.first {
             target.defaultSubtitle = firstSub.fid
         }
@@ -264,6 +302,7 @@ public final class LibraryScanner {
         var list = store.library
         let targets = list.indices.filter { idx in
             let it = list[idx]
+            if it.manualLocked { return false }
             if let m = it.meta, !MetadataService.isMetaConsistentWithLocal(item: it, meta: m) { return true }
             return it.meta == nil || store.resolveLocalCoverPath(for: it) == nil
         }

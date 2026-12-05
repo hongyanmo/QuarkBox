@@ -1127,10 +1127,14 @@ namespace QuarkBoxNative
             var info = new StackPanel();
             var pills = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 10) };
             pills.Children.Add(MakePill(item.Kind == "tv" ? "剧集" : "电影", CinemaTheme.AccentSoftBrush, CinemaTheme.AccentBorderBrush, CinemaTheme.Accent2Brush));
+            if (item.Provider == "115")
+                pills.Children.Add(MakePill("115 网盘", new SolidColorBrush(Color.FromArgb(42, 99, 130, 246)), new SolidColorBrush(Color.FromArgb(110, 99, 130, 246)), new SolidColorBrush(Color.FromRgb(147, 197, 253))));
             if (!string.IsNullOrEmpty(item.ResolutionBadge))
                 pills.Children.Add(MakePill(item.ResolutionBadge, CinemaTheme.GlassLightBrush, CinemaTheme.LineStrongBrush, CinemaTheme.TextBrush));
             if (item.Subtitles != null && item.Subtitles.Count > 0)
                 pills.Children.Add(MakePill("含外挂字幕 (" + item.Subtitles.Count + ")", CinemaTheme.GreenSoftBrush, Brushes.Transparent, CinemaTheme.GreenBrush));
+            if (item.ManualLocked)
+                pills.Children.Add(MakePill("已手动锁定", CinemaTheme.AccentSoftBrush, CinemaTheme.AccentBorderBrush, CinemaTheme.Accent2Brush));
             info.Children.Add(pills);
 
             info.Children.Add(new TextBlock
@@ -1207,7 +1211,7 @@ namespace QuarkBoxNative
             playBtn.Click += delegate { if (onPlay != null) onPlay(item, resume != null ? resume.Fid : null); };
             actions.Children.Add(playBtn);
 
-            var rematchBtn = CinemaTheme.CreateGlassButton("重新匹配", "search", 46, 14);
+            var rematchBtn = CinemaTheme.CreateGlassButton("编辑片名 / 手动匹配", "search", 46, 14);
             rematchBtn.Margin = new Thickness(12, 0, 0, 0);
             rematchBtn.Click += delegate { if (onRematch != null) onRematch(item); };
             actions.Children.Add(rematchBtn);
@@ -1491,11 +1495,16 @@ namespace QuarkBoxNative
             Action onCancelScan,
             Action onEnrich,
             Action onClearLibrary,
-            Action onCheckUpdate)
+            Action onCheckUpdate,
+            Action onConnect115 = null,
+            Action onDisconnect115 = null,
+            Action onAddRoot115 = null,
+            Action<bool> onTogglePreferOrig = null,
+            Action onConnectQuark = null)
         {
             var root = new StackPanel { MaxWidth = 980, Margin = new Thickness(44, 96, 44, 60) };
             root.Children.Add(new TextBlock { Text = "设置", FontSize = 30, FontWeight = FontWeights.ExtraBold, Foreground = CinemaTheme.TextBrush });
-            root.Children.Add(new TextBlock { Text = "管理夸克账号与片库扫描范围", FontSize = 13.5, Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(0, 4, 0, 24) });
+            root.Children.Add(new TextBlock { Text = "管理夸克 / 115 网盘账号、片库扫描范围与原画播放偏好", FontSize = 13.5, Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(0, 4, 0, 24) });
 
             var topGrid = new Grid { Margin = new Thickness(0, 0, 0, 18) };
             topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -1543,19 +1552,20 @@ namespace QuarkBoxNative
             Grid.SetColumn(avBorder, 0);
             ag.Children.Add(avBorder);
 
+            bool hasQuark = !string.IsNullOrEmpty(store.Config.Cookies);
             var accInfo = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            accInfo.Children.Add(new TextBlock { Text = nick, FontSize = 15, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush });
-            accInfo.Children.Add(new TextBlock { Text = ((m != null && !string.IsNullOrEmpty(m.MemberType)) ? m.MemberType : "夸克网盘") + " · 已连接", FontSize = 12, Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(0, 2, 0, 0) });
+            accInfo.Children.Add(new TextBlock { Text = hasQuark ? nick : "未连接夸克网盘", FontSize = 15, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush });
+            accInfo.Children.Add(new TextBlock { Text = hasQuark ? (((m != null && !string.IsNullOrEmpty(m.MemberType)) ? m.MemberType : "夸克网盘") + " · 已连接") : "点击下方按钮登录夸克网盘", FontSize = 12, Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(0, 2, 0, 0) });
             Grid.SetColumn(accInfo, 1);
             ag.Children.Add(accInfo);
 
-            var dot = new Ellipse { Width = 9, Height = 9, Fill = CinemaTheme.GreenBrush, VerticalAlignment = VerticalAlignment.Center };
+            var dot = new Ellipse { Width = 9, Height = 9, Fill = hasQuark ? CinemaTheme.GreenBrush : CinemaTheme.Muted2Brush, VerticalAlignment = VerticalAlignment.Center };
             Grid.SetColumn(dot, 2);
             ag.Children.Add(dot);
             accRow.Child = ag;
             accStack.Children.Add(accRow);
 
-            if (m != null && m.TotalCapacity > 0)
+            if (hasQuark && m != null && m.TotalCapacity > 0)
             {
                 double pct = Math.Min(1.0, (double)m.UseCapacity / m.TotalCapacity);
                 var capStack = new StackPanel { Margin = new Thickness(0, 16, 0, 0) };
@@ -1571,11 +1581,22 @@ namespace QuarkBoxNative
                 accStack.Children.Add(capStack);
             }
 
-            var logoutBtn = CinemaTheme.CreateGlassButton("退出登录", "logout", 36, 13, true);
-            logoutBtn.HorizontalAlignment = HorizontalAlignment.Left;
-            logoutBtn.Margin = new Thickness(0, 18, 0, 0);
-            logoutBtn.Click += delegate { if (onLogout != null) onLogout(); };
-            accStack.Children.Add(logoutBtn);
+            if (hasQuark)
+            {
+                var logoutBtn = CinemaTheme.CreateGlassButton("退出夸克", "logout", 36, 13, true);
+                logoutBtn.HorizontalAlignment = HorizontalAlignment.Left;
+                logoutBtn.Margin = new Thickness(0, 18, 0, 0);
+                logoutBtn.Click += delegate { if (onLogout != null) onLogout(); };
+                accStack.Children.Add(logoutBtn);
+            }
+            else if (onConnectQuark != null)
+            {
+                var connQBtn = CinemaTheme.CreateIvoryButton("连接夸克网盘", "cloud", 36, 13);
+                connQBtn.HorizontalAlignment = HorizontalAlignment.Left;
+                connQBtn.Margin = new Thickness(0, 18, 0, 0);
+                connQBtn.Click += delegate { onConnectQuark(); };
+                accStack.Children.Add(connQBtn);
+            }
 
             Grid.SetColumn(accCard, 0);
             topGrid.Children.Add(accCard);
@@ -1646,8 +1667,51 @@ namespace QuarkBoxNative
             topGrid.Children.Add(statCard);
             root.Children.Add(topGrid);
 
+            /* ---- Card 2.5: 115 Cloud Account ---- */
+            bool has115 = !string.IsNullOrEmpty(store.Config.Cookies115);
+            var card115 = MakeSettingsCard("cloud", "115 网盘账号（支持与夸克双网盘共建海报墙）", has115 ? "+ 添加 115 目录" : null, onAddRoot115);
+            card115.Margin = new Thickness(0, 0, 0, 18);
+            var s115 = (StackPanel)card115.Child;
+            var g115 = new Grid();
+            g115.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g115.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var info115 = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            string nick115 = (store.Config.User115 != null && !string.IsNullOrEmpty(store.Config.User115.Nickname)) ? store.Config.User115.Nickname : "115 网盘用户";
+            string sub115 = has115
+                ? ((store.Config.Member115 != null && !string.IsNullOrEmpty(store.Config.Member115.MemberType) ? store.Config.Member115.MemberType : "115 网盘") + " · 已连接" +
+                   (store.Config.Member115 != null && store.Config.Member115.TotalCapacity > 0
+                    ? (" · " + JsonHelper.FormatBytes(store.Config.Member115.UseCapacity) + " / " + JsonHelper.FormatBytes(store.Config.Member115.TotalCapacity)) : ""))
+                : "扫码或导入 Cookie 接入 115 网盘，直连原画流与多清晰度播放，无缝共享同一套智能刮削海报墙。";
+            info115.Children.Add(new TextBlock { Text = has115 ? nick115 : "尚未连接 115 网盘", FontSize = 14.5, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush });
+            info115.Children.Add(new TextBlock { Text = sub115, FontSize = 12.5, Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(0, 4, 16, 0), TextWrapping = TextWrapping.Wrap });
+            Grid.SetColumn(info115, 0);
+            g115.Children.Add(info115);
+
+            var btns115 = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            if (has115)
+            {
+                var relog115 = CinemaTheme.CreateGlassButton("重新登录", "refresh", 36, 12.5);
+                relog115.Click += delegate { if (onConnect115 != null) onConnect115(); };
+                var out115 = CinemaTheme.CreateGlassButton("断开 115", "logout", 36, 12.5, true);
+                out115.Margin = new Thickness(8, 0, 0, 0);
+                out115.Click += delegate { if (onDisconnect115 != null) onDisconnect115(); };
+                btns115.Children.Add(relog115);
+                btns115.Children.Add(out115);
+            }
+            else
+            {
+                var conn115 = CinemaTheme.CreateIvoryButton("连接 115 网盘", "cloud", 38, 13.5);
+                conn115.Click += delegate { if (onConnect115 != null) onConnect115(); };
+                btns115.Children.Add(conn115);
+            }
+            Grid.SetColumn(btns115, 1);
+            g115.Children.Add(btns115);
+            s115.Children.Add(g115);
+            root.Children.Add(card115);
+
             /* ---- Card 3: Scan Folders ---- */
-            var scanCard = MakeSettingsCard("folder", "扫描文件夹", "+ 添加文件夹", onAddRoot);
+            var scanCard = MakeSettingsCard("folder", "扫描文件夹", "+ 添加夸克目录", onAddRoot);
             var scanStack = (StackPanel)scanCard.Child;
 
             if (store.Config.ScanRoots.Count == 0)
@@ -1693,13 +1757,14 @@ namespace QuarkBoxNative
                     rg.Children.Add(ric);
 
                     var rm = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-                    rm.Children.Add(new TextBlock { Text = lr.Name, FontSize = 13.5, FontWeight = FontWeights.SemiBold, Foreground = CinemaTheme.TextBrush });
+                    string provTag = lr.Provider == "115" ? "[115] " : "[夸克] ";
+                    rm.Children.Add(new TextBlock { Text = provTag + lr.Name, FontSize = 13.5, FontWeight = FontWeights.SemiBold, Foreground = CinemaTheme.TextBrush });
                     rm.Children.Add(new TextBlock { Text = lr.Path, FontSize = 12, Foreground = CinemaTheme.Muted2Brush });
                     Grid.SetColumn(rm, 1);
                     rg.Children.Add(rm);
 
                     var del = CinemaTheme.CreateIconButton("close", 28, 13, CinemaTheme.Muted2Brush);
-                    del.Click += delegate { if (onRemoveRoot != null) onRemoveRoot(lr.Fid); };
+                    del.Click += delegate { if (onRemoveRoot != null) onRemoveRoot((lr.Provider ?? "quark") + ":" + lr.Fid); };
                     Grid.SetColumn(del, 2);
                     rg.Children.Add(del);
 
@@ -1710,13 +1775,23 @@ namespace QuarkBoxNative
 
             var autoChk = new CheckBox
             {
-                Content = new TextBlock { Text = "同步时自动匹配海报、简介与评分", FontSize = 13.5, Foreground = CinemaTheme.TextBrush, Margin = new Thickness(4, 0, 0, 0) },
+                Content = new TextBlock { Text = "同步时自动匹配海报、简介与评分（手动改名/匹配的作品自动锁定不覆盖）", FontSize = 13.5, Foreground = CinemaTheme.TextBrush, Margin = new Thickness(4, 0, 0, 0) },
                 IsChecked = store.Config.AutoMatch,
-                Margin = new Thickness(0, 12, 0, 16)
+                Margin = new Thickness(0, 12, 0, 8)
             };
             autoChk.Checked += delegate { if (onToggleAutoMatch != null) onToggleAutoMatch(true); };
             autoChk.Unchecked += delegate { if (onToggleAutoMatch != null) onToggleAutoMatch(false); };
             scanStack.Children.Add(autoChk);
+
+            var origChk = new CheckBox
+            {
+                Content = new TextBlock { Text = "默认优先「原画直链」播放（保留 MKV/MP4 内嵌字幕、多音轨与杜比视界；非会员若限速可在播放中切回 4K/超清）", FontSize = 13, Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(4, 0, 0, 0), TextWrapping = TextWrapping.Wrap },
+                IsChecked = store.Config.PreferOriginalStream,
+                Margin = new Thickness(0, 0, 0, 16)
+            };
+            origChk.Checked += delegate { if (onTogglePreferOrig != null) onTogglePreferOrig(true); };
+            origChk.Unchecked += delegate { if (onTogglePreferOrig != null) onTogglePreferOrig(false); };
+            scanStack.Children.Add(origChk);
 
             var scanBtns = new StackPanel { Orientation = Orientation.Horizontal };
             var goBtn = CinemaTheme.CreateIvoryButton(scanning ? "正在同步…" : "立即同步片库", "scan", 40, 13.5);

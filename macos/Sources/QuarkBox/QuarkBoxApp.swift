@@ -111,10 +111,13 @@ struct RootShellView: View {
             }
         }
         .sheet(isPresented: $app.showCookieSheet) {
-            CookieLoginSheet().environmentObject(app)
+            CookieLoginSheet(provider: app.cookieSheetProvider).environmentObject(app)
+        }
+        .sheet(isPresented: $app.show115QrSheet) {
+            Qr115LoginSheet().environmentObject(app)
         }
         .sheet(isPresented: $app.showFolderPicker) {
-            FolderPickerSheet().environmentObject(app)
+            FolderPickerSheet(provider: app.folderPickerProvider).environmentObject(app)
         }
         .sheet(item: $app.rematchTarget) { target in
             RematchSheet(target: target).environmentObject(app)

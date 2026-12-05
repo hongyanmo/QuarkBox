@@ -289,13 +289,17 @@ namespace QuarkBoxNative
 
             var cfg = new AppConfig();
             cfg.Cookies = JsonHelper.Str(d, "cookies");
+            cfg.Cookies115 = JsonHelper.Str(d, "cookies115");
             cfg.LastScanAt = JsonHelper.Long(d, "lastScanAt");
+            cfg.PreferOriginalStream = JsonHelper.Bool(d, "preferOriginalStream", false);
 
             var settingsDict = JsonHelper.Dict(d, "settings");
             if (settingsDict != null && settingsDict.ContainsKey("autoMatch"))
                 cfg.AutoMatch = JsonHelper.Bool(settingsDict, "autoMatch", true);
             else if (d.ContainsKey("autoMatch"))
                 cfg.AutoMatch = JsonHelper.Bool(d, "autoMatch", true);
+            if (settingsDict != null && settingsDict.ContainsKey("preferOriginalStream"))
+                cfg.PreferOriginalStream = JsonHelper.Bool(settingsDict, "preferOriginalStream", cfg.PreferOriginalStream);
 
             var u = JsonHelper.Dict(d, "user");
             if (u != null)
@@ -323,12 +327,35 @@ namespace QuarkBoxNative
                 };
             }
 
+            var u115 = JsonHelper.Dict(d, "user115");
+            if (u115 != null)
+            {
+                cfg.User115 = new QuarkUser
+                {
+                    Nickname = JsonHelper.Str(u115, "nickname", "115 用户"),
+                    Avatar = JsonHelper.Str(u115, "avatar"),
+                    MemberType = JsonHelper.Str(u115, "memberType")
+                };
+            }
+
+            var m115 = JsonHelper.Dict(d, "member115");
+            if (m115 != null)
+            {
+                cfg.Member115 = new QuarkMember
+                {
+                    MemberType = JsonHelper.Str(m115, "memberType"),
+                    TotalCapacity = JsonHelper.Long(m115, "totalCapacity"),
+                    UseCapacity = JsonHelper.Long(m115, "useCapacity")
+                };
+            }
+
             foreach (var o in JsonHelper.List(d, "scanRoots"))
             {
                 var rd = o as Dictionary<string, object>;
                 if (rd == null) continue;
                 cfg.ScanRoots.Add(new ScanRoot
                 {
+                    Provider = JsonHelper.Str(rd, "provider", "quark"),
                     Fid = JsonHelper.Str(rd, "fid", "0"),
                     Name = JsonHelper.Str(rd, "name", "全部文件"),
                     Path = JsonHelper.Str(rd, "path", "/")
@@ -345,6 +372,7 @@ namespace QuarkBoxNative
             {
                 roots.Add(new Dictionary<string, object>
                 {
+                    { "provider", string.IsNullOrEmpty(r.Provider) ? "quark" : r.Provider },
                     { "fid", r.Fid },
                     { "name", r.Name },
                     { "path", r.Path }
@@ -354,10 +382,12 @@ namespace QuarkBoxNative
             var payload = new Dictionary<string, object>
             {
                 { "cookies", Config.Cookies ?? "" },
+                { "cookies115", Config.Cookies115 ?? "" },
                 { "scanRoots", roots },
                 { "autoMatch", Config.AutoMatch },
+                { "preferOriginalStream", Config.PreferOriginalStream },
                 { "lastScanAt", Config.LastScanAt },
-                { "settings", new Dictionary<string, object> { { "autoMatch", Config.AutoMatch } } }
+                { "settings", new Dictionary<string, object> { { "autoMatch", Config.AutoMatch }, { "preferOriginalStream", Config.PreferOriginalStream } } }
             };
 
             if (Config.User != null)
@@ -377,6 +407,24 @@ namespace QuarkBoxNative
                     { "memberType", Config.Member.MemberType ?? "" },
                     { "totalCapacity", Config.Member.TotalCapacity },
                     { "useCapacity", Config.Member.UseCapacity }
+                };
+            }
+            if (Config.User115 != null)
+            {
+                payload["user115"] = new Dictionary<string, object>
+                {
+                    { "nickname", Config.User115.Nickname ?? "" },
+                    { "avatar", Config.User115.Avatar ?? "" },
+                    { "memberType", Config.User115.MemberType ?? "" }
+                };
+            }
+            if (Config.Member115 != null)
+            {
+                payload["member115"] = new Dictionary<string, object>
+                {
+                    { "memberType", Config.Member115.MemberType ?? "" },
+                    { "totalCapacity", Config.Member115.TotalCapacity },
+                    { "useCapacity", Config.Member115.UseCapacity }
                 };
             }
 
@@ -404,8 +452,11 @@ namespace QuarkBoxNative
             {
                 Id = JsonHelper.Str(d, "id"),
                 Key = JsonHelper.Str(d, "key"),
+                Provider = JsonHelper.Str(d, "provider", "quark"),
+                ManualLocked = JsonHelper.Bool(d, "manualLocked", false),
                 Kind = JsonHelper.Str(d, "kind", "movie"),
                 Title = JsonHelper.Str(d, "title"),
+                RawTitle = JsonHelper.Str(d, "rawTitle"),
                 Year = JsonHelper.NullableInt(d, "year"),
                 Season = JsonHelper.NullableInt(d, "season"),
                 DefaultFid = JsonHelper.Str(d, "defaultFid"),
@@ -430,7 +481,9 @@ namespace QuarkBoxNative
                 var qd = JsonHelper.Dict(fd, "quality");
                 item.Files.Add(new MediaFile
                 {
+                    Provider = JsonHelper.Str(fd, "provider", item.Provider),
                     Fid = JsonHelper.Str(fd, "fid"),
+                    PickCode = JsonHelper.Str(fd, "pickCode"),
                     Name = JsonHelper.Str(fd, "name"),
                     Path = JsonHelper.Str(fd, "path"),
                     Size = JsonHelper.Long(fd, "size"),
@@ -455,7 +508,9 @@ namespace QuarkBoxNative
                 if (sd == null) continue;
                 item.Subtitles.Add(new SubtitleTrack
                 {
+                    Provider = JsonHelper.Str(sd, "provider", item.Provider),
                     Fid = JsonHelper.Str(sd, "fid"),
+                    PickCode = JsonHelper.Str(sd, "pickCode"),
                     Name = JsonHelper.Str(sd, "name"),
                     Ext = JsonHelper.Str(sd, "ext"),
                     IsDefault = JsonHelper.Bool(sd, "default")
@@ -501,7 +556,9 @@ namespace QuarkBoxNative
                 {
                     files.Add(new Dictionary<string, object>
                     {
+                        { "provider", string.IsNullOrEmpty(f.Provider) ? it.Provider : f.Provider },
                         { "fid", f.Fid },
+                        { "pickCode", f.PickCode ?? "" },
                         { "name", f.Name },
                         { "path", f.Path },
                         { "size", f.Size },
@@ -526,7 +583,9 @@ namespace QuarkBoxNative
                 {
                     subs.Add(new Dictionary<string, object>
                     {
+                        { "provider", string.IsNullOrEmpty(s.Provider) ? it.Provider : s.Provider },
                         { "fid", s.Fid },
+                        { "pickCode", s.PickCode ?? "" },
                         { "name", s.Name },
                         { "ext", s.Ext },
                         { "default", s.IsDefault }
@@ -564,8 +623,11 @@ namespace QuarkBoxNative
                 {
                     { "id", it.Id },
                     { "key", it.Key },
+                    { "provider", string.IsNullOrEmpty(it.Provider) ? "quark" : it.Provider },
+                    { "manualLocked", it.ManualLocked },
                     { "kind", it.Kind },
                     { "title", it.Title },
+                    { "rawTitle", it.RawTitle ?? "" },
                     { "year", it.Year },
                     { "season", it.Season },
                     { "files", files },

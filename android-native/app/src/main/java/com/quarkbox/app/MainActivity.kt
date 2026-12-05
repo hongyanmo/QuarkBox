@@ -113,6 +113,7 @@ private fun QuarkBoxRootApp() {
     val app = QuarkBoxApp.instance
     val store = app.store
     val quark = app.quarkClient
+    val net115 = app.netdisk115Client
     val metadata = app.metadataService
     val scanner = app.scanner
     val context = LocalContext.current
@@ -125,11 +126,15 @@ private fun QuarkBoxRootApp() {
     val prefs by store.prefsFlow.collectAsState()
     val scanState by scanner.stateFlow.collectAsState()
 
-    val loggedIn = config.cookies.contains("__puus=") || config.cookies.contains("__pus=")
+    val quarkLoggedIn = config.cookies.contains("__puus=") || config.cookies.contains("__pus=")
+    val net115LoggedIn = config.cookies115.contains("UID=") &&
+        (config.cookies115.contains("CID=") || config.cookies115.contains("SEID=") || config.cookies115.contains("KID="))
+    val loggedIn = quarkLoggedIn || net115LoggedIn
 
     var currentTab by rememberSaveable { mutableStateOf(AppTab.LIBRARY) }
     var selectedDetailId by rememberSaveable { mutableStateOf<String?>(null) }
     var showLoginDialog by remember { mutableStateOf(false) }
+    var loginInitialProvider by remember { mutableStateOf("quark") }
 
     // GitHub Release Auto-Update state
     var checkingUpdate by remember { mutableStateOf(false) }
@@ -176,9 +181,12 @@ private fun QuarkBoxRootApp() {
     }
 
     // Silently refresh account info on app launch if already logged in
-    LaunchedEffect(loggedIn) {
-        if (loggedIn && config.user == null) {
+    LaunchedEffect(quarkLoggedIn, net115LoggedIn) {
+        if (quarkLoggedIn && config.user == null) {
             runCatching { quark.validateAndSave() }
+        }
+        if (net115LoggedIn && config.user115 == null) {
+            runCatching { net115.validateAndSave() }
         }
     }
 
@@ -200,8 +208,8 @@ private fun QuarkBoxRootApp() {
         context.startActivity(PlayerActivity.createIntent(context, itemId, fid))
     }
 
-    fun launchDirectPlayback(fid: String, title: String) {
-        context.startActivity(PlayerActivity.createDirectIntent(context, fid, title))
+    fun launchDirectPlayback(fid: String, title: String, provider: String = "quark", pickCode: String = "") {
+        context.startActivity(PlayerActivity.createDirectIntent(context, fid, title, provider, pickCode))
     }
 
     BoxWithConstraints(
@@ -316,17 +324,22 @@ private fun QuarkBoxRootApp() {
 
                                 AppTab.CLOUD -> CloudBrowserScreen(
                                     quarkClient = quark,
+                                    netdisk115Client = net115,
                                     config = config,
-                                    loggedIn = loggedIn,
+                                    quarkLoggedIn = quarkLoggedIn,
+                                    net115LoggedIn = net115LoggedIn,
                                     adaptive = adaptive,
-                                    onLoginClick = { showLoginDialog = true },
+                                    onLoginClick = { prov ->
+                                        loginInitialProvider = prov
+                                        showLoginDialog = true
+                                    },
                                     onSaveRootsAndScan = { roots ->
                                         store.updateConfig { it.copy(scanRoots = roots) }
                                         currentTab = AppTab.LIBRARY
                                         scanner.startScan(roots)
                                     },
                                     onDirectPlayFile = { entry ->
-                                        launchDirectPlayback(entry.fid, entry.name)
+                                        launchDirectPlayback(entry.fid, entry.name, entry.provider, entry.pickCode)
                                     }
                                 )
 
@@ -334,18 +347,29 @@ private fun QuarkBoxRootApp() {
                                     config = config,
                                     prefs = prefs,
                                     libraryCount = library.size,
-                                    loggedIn = loggedIn,
+                                    quarkLoggedIn = quarkLoggedIn,
+                                    net115LoggedIn = net115LoggedIn,
                                     adaptive = adaptive,
-                                    onLoginClick = { showLoginDialog = true },
-                                    onLogoutClick = {
+                                    onLoginClick = { prov ->
+                                        loginInitialProvider = prov
+                                        showLoginDialog = true
+                                    },
+                                    onLogoutQuarkClick = {
                                         quark.clearAuth()
                                         scope.launch { snackbarHostState.showSnackbar("已退出夸克账号") }
+                                    },
+                                    onLogout115Click = {
+                                        net115.clearAuth()
+                                        scope.launch { snackbarHostState.showSnackbar("已断开 115 网盘") }
                                     },
                                     onUpdateAutoMatch = { enabled ->
                                         store.updateConfig { it.copy(autoMatch = enabled) }
                                     },
                                     onUpdateSmartIntentFilter = { enabled ->
                                         store.updateConfig { it.copy(smartIntentFilter = enabled) }
+                                    },
+                                    onUpdatePreferOriginalStream = { enabled ->
+                                        store.updateConfig { it.copy(preferOriginalStream = enabled) }
                                     },
                                     onUpdatePrefs = { transform -> store.updatePrefs(transform) },
                                     onSyncNow = {
@@ -381,12 +405,15 @@ private fun QuarkBoxRootApp() {
         if (showLoginDialog) {
             QuarkLoginDialog(
                 quarkClient = quark,
+                netdisk115Client = net115,
+                initialProvider = loginInitialProvider,
                 adaptive = adaptive,
                 onDismiss = { showLoginDialog = false },
-                onLoginSuccess = {
+                onLoginSuccess = { prov ->
                     showLoginDialog = false
+                    val name = if (prov == "115") "115 网盘" else "夸克网盘"
                     scope.launch {
-                        snackbarHostState.showSnackbar("夸克网盘已连接！可前往「网盘」勾选影视文件夹或直接同步")
+                        snackbarHostState.showSnackbar("${name}已连接！可前往「网盘」勾选影视文件夹或直接同步")
                     }
                 }
             )

@@ -393,11 +393,27 @@ namespace QuarkBoxNative
                 });
             }
 
+            // Also fetch original direct link ("原画直链") so MKV/MP4 embedded subtitles, multi-audio & Dolby Vision work!
+            try
+            {
+                string rawUrl = await GetDownloadUrlAsync(fid, forceRefresh, ct).ConfigureAwait(false);
+                if (!string.IsNullOrEmpty(rawUrl))
+                {
+                    videos.Add(new VideoVariant
+                    {
+                        Resolution = "raw",
+                        Url = rawUrl,
+                        Format = "direct"
+                    });
+                }
+            }
+            catch { }
+
             if (videos.Count == 0) return null;
 
             var rank = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
             {
-                { "4k", 6 }, { "2k", 5 }, { "super", 4 }, { "high", 3 }, { "normal", 2 }, { "low", 1 }
+                { "raw", 7 }, { "4k", 6 }, { "2k", 5 }, { "super", 4 }, { "high", 3 }, { "normal", 2 }, { "low", 1 }
             };
             videos.Sort(delegate(VideoVariant a, VideoVariant b)
             {
@@ -410,10 +426,18 @@ namespace QuarkBoxNative
             VideoVariant picked = null;
             if (string.IsNullOrEmpty(prefer) || prefer == "auto")
             {
-                picked = videos.Find(delegate(VideoVariant x) { return x.Resolution == "4k"; })
-                      ?? videos.Find(delegate(VideoVariant x) { return x.Resolution == "2k"; })
-                      ?? videos.Find(delegate(VideoVariant x) { return x.Resolution == "super"; })
-                      ?? videos[0];
+                if (_store.Config.PreferOriginalStream)
+                {
+                    picked = videos.Find(delegate(VideoVariant x) { return x.Resolution == "raw"; });
+                }
+                if (picked == null)
+                {
+                    picked = videos.Find(delegate(VideoVariant x) { return x.Resolution == "4k"; })
+                          ?? videos.Find(delegate(VideoVariant x) { return x.Resolution == "2k"; })
+                          ?? videos.Find(delegate(VideoVariant x) { return x.Resolution == "super"; })
+                          ?? videos.Find(delegate(VideoVariant x) { return x.Resolution != "raw"; })
+                          ?? videos[0];
+                }
             }
             else
             {

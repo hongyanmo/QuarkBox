@@ -15,6 +15,7 @@ namespace QuarkBoxNative
     {
         private readonly AppStore _store;
         private readonly QuarkClient _quark;
+        private readonly Netdisk115Client _net115;
         private readonly MetadataService _meta;
         private readonly LibraryScanner _scanner;
 
@@ -68,8 +69,9 @@ namespace QuarkBoxNative
         {
             _store = store;
             _quark = new QuarkClient(_store);
+            _net115 = new Netdisk115Client(_store);
             _meta = new MetadataService(_store);
-            _scanner = new LibraryScanner(_store, _quark, _meta);
+            _scanner = new LibraryScanner(_store, _quark, _meta, _net115);
 
             Title = "QuarkBox · 私人影院";
             Width = 1400;
@@ -368,26 +370,41 @@ namespace QuarkBoxNative
 
         private async void OnWindowLoaded(object sender, RoutedEventArgs e)
         {
-            if (_quark.HasCookie())
+            if (_quark.HasCookie() || _net115.HasCookie())
             {
-                // Optimistically show library immediately if cached, then validate cookie in background
+                // Optimistically show library immediately if cached, then validate active cloud sessions in background
                 _authed = true;
                 ShowAppShell();
-                try
+                bool anyValid = false;
+                string lastAuthErr = "";
+                if (_quark.HasCookie())
                 {
-                    await _quark.ValidateAndSaveAsync();
-                    UpdateAvatarDisplay();
-                    if (_route == "settings") RenderCurrentView();
+                    try
+                    {
+                        await _quark.ValidateAndSaveAsync();
+                        anyValid = true;
+                    }
+                    catch (QuarkAuthException ex) { lastAuthErr = ex.Message; }
+                    catch { anyValid = true; }
                 }
-                catch (QuarkAuthException ex)
+                if (_net115.HasCookie())
+                {
+                    try
+                    {
+                        await _net115.ValidateAndSaveAsync();
+                        anyValid = true;
+                    }
+                    catch (Netdisk115AuthException ex) { if (string.IsNullOrEmpty(lastAuthErr)) lastAuthErr = ex.Message; }
+                    catch { anyValid = true; }
+                }
+                if (!anyValid && !string.IsNullOrEmpty(lastAuthErr))
                 {
                     _authed = false;
-                    ShowLoginScreen(ex.Message);
+                    ShowLoginScreen(lastAuthErr);
+                    return;
                 }
-                catch
-                {
-                    // Offline or transient error: keep existing cached view
-                }
+                UpdateAvatarDisplay();
+                if (_route == "settings") RenderCurrentView();
             }
             else
             {
@@ -412,24 +429,46 @@ namespace QuarkBoxNative
                     ShowToast("登录成功，欢迎进入私人影院");
                     if (_store.Library.Count == 0) TriggerScanSmart();
                 },
-                async delegate
+                async delegate(string provider)
                 {
-                    string cookie = Dialogs.ShowCookieDialog(this);
+                    string cookie = Dialogs.ShowCookieDialog(this, provider);
                     if (string.IsNullOrEmpty(cookie)) return;
-                    _quark.SetCookie(cookie, true);
-                    try
+                    if (provider == "115")
                     {
-                        await _quark.ValidateAndSaveAsync();
-                        _authed = true;
-                        ShowAppShell();
-                        ShowToast("登录成功");
+                        _net115.SetCookie(cookie, true);
+                        try
+                        {
+                            await _net115.ValidateAndSaveAsync();
+                            _authed = true;
+                            ShowAppShell();
+                            ShowToast("115 网盘登录成功");
+                            if (_store.Library.Count == 0) TriggerScanSmart();
+                        }
+                        catch (Exception ex)
+                        {
+                            _net115.ClearAuth();
+                            ShowToast("115 Cookie 校验失败：" + ex.Message, true);
+                        }
                     }
-                    catch (Exception ex)
+                    else
                     {
-                        _quark.ClearAuth();
-                        ShowToast("Cookie 校验失败：" + ex.Message, true);
+                        _quark.SetCookie(cookie, true);
+                        try
+                        {
+                            await _quark.ValidateAndSaveAsync();
+                            _authed = true;
+                            ShowAppShell();
+                            ShowToast("夸克登录成功");
+                            if (_store.Library.Count == 0) TriggerScanSmart();
+                        }
+                        catch (Exception ex)
+                        {
+                            _quark.ClearAuth();
+                            ShowToast("Cookie 校验失败：" + ex.Message, true);
+                        }
                     }
-                });
+                },
+                _net115);
             _loginLayer.Children.Add(_loginView);
         }
 
@@ -508,14 +547,18 @@ namespace QuarkBoxNative
 
         private void UpdateAvatarDisplay()
         {
-            string nick = _store.Config.User != null && !string.IsNullOrEmpty(_store.Config.User.Nickname)
-                ? _store.Config.User.Nickname : "夸克用户";
+            string nick = _quark.HasCookie() && _store.Config.User != null && !string.IsNullOrEmpty(_store.Config.User.Nickname)
+                ? _store.Config.User.Nickname
+                : (_net115.HasCookie() && _store.Config.User115 != null && !string.IsNullOrEmpty(_store.Config.User115.Nickname)
+                    ? _store.Config.User115.Nickname : "影院用户");
             _avatarBtn.Content = new TextBlock { Text = nick.Substring(0, 1), FontSize = 14, FontWeight = FontWeights.ExtraBold, Foreground = CinemaTheme.DarkTextBrush };
 
             var menuStack = new StackPanel();
             var head = new StackPanel { Margin = new Thickness(10, 6, 10, 10) };
             head.Children.Add(new TextBlock { Text = nick, FontSize = 14, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush, TextTrimming = TextTrimming.CharacterEllipsis });
-            string mem = _store.Config.Member != null && !string.IsNullOrEmpty(_store.Config.Member.MemberType) ? _store.Config.Member.MemberType : "夸克网盘已连接";
+            string mem = (_quark.HasCookie() && _net115.HasCookie()) ? "夸克 + 115 双网盘已连接"
+                : (_net115.HasCookie() ? "115 网盘已连接"
+                : (_store.Config.Member != null && !string.IsNullOrEmpty(_store.Config.Member.MemberType) ? _store.Config.Member.MemberType : "夸克网盘已连接"));
             head.Children.Add(new TextBlock { Text = mem, FontSize = 11.5, Foreground = CinemaTheme.AccentBrush, Margin = new Thickness(0, 2, 0, 0) });
             menuStack.Children.Add(head);
             menuStack.Children.Add(new Border { Height = 1, Background = CinemaTheme.LineBrush, Margin = new Thickness(4, 0, 4, 6) });
@@ -661,7 +704,8 @@ namespace QuarkBoxNative
                     _store, _meta, _scanner.IsRunning,
                     DoRefreshAccount, DoLogout, AddScanRoot, RemoveScanRoot, ToggleAutoMatch,
                     TriggerScanSmart, ScanEntireDrive, delegate { _scanner.Cancel(); },
-                    DoEnrichMissing, DoClearLibrary, delegate { DoCheckUpdateAsync(); });
+                    DoEnrichMissing, DoClearLibrary, delegate { DoCheckUpdateAsync(); },
+                    DoConnect115, DoDisconnect115, AddScanRoot115, TogglePreferOriginalStream, DoConnectQuark);
             }
         }
 
@@ -709,7 +753,8 @@ namespace QuarkBoxNative
 
         private void PickFolderAndScan()
         {
-            var root = Dialogs.ShowFolderPicker(this, _quark);
+            string prov = (!_quark.HasCookie() && _net115.HasCookie()) ? "115" : "quark";
+            var root = Dialogs.ShowFolderPicker(this, _quark, _net115, prov);
             if (root == null) return;
             _store.Config.ScanRoots = new List<ScanRoot> { root };
             _store.SaveConfig();
@@ -718,18 +763,39 @@ namespace QuarkBoxNative
 
         private void AddScanRoot()
         {
-            var root = Dialogs.ShowFolderPicker(this, _quark);
+            if (!_quark.HasCookie()) { ShowToast("请先连接夸克网盘账号", true); return; }
+            var root = Dialogs.ShowFolderPicker(this, _quark, _net115, "quark");
             if (root == null) return;
-            _store.Config.ScanRoots.RemoveAll(delegate(ScanRoot r) { return r.Fid == root.Fid; });
+            _store.Config.ScanRoots.RemoveAll(delegate(ScanRoot r) { return (r.Provider ?? "quark") == "quark" && r.Fid == root.Fid; });
             _store.Config.ScanRoots.Add(root);
             _store.SaveConfig();
-            ShowToast("已添加目录：" + root.Name);
+            ShowToast("已添加夸克目录：" + root.Name);
             RenderCurrentView();
         }
 
-        private void RemoveScanRoot(string fid)
+        private void AddScanRoot115()
         {
-            _store.Config.ScanRoots.RemoveAll(delegate(ScanRoot r) { return r.Fid == fid; });
+            if (!_net115.HasCookie()) { DoConnect115(); return; }
+            var root = Dialogs.ShowFolderPicker(this, _quark, _net115, "115");
+            if (root == null) return;
+            _store.Config.ScanRoots.RemoveAll(delegate(ScanRoot r) { return r.Provider == "115" && r.Fid == root.Fid; });
+            _store.Config.ScanRoots.Add(root);
+            _store.SaveConfig();
+            ShowToast("已添加 115 目录：" + root.Name);
+            RenderCurrentView();
+        }
+
+        private void RemoveScanRoot(string provAndFid)
+        {
+            string prov = "quark";
+            string fid = provAndFid ?? "";
+            int idx = fid.IndexOf(':');
+            if (idx > 0)
+            {
+                prov = fid.Substring(0, idx);
+                fid = fid.Substring(idx + 1);
+            }
+            _store.Config.ScanRoots.RemoveAll(delegate(ScanRoot r) { return (r.Provider ?? "quark") == prov && r.Fid == fid; });
             _store.SaveConfig();
             ShowToast("已移除扫描目录");
             RenderCurrentView();
@@ -741,9 +807,68 @@ namespace QuarkBoxNative
             _store.SaveConfig();
         }
 
+        private void TogglePreferOriginalStream(bool val)
+        {
+            _store.Config.PreferOriginalStream = val;
+            _store.SaveConfig();
+            ShowToast(val ? "已设为默认优先「原画直链」播放" : "已恢复默认自动选择最佳清晰度");
+        }
+
+        private void DoConnect115()
+        {
+            if (Dialogs.Show115QrLoginDialog(this, _net115))
+            {
+                UpdateAvatarDisplay();
+                RenderCurrentView();
+                ShowToast("115 网盘已连接，可添加 115 目录同步片库");
+            }
+        }
+
+        private void DoDisconnect115()
+        {
+            if (!Dialogs.ShowConfirm(this, "断开 115 网盘连接？", "将清除本机 115 登录凭据；若尚未连接夸克网盘则返回登录页。", "确认断开", true))
+                return;
+            _net115.ClearAuth();
+            _store.Config.ScanRoots.RemoveAll(delegate(ScanRoot r) { return r.Provider == "115"; });
+            _store.SaveConfig();
+            if (!_quark.HasCookie())
+            {
+                _authed = false;
+                ShowLoginScreen("");
+            }
+            else
+            {
+                UpdateAvatarDisplay();
+                RenderCurrentView();
+                ShowToast("已断开 115 网盘");
+            }
+        }
+
+        private async void DoConnectQuark()
+        {
+            string cookie = Dialogs.ShowCookieDialog(this, "quark");
+            if (string.IsNullOrWhiteSpace(cookie)) return;
+            _quark.SetCookie(cookie, true);
+            try
+            {
+                await _quark.ValidateAndSaveAsync();
+                UpdateAvatarDisplay();
+                RenderCurrentView();
+                ShowToast("夸克网盘已连接");
+            }
+            catch (Exception ex)
+            {
+                _quark.ClearAuth();
+                ShowToast("夸克 Cookie 校验失败：" + ex.Message, true);
+            }
+        }
+
         private void ScanEntireDrive()
         {
-            var all = new List<ScanRoot> { new ScanRoot { Fid = "0", Name = "全部文件", Path = "/" } };
+            var all = new List<ScanRoot>();
+            if (_quark.HasCookie()) all.Add(new ScanRoot { Provider = "quark", Fid = "0", Name = "夸克全部文件", Path = "/" });
+            if (_net115.HasCookie()) all.Add(new ScanRoot { Provider = "115", Fid = "0", Name = "115 全部文件", Path = "/" });
+            if (all.Count == 0) all.Add(new ScanRoot { Provider = "quark", Fid = "0", Name = "全部文件", Path = "/" });
             _store.Config.ScanRoots = all;
             _store.SaveConfig();
             _scanner.StartScanAsync(all);
@@ -753,7 +878,8 @@ namespace QuarkBoxNative
         {
             try
             {
-                await _quark.ValidateAndSaveAsync();
+                if (_quark.HasCookie()) await _quark.ValidateAndSaveAsync();
+                if (_net115.HasCookie()) await _net115.ValidateAndSaveAsync();
                 UpdateAvatarDisplay();
                 RenderCurrentView();
                 ShowToast("账号状态已刷新");
@@ -769,19 +895,54 @@ namespace QuarkBoxNative
             if (!Dialogs.ShowConfirm(this, "退出当前夸克账号？", "本机片库和观看记录会保留，下次扫码登录即可恢复。", "退出登录", true))
                 return;
             _quark.ClearAuth();
-            _authed = false;
-            ShowLoginScreen("");
+            if (!_net115.HasCookie())
+            {
+                _authed = false;
+                ShowLoginScreen("");
+            }
+            else
+            {
+                UpdateAvatarDisplay();
+                RenderCurrentView();
+                ShowToast("已退出夸克账号（115 仍保持连接）");
+            }
         }
 
         private async void DoRematch(MediaItem item)
         {
-            var chosen = Dialogs.ShowRematchDialog(this, item, _store, _meta);
-            if (chosen == null) return;
-            ShowToast("正在更新海报与详情…");
-            await _meta.ApplySearchResultAsync(item, chosen);
-            _store.SaveLibrary();
-            RenderCurrentView();
-            ShowToast("影片信息已更新");
+            var res = Dialogs.ShowManualEditDialog(this, item, _store, _meta);
+            if (res == null) return;
+            if (res.Action == "save_title")
+            {
+                item.Title = res.Title;
+                if (res.Year.HasValue) item.Year = res.Year;
+                if (!string.IsNullOrEmpty(res.Kind)) item.Kind = res.Kind;
+                if (item.Meta != null) item.Meta.Title = res.Title;
+                item.ManualLocked = true;
+                item.UpdatedAt = JsonHelper.NowMs();
+                _store.SaveLibrary();
+                BuildNavBar();
+                RenderCurrentView();
+                ShowToast("已保存本地片名并锁定（不改网盘原文件）");
+            }
+            else if (res.Action == "apply_meta" && res.PickedMeta != null)
+            {
+                ShowToast("正在更新海报与详情并锁定…");
+                if (!string.IsNullOrEmpty(res.Kind)) item.Kind = res.Kind;
+                await _meta.ApplySearchResultAsync(item, res.PickedMeta);
+                if (res.Year.HasValue) item.Year = res.Year;
+                item.ManualLocked = true;
+                _store.SaveLibrary();
+                BuildNavBar();
+                RenderCurrentView();
+                ShowToast("已绑定海报并锁定，下次同步不会被覆盖");
+            }
+            else if (res.Action == "unlock")
+            {
+                item.ManualLocked = false;
+                _store.SaveLibrary();
+                DoRefreshItemMeta(item);
+            }
         }
 
         private async void DoRefreshItemMeta(MediaItem item)
@@ -859,7 +1020,7 @@ namespace QuarkBoxNative
             {
                 _playerOverlay = new PlayerOverlayWindow(
                     this, _store, _quark, _mpvHost,
-                    ClosePlayer, ToggleFullscreen, delegate { return _isFullscreen; });
+                    ClosePlayer, ToggleFullscreen, delegate { return _isFullscreen; }, _net115);
             }
         }
 

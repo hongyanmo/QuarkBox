@@ -21,7 +21,7 @@ const NATIVE_DIR = path.join(ROOT, 'native');
 const OUT_ROOT = path.join(ROOT, 'release');
 const STAGE = path.join(OUT_ROOT, 'QuarkBox-Native');
 const STAGE_NAME = 'QuarkBox-Native';
-const VERSION = '2.3.1';
+const VERSION = '2.4.0';
 
 const FW_DIR = path.join(
   process.env.SystemRoot || 'C:\\Windows',
@@ -98,6 +98,7 @@ function main() {
     '/reference:WindowsBase.dll',
     '/reference:System.Xaml.dll',
     '/reference:System.Net.Http.dll',
+    '/reference:System.Numerics.dll',
     '/reference:System.Web.Extensions.dll',
     '/reference:System.IO.Compression.dll',
     '/reference:System.IO.Compression.FileSystem.dll',

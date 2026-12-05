@@ -2,17 +2,22 @@ import SwiftUI
 
 struct CookieLoginSheet: View {
     @EnvironmentObject var app: AppState
+    var provider: String = "quark"
     @State private var cookieText: String = ""
     @State private var errorText: String = ""
     @State private var busy: Bool = false
 
+    private var is115: Bool { provider.lowercased() == "115" }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("使用 Cookie 登录夸克网盘")
+            Text(is115 ? "使用 Cookie 登录 115 网盘" : "使用 Cookie 登录夸克网盘")
                 .font(.system(size: 18, weight: .bold))
                 .foregroundColor(CinemaTheme.ivory)
 
-            Text("在浏览器打开 pan.quark.cn 登录后，打开开发者工具（⌘⌥I）→ 网络 → 任意请求复制请求头里的 Cookie 粘贴到下方：")
+            Text(is115
+                 ? "在浏览器打开 115.com 登录后，打开开发者工具（⌘⌥I）→ 网络 → 任意请求复制 Cookie（需包含 UID、CID、SEID）粘贴到下方："
+                 : "在浏览器打开 pan.quark.cn 登录后，打开开发者工具（⌘⌥I）→ 网络 → 任意请求复制请求头里的 Cookie 粘贴到下方：")
                 .font(.system(size: 12.5))
                 .foregroundColor(CinemaTheme.muted)
                 .lineSpacing(3)
@@ -40,7 +45,7 @@ struct CookieLoginSheet: View {
                     errorText = ""
                     Task {
                         do {
-                            try await app.loginWithCookie(cookieText)
+                            try await app.loginWithCookie(cookieText, provider: provider)
                         } catch {
                             errorText = error.localizedDescription
                         }
@@ -57,8 +62,121 @@ struct CookieLoginSheet: View {
     }
 }
 
+struct Qr115LoginSheet: View {
+    @EnvironmentObject var app: AppState
+    @State private var qrImage: NSImage?
+    @State private var statusText: String = "正在获取 115 登录二维码…"
+    @State private var isExpired: Bool = false
+    @State private var loading: Bool = true
+    @State private var pollTask: Task<Void, Never>?
+
+    var body: some View {
+        VStack(spacing: 18) {
+            HStack {
+                Text("115 App 扫码登录")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundColor(CinemaTheme.ivory)
+                Spacer()
+                Button {
+                    pollTask?.cancel()
+                    app.show115QrSheet = false
+                } label: {
+                    Image(systemName: "xmark").foregroundColor(CinemaTheme.muted)
+                }
+                .buttonStyle(.plain)
+            }
+
+            ZStack {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color.white)
+                    .frame(width: 210, height: 210)
+                if let img = qrImage {
+                    Image(nsImage: img)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 184, height: 184)
+                        .opacity(isExpired ? 0.18 : 1.0)
+                } else if loading {
+                    ProgressView().tint(.black)
+                }
+            }
+
+            Text(statusText)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(isExpired ? CinemaTheme.danger : CinemaTheme.amber)
+
+            HStack(spacing: 12) {
+                Button("刷新二维码") { startFlow() }
+                    .buttonStyle(GlassPillButtonStyle(compact: true))
+                Button("改用 Cookie 登录") {
+                    pollTask?.cancel()
+                    app.show115QrSheet = false
+                    app.cookieSheetProvider = "115"
+                    app.showCookieSheet = true
+                }
+                .buttonStyle(GlassPillButtonStyle(compact: true))
+            }
+        }
+        .padding(24)
+        .frame(width: 380)
+        .background(CinemaTheme.surface)
+        .onAppear { startFlow() }
+        .onDisappear { pollTask?.cancel() }
+    }
+
+    private func startFlow() {
+        pollTask?.cancel()
+        loading = true
+        isExpired = false
+        qrImage = nil
+        statusText = "正在获取 115 登录二维码…"
+
+        pollTask = Task {
+            do {
+                let sess = try await app.net115.startQrLogin()
+                guard !Task.isCancelled else { return }
+                let img = CinemaTheme.generateQRCode(from: sess.qrUrl)
+                await MainActor.run {
+                    self.qrImage = img
+                    self.loading = false
+                    self.statusText = "请使用手机「115 App」扫一扫"
+                }
+                while !Task.isCancelled {
+                    let res = await app.net115.pollQrLogin(sess)
+                    guard !Task.isCancelled else { return }
+                    if res.status == "success" {
+                        await MainActor.run {
+                            self.app.show115QrSheet = false
+                            self.app.onLoginSuccess(provider: "115")
+                        }
+                        break
+                    } else if res.status == "expired" || res.status == "failed" {
+                        await MainActor.run {
+                            self.isExpired = true
+                            self.statusText = res.message
+                        }
+                        break
+                    } else {
+                        await MainActor.run { self.statusText = res.message }
+                    }
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    self.loading = false
+                    self.isExpired = true
+                    self.statusText = "获取失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+}
+
 struct FolderPickerSheet: View {
     @EnvironmentObject var app: AppState
+    var provider: String = "quark"
 
     struct Crumb: Identifiable {
         let id: String
@@ -70,6 +188,7 @@ struct FolderPickerSheet: View {
     @State private var loading: Bool = true
     @State private var errorMsg: String = ""
 
+    private var is115: Bool { provider.lowercased() == "115" }
     private var currentCrumb: Crumb { crumbs.last ?? Crumb(id: "0", name: "全部文件") }
     private var currentPath: String {
         "/" + crumbs.dropFirst().map { $0.name }.joined(separator: "/")
@@ -78,7 +197,7 @@ struct FolderPickerSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("选择要收录的夸克网盘目录")
+                Text(is115 ? "选择要收录的 115 网盘目录" : "选择要收录的夸克网盘目录")
                     .font(.system(size: 18, weight: .bold))
                     .foregroundColor(CinemaTheme.ivory)
                 Spacer()
@@ -141,7 +260,7 @@ struct FolderPickerSheet: View {
                                     Spacer()
                                     Button("选择") {
                                         let p = (currentPath == "/" ? "" : currentPath) + "/" + f.name
-                                        app.addScanRoot(ScanRoot(fid: f.fid, name: f.name, path: p))
+                                        app.addScanRoot(ScanRoot(fid: f.fid, name: f.name, path: p, provider: provider))
                                         app.showFolderPicker = false
                                         app.startScan()
                                     }
@@ -165,7 +284,7 @@ struct FolderPickerSheet: View {
 
             HStack {
                 Button("收录当前目录「\(currentCrumb.name)」") {
-                    app.addScanRoot(ScanRoot(fid: currentCrumb.id, name: currentCrumb.name, path: currentPath))
+                    app.addScanRoot(ScanRoot(fid: currentCrumb.id, name: currentCrumb.name, path: currentPath, provider: provider))
                     app.showFolderPicker = false
                     app.startScan()
                 }
@@ -187,7 +306,7 @@ struct FolderPickerSheet: View {
         errorMsg = ""
         Task {
             do {
-                let all = try await app.quark.listDir(fid: fid)
+                let all = is115 ? try await app.net115.listDir(cid: fid) : try await app.quark.listDir(fid: fid)
                 folders = all.filter { $0.isDir }
             } catch {
                 errorMsg = error.localizedDescription
@@ -202,15 +321,22 @@ struct RematchSheet: View {
     let target: MediaItem
 
     @State private var query: String = ""
+    @State private var yearText: String = ""
+    @State private var kind: String = "movie"
     @State private var results: [MetaSearchResult] = []
     @State private var searching: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("手动匹配海报与影视资料")
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundColor(CinemaTheme.ivory)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("编辑片名 / 手动识别")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundColor(CinemaTheme.ivory)
+                    Text("修改仅保存在本机片库并永久锁定，绝不会改动网盘原文件名（防和谐）")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(CinemaTheme.muted)
+                }
                 Spacer()
                 Button {
                     app.rematchTarget = nil
@@ -222,7 +348,7 @@ struct RematchSheet: View {
             }
 
             HStack(spacing: 10) {
-                TextField("输入中文或英文片名搜索…", text: $query)
+                TextField("输入本地片名或搜索关键词…", text: $query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13.5))
                     .foregroundColor(CinemaTheme.ivory)
@@ -232,8 +358,48 @@ struct RematchSheet: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .onSubmit { doSearch() }
 
-                Button("搜索") { doSearch() }
+                TextField("年份", text: $yearText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13))
+                    .foregroundColor(CinemaTheme.ivory)
+                    .frame(width: 68)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(CinemaTheme.bg)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                Picker("", selection: $kind) {
+                    Text("电影").tag("movie")
+                    Text("剧集").tag("tv")
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 112)
+            }
+
+            HStack(spacing: 10) {
+                Button("仅保存本地片名") {
+                    let cleanTitle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !cleanTitle.isEmpty else { return }
+                    let parsedYear = Int(yearText.trimmingCharacters(in: .whitespacesAndNewlines))
+                    let validYear = (parsedYear != nil && parsedYear! >= 1900 && parsedYear! <= 2099) ? parsedYear : nil
+                    app.applyManualTitleLock(itemId: target.id, title: cleanTitle, year: validYear, kind: kind)
+                    app.rematchTarget = nil
+                }
+                .buttonStyle(GlassPillButtonStyle(compact: true))
+                .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                Button("搜索并匹配海报") { doSearch() }
                     .buttonStyle(PrimaryAmberButtonStyle(compact: true))
+
+                Spacer()
+
+                if target.manualLocked {
+                    Button("解除手动锁定") {
+                        app.unlockManualItem(itemId: target.id)
+                        app.rematchTarget = nil
+                    }
+                    .buttonStyle(GlassPillButtonStyle(compact: true))
+                }
             }
 
             ZStack {
@@ -241,7 +407,7 @@ struct RematchSheet: View {
                     ProgressView("正在搜索豆瓣 / WMDB…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if results.isEmpty {
-                    Text("输入关键词搜索并选择正确的影片")
+                    Text("输入片名搜索海报，或直接点击「仅保存本地片名」永久锁定")
                         .foregroundColor(CinemaTheme.muted)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -276,10 +442,11 @@ struct RematchSheet: View {
                                         }
                                     }
                                     Spacer()
-                                    Button("应用") {
+                                    Button("应用并锁定") {
                                         let id = target.id
+                                        let chosenKind = kind
                                         app.rematchTarget = nil
-                                        Task { await app.applyRematch(itemId: id, result: r) }
+                                        Task { await app.applyRematch(itemId: id, result: r, kindOverride: chosenKind) }
                                     }
                                     .buttonStyle(PrimaryAmberButtonStyle(compact: true))
                                 }
@@ -291,13 +458,15 @@ struct RematchSheet: View {
                     }
                 }
             }
-            .frame(height: 340)
+            .frame(height: 320)
         }
         .padding(22)
-        .frame(width: 560)
+        .frame(width: 590)
         .background(CinemaTheme.surface)
         .onAppear {
             query = target.displayTitle
+            yearText = target.displayYear.map(String.init) ?? ""
+            kind = target.kind.isEmpty ? "movie" : target.kind
             doSearch()
         }
     }

@@ -257,6 +257,8 @@ public enum MediaParser {
             var item = groups[key] ?? MediaItem(
                 id: (isTv ? "t_" : "m_") + AppStore.sha1Short(key, 14),
                 key: key,
+                provider: vf.provider.isEmpty ? "quark" : vf.provider,
+                manualLocked: false,
                 kind: kind,
                 category: cat,
                 title: title,
@@ -283,7 +285,9 @@ public enum MediaParser {
                 episode: episode,
                 quality: parseQuality(vf.name, parentFolder: parentFolderName),
                 ext: ext,
-                updatedAt: vf.updatedAt
+                updatedAt: vf.updatedAt,
+                provider: vf.provider.isEmpty ? "quark" : vf.provider,
+                pickCode: vf.pickCode
             ))
             groups[key] = item
         }
@@ -690,7 +694,9 @@ public enum MediaParser {
                     fid: sf.fid,
                     name: sf.name,
                     ext: ext,
-                    isDefault: idx == 0
+                    isDefault: idx == 0,
+                    provider: sf.provider.isEmpty ? "quark" : sf.provider,
+                    pickCode: sf.pickCode
                 ))
             }
             if let first = items[i].subtitles.first {

@@ -9,6 +9,7 @@ namespace QuarkBoxNative
     {
         private readonly AppStore _store;
         private readonly QuarkClient _quark;
+        private readonly Netdisk115Client _net115;
         private readonly MetadataService _meta;
         private CancellationTokenSource _cts;
 
@@ -16,10 +17,11 @@ namespace QuarkBoxNative
         public event Action<ScanProgressState> ProgressChanged;
         public event Action LibraryUpdated;
 
-        public LibraryScanner(AppStore store, QuarkClient quark, MetadataService meta)
+        public LibraryScanner(AppStore store, QuarkClient quark, MetadataService meta, Netdisk115Client net115 = null)
         {
             _store = store;
             _quark = quark;
+            _net115 = net115;
             _meta = meta;
             State = new ScanProgressState();
         }
@@ -46,13 +48,23 @@ namespace QuarkBoxNative
             _cts = new CancellationTokenSource();
             var ct = _cts.Token;
 
-            var useRoots = (roots != null && roots.Count > 0)
-                ? roots
-                : (_store.Config.ScanRoots.Count > 0
-                    ? _store.Config.ScanRoots
-                    : new List<ScanRoot> { new ScanRoot { Fid = "0", Name = "全部文件", Path = "/" } });
+            List<ScanRoot> useRoots;
+            if (roots != null && roots.Count > 0)
+                useRoots = roots;
+            else if (_store.Config.ScanRoots.Count > 0)
+                useRoots = _store.Config.ScanRoots;
+            else
+            {
+                useRoots = new List<ScanRoot>();
+                if (_quark != null && _quark.HasCookie())
+                    useRoots.Add(new ScanRoot { Provider = "quark", Fid = "0", Name = "夸克全部文件", Path = "/" });
+                if (_net115 != null && _net115.HasCookie())
+                    useRoots.Add(new ScanRoot { Provider = "115", Fid = "0", Name = "115 全部文件", Path = "/" });
+                if (useRoots.Count == 0)
+                    useRoots.Add(new ScanRoot { Provider = "quark", Fid = "0", Name = "全部文件", Path = "/" });
+            }
 
-            State = new ScanProgressState { Running = true, Phase = "scanning", Message = "正在连接夸克网盘…" };
+            State = new ScanProgressState { Running = true, Phase = "scanning", Message = "正在连接网盘…" };
             Emit();
 
             try
@@ -64,7 +76,10 @@ namespace QuarkBoxNative
                 foreach (var root in useRoots)
                 {
                     ct.ThrowIfCancellationRequested();
-                    await WalkDirAsync(root.Fid, root.Path == "/" ? "" : root.Path.TrimEnd('/'), visited, videos, subs, ct).ConfigureAwait(false);
+                    string prov = string.IsNullOrEmpty(root.Provider) ? "quark" : root.Provider;
+                    if (prov == "115" && (_net115 == null || !_net115.HasCookie())) continue;
+                    if (prov != "115" && (_quark == null || !_quark.HasCookie())) continue;
+                    await WalkDirAsync(prov, root.Fid, root.Path == "/" ? "" : root.Path.TrimEnd('/'), visited, videos, subs, ct).ConfigureAwait(false);
                 }
 
                 State.Phase = "parsing";
@@ -76,16 +91,42 @@ namespace QuarkBoxNative
                 var grouped = grpRes.Items;
                 int noiseCount = grpRes.FilteredNoiseCount;
 
-                // Self-healing metadata preservation: reject stale low-confidence or remake-mismatched cache!
+                // Self-healing metadata preservation + 100% permanent protection for ManualLocked items!
                 var oldByKey = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
+                var oldLockedByFid = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
                 foreach (var old in _store.Library)
                 {
                     if (!string.IsNullOrEmpty(old.Key)) oldByKey[old.Key] = old;
+                    if (old.ManualLocked && old.Files != null)
+                    {
+                        foreach (var of in old.Files)
+                            if (!string.IsNullOrEmpty(of.Fid)) oldLockedByFid[of.Fid] = old;
+                    }
                 }
                 foreach (var item in grouped)
                 {
-                    MediaItem prev;
-                    if (oldByKey.TryGetValue(item.Key, out prev) && prev.Meta != null &&
+                    MediaItem prev = null;
+                    if (item.Files != null)
+                    {
+                        foreach (var nf in item.Files)
+                        {
+                            if (!string.IsNullOrEmpty(nf.Fid) && oldLockedByFid.TryGetValue(nf.Fid, out prev))
+                                break;
+                        }
+                    }
+                    if (prev == null) oldByKey.TryGetValue(item.Key, out prev);
+
+                    if (prev != null && prev.ManualLocked)
+                    {
+                        item.ManualLocked = true;
+                        if (!string.IsNullOrWhiteSpace(prev.Title)) item.Title = prev.Title;
+                        if (prev.Year.HasValue) item.Year = prev.Year;
+                        if (!string.IsNullOrWhiteSpace(prev.Kind)) item.Kind = prev.Kind;
+                        item.Meta = prev.Meta;
+                        item.Cover = prev.Cover;
+                        item.CoverRemote = prev.CoverRemote;
+                    }
+                    else if (prev != null && prev.Meta != null &&
                         MetadataService.IsMetaConsistentWithLocal(item, prev.Meta))
                     {
                         item.Meta = prev.Meta;
@@ -115,6 +156,7 @@ namespace QuarkBoxNative
                 {
                     var needMeta = grouped.FindAll(delegate(MediaItem x)
                     {
+                        if (x.ManualLocked) return false;
                         return x.Meta == null || !MetadataService.IsMetaConsistentWithLocal(x, x.Meta) || string.IsNullOrEmpty(_store.ResolveCoverLocalPath(x));
                     });
                     if (needMeta.Count > 0)
@@ -315,6 +357,7 @@ namespace QuarkBoxNative
         }
 
         private async Task WalkDirAsync(
+            string provider,
             string fid,
             string prefix,
             HashSet<string> visited,
@@ -322,15 +365,21 @@ namespace QuarkBoxNative
             List<QuarkFileEntry> subs,
             CancellationToken ct)
         {
-            if (!visited.Add(fid)) return;
+            if (!visited.Add(provider + ":" + fid)) return;
             ct.ThrowIfCancellationRequested();
 
             List<QuarkFileEntry> entries;
             try
             {
-                entries = await _quark.ListDirAsync(fid, ct).ConfigureAwait(false);
+                entries = provider == "115"
+                    ? await _net115.ListDirAsync(fid, ct).ConfigureAwait(false)
+                    : await _quark.ListDirAsync(fid, ct).ConfigureAwait(false);
             }
             catch (QuarkAuthException)
+            {
+                throw;
+            }
+            catch (Netdisk115AuthException)
             {
                 throw;
             }
@@ -342,12 +391,13 @@ namespace QuarkBoxNative
             foreach (var e in entries)
             {
                 ct.ThrowIfCancellationRequested();
+                e.Provider = provider;
                 e.Path = prefix + "/" + e.Name;
                 if (e.IsDir)
                 {
-                    State.Message = "正在扫描：" + e.Name;
+                    State.Message = "正在扫描 (" + (provider == "115" ? "115" : "夸克") + ")：" + e.Name;
                     Emit();
-                    await WalkDirAsync(e.Fid, e.Path, visited, videos, subs, ct).ConfigureAwait(false);
+                    await WalkDirAsync(provider, e.Fid, e.Path, visited, videos, subs, ct).ConfigureAwait(false);
                 }
                 else if (MediaParser.IsVideo(e.Name))
                 {
@@ -367,6 +417,7 @@ namespace QuarkBoxNative
             if (State.Running) return Tuple.Create(0, 0);
             var missing = _store.Library.FindAll(delegate(MediaItem x)
             {
+                if (x.ManualLocked) return false;
                 return x.Meta == null || !MetadataService.IsMetaConsistentWithLocal(x, x.Meta) || string.IsNullOrEmpty(_store.ResolveCoverLocalPath(x));
             });
             if (missing.Count == 0) return Tuple.Create(0, 0);

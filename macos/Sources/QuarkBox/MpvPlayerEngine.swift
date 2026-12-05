@@ -262,10 +262,12 @@ public final class MpvPlayerEngine: ObservableObject {
         }
         self.mpv = handle
 
-        // Video output via OpenGL render API + Apple Silicon VideoToolbox hardware decoding
+        // Video output via OpenGL render API + Apple Silicon VideoToolbox hardware decoding + HDR/DV tone mapping
         setOption("vo", "libmpv")
         setOption("hwdec", "videotoolbox")
         setOption("hwdec-codecs", "all")
+        setOption("tone-mapping", "auto")
+        setOption("hdr-compute-peak", "yes")
         setOption("keep-open", "yes")
         setOption("idle", "yes")
         setOption("osc", "no")
@@ -282,10 +284,13 @@ public final class MpvPlayerEngine: ObservableObject {
         setOption("network-timeout", "30")
         setOption("tls-verify", "no")
 
-        // Native libass Chinese subtitle rendering
+        // Native libass + PGS embedded & external Chinese subtitle rendering
         setOption("sub-auto", "no")
         setOption("sub-visibility", "yes")
         setOption("secondary-sid", "no")
+        setOption("embeddedfonts", "yes")
+        setOption("sub-fix-timing", "yes")
+        setOption("sub-ass-override", "no")
         setOption("sub-font", "PingFang SC")
         setOption("sub-font-size", "46")
         setOption("sub-bold", "yes")
@@ -295,7 +300,7 @@ public final class MpvPlayerEngine: ObservableObject {
         setOption("sub-shadow-color", "#88000000")
         setOption("sub-margin-y", "48")
         setOption("sub-codepage", "gb18030")
-        setOption("slang", "zh,chi,chs,sc,zho,en,eng")
+        setOption("slang", "zh,chi,chs,cht,sc,tc,zho,cmn,en,eng")
         setOption("alang", "zh,chi,cmn,en,eng")
 
         let rc = qb_mpv_initialize(handle)
@@ -343,15 +348,22 @@ public final class MpvPlayerEngine: ObservableObject {
         }
     }
 
-    public func setCookieHeaders(_ cookie: String) {
+    public func setCookieHeaders(
+        _ cookie: String,
+        referer: String = "https://pan.quark.cn/",
+        origin: String = "https://pan.quark.cn",
+        userAgent: String = QuarkClient.webUA
+    ) {
         guard isReady else { return }
         command(["change-list", "http-header-fields", "clr", ""])
         if !cookie.isEmpty {
             command(["change-list", "http-header-fields", "append", "Cookie: \(cookie)"])
         }
-        command(["change-list", "http-header-fields", "append", "Origin: https://pan.quark.cn"])
-        setPropertyString("referrer", "https://pan.quark.cn/")
-        setPropertyString("user-agent", QuarkClient.webUA)
+        if !origin.isEmpty {
+            command(["change-list", "http-header-fields", "append", "Origin: \(origin)"])
+        }
+        setPropertyString("referrer", referer)
+        setPropertyString("user-agent", userAgent.isEmpty ? QuarkClient.webUA : userAgent)
     }
 
     public func loadMedia(url: String, startSeconds: Double = 0) {

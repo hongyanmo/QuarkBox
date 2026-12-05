@@ -4,12 +4,15 @@ import AppKit
 struct LoginView: View {
     @EnvironmentObject var app: AppState
 
+    @State private var provider: String = "quark" // "quark" | "115"
     @State private var qrImage: NSImage?
-    @State private var statusText: String = "正在获取夸克登录二维码…"
+    @State private var statusText: String = "正在获取登录二维码…"
     @State private var isExpired: Bool = false
     @State private var remainingSec: Int = 300
     @State private var loadingQr: Bool = true
     @State private var pollTask: Task<Void, Never>?
+
+    private var is115: Bool { provider == "115" }
 
     var body: some View {
         ZStack {
@@ -38,12 +41,12 @@ struct LoginView: View {
                         }
                     }
 
-                    Text("你的夸克网盘\n私人杜比影院")
+                    Text("夸克 · 115 双网盘\n私人杜比影院")
                         .font(.system(size: 38, weight: .bold))
                         .foregroundColor(CinemaTheme.ivory)
                         .lineSpacing(6)
 
-                    Text("纯原生 SwiftUI + libmpv 硬件解码，专为 Apple Silicon 打造。自动整理电影与剧集海报，原生流畅播 4K HDR、无损切换画质并精准渲染中英特效字幕。")
+                    Text("纯原生 SwiftUI + libmpv 硬件解码，专为 Apple Silicon 打造。支持夸克与 115 双网盘共存、原画直链内嵌字幕、本地手动改名锁定及 4K HDR 杜比视界流畅播放。")
                         .font(.system(size: 14.5))
                         .foregroundColor(CinemaTheme.muted)
                         .lineSpacing(5)
@@ -59,8 +62,26 @@ struct LoginView: View {
                 .frame(maxWidth: 420)
 
                 // Right QR Card
-                VStack(spacing: 18) {
-                    Text("夸克 App 扫码登录")
+                VStack(spacing: 16) {
+                    HStack(spacing: 8) {
+                        Button("夸克网盘") {
+                            if provider != "quark" {
+                                provider = "quark"
+                                startQrFlow()
+                            }
+                        }
+                        .buttonStyle(GlassPillButtonStyle(active: !is115, compact: true))
+
+                        Button("115 网盘") {
+                            if provider != "115" {
+                                provider = "115"
+                                startQrFlow()
+                            }
+                        }
+                        .buttonStyle(GlassPillButtonStyle(active: is115, compact: true))
+                    }
+
+                    Text(is115 ? "115 App 扫码登录" : "夸克 App 扫码登录")
                         .font(.system(size: 18, weight: .bold))
                         .foregroundColor(CinemaTheme.ivory)
 
@@ -101,7 +122,7 @@ struct LoginView: View {
                             .font(.system(size: 13.5, weight: .medium))
                             .foregroundColor(isExpired ? CinemaTheme.danger : CinemaTheme.amber)
                         if !isExpired && qrImage != nil {
-                            Text("打开手机夸克 App 扫一扫 · 剩余 \(remainingSec)s")
+                            Text("打开手机\(is115 ? " 115 " : "夸克") App 扫一扫 · 剩余 \(remainingSec)s")
                                 .font(.system(size: 12))
                                 .foregroundColor(CinemaTheme.muted2)
                         }
@@ -118,6 +139,7 @@ struct LoginView: View {
                         .buttonStyle(GlassPillButtonStyle(compact: true))
 
                         Button {
+                            app.cookieSheetProvider = provider
                             app.showCookieSheet = true
                         } label: {
                             Label("Cookie 登录", systemImage: "key")
@@ -161,10 +183,56 @@ struct LoginView: View {
         loadingQr = true
         isExpired = false
         qrImage = nil
-        statusText = "正在获取夸克登录二维码…"
+        let targetProvider = provider
+        statusText = targetProvider == "115" ? "正在获取 115 登录二维码…" : "正在获取夸克登录二维码…"
 
         pollTask = Task {
             do {
+                if targetProvider == "115" {
+                    let session = try await app.net115.startQrLogin()
+                    guard !Task.isCancelled else { return }
+                    let img = CinemaTheme.generateQRCode(from: session.qrUrl)
+                    await MainActor.run {
+                        self.qrImage = img
+                        self.loadingQr = false
+                        self.statusText = "等待手机 115 App 扫码确认…"
+                    }
+
+                    while !Task.isCancelled {
+                        let left = Int((session.expiresAt - JsonHelper.nowMs()) / 1000)
+                        if left <= 0 {
+                            await MainActor.run {
+                                self.isExpired = true
+                                self.remainingSec = 0
+                                self.statusText = "二维码已过期，请刷新"
+                            }
+                            break
+                        }
+                        await MainActor.run { self.remainingSec = left }
+
+                        let res = await app.net115.pollQrLogin(session)
+                        guard !Task.isCancelled else { return }
+
+                        if res.status == "success" {
+                            await MainActor.run {
+                                self.statusText = "登录成功，正在进入影院…"
+                                app.onLoginSuccess(provider: "115")
+                            }
+                            break
+                        } else if res.status == "expired" || res.status == "failed" {
+                            await MainActor.run {
+                                self.isExpired = true
+                                self.statusText = res.message
+                            }
+                            break
+                        } else {
+                            await MainActor.run { self.statusText = res.message }
+                        }
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    }
+                    return
+                }
+
                 let session = try await app.quark.startQrLogin()
                 guard !Task.isCancelled else { return }
                 let img = CinemaTheme.generateQRCode(from: session.qrUrl)
@@ -192,16 +260,10 @@ struct LoginView: View {
                     if res.status == "success" {
                         await MainActor.run {
                             self.statusText = "登录成功，正在进入影院…"
-                            app.onLoginSuccess()
+                            app.onLoginSuccess(provider: "quark")
                         }
                         break
-                    } else if res.status == "expired" {
-                        await MainActor.run {
-                            self.isExpired = true
-                            self.statusText = res.message
-                        }
-                        break
-                    } else if res.status == "failed" {
+                    } else if res.status == "expired" || res.status == "failed" {
                         await MainActor.run {
                             self.isExpired = true
                             self.statusText = res.message

@@ -182,9 +182,13 @@ class AppStore(context: Context) {
             cookies = o.optString("cookies", ""),
             user = QuarkUser.fromJson(o.optJSONObject("user")),
             member = QuarkMember.fromJson(o.optJSONObject("member")),
+            cookies115 = o.optString("cookies115", ""),
+            user115 = QuarkUser.fromJson(o.optJSONObject("user115")),
+            member115 = QuarkMember.fromJson(o.optJSONObject("member115")),
             scanRoots = roots,
             autoMatch = o.optBoolean("autoMatch", true),
             smartIntentFilter = o.optBoolean("smartIntentFilter", true),
+            preferOriginalStream = o.optBoolean("preferOriginalStream", false),
             lastScanAt = o.optLong("lastScanAt", 0L)
         )
     }
@@ -194,9 +198,13 @@ class AppStore(context: Context) {
             put("cookies", cfg.cookies)
             if (cfg.user != null) put("user", cfg.user.toJson())
             if (cfg.member != null) put("member", cfg.member.toJson())
+            put("cookies115", cfg.cookies115)
+            if (cfg.user115 != null) put("user115", cfg.user115.toJson())
+            if (cfg.member115 != null) put("member115", cfg.member115.toJson())
             put("scanRoots", JSONArray().apply { cfg.scanRoots.forEach { put(it.toJson()) } })
             put("autoMatch", cfg.autoMatch)
             put("smartIntentFilter", cfg.smartIntentFilter)
+            put("preferOriginalStream", cfg.preferOriginalStream)
             put("lastScanAt", cfg.lastScanAt)
         }
         writeAtomic(configFile, o.toString())

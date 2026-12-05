@@ -5,6 +5,7 @@ struct SettingsView: View {
     @EnvironmentObject var app: AppState
     @State private var confirmClear = false
     @State private var confirmLogout = false
+    @State private var confirmLogout115 = false
 
     private var movieCount: Int { app.items.filter { $0.kind == "movie" }.count }
     private var tvCount: Int { app.items.filter { $0.kind == "tv" }.count }
@@ -59,12 +60,86 @@ struct SettingsView: View {
 
                         Spacer()
 
-                        Button {
-                            confirmLogout = true
-                        } label: {
-                            Label("退出登录", systemImage: "rectangle.portrait.and.arrow.right")
+                        if app.quarkLoggedIn {
+                            Button {
+                                confirmLogout = true
+                            } label: {
+                                Label("退出登录", systemImage: "rectangle.portrait.and.arrow.right")
+                            }
+                            .buttonStyle(GlassPillButtonStyle(compact: true))
+                        } else {
+                            Button {
+                                app.cookieSheetProvider = "quark"
+                                app.showCookieSheet = true
+                            } label: {
+                                Label("连接夸克", systemImage: "link")
+                            }
+                            .buttonStyle(PrimaryAmberButtonStyle(compact: true))
                         }
-                        .buttonStyle(GlassPillButtonStyle(compact: true))
+                    }
+                }
+
+                // 115 Cloud Drive Account Card
+                sectionCard(title: "115 网盘账号（双云盘共存）") {
+                    HStack(spacing: 16) {
+                        RemoteImageView(urlString: app.user115?.avatar ?? "", placeholderIcon: "person.fill")
+                            .frame(width: 54, height: 54)
+                            .clipShape(Circle())
+                            .overlay(Circle().stroke(CinemaTheme.amber.opacity(0.6), lineWidth: 1.5))
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 8) {
+                                Text(app.net115LoggedIn ? (app.user115?.nickname ?? "115 用户") : "未连接 115 网盘")
+                                    .font(.system(size: 17, weight: .bold))
+                                    .foregroundColor(CinemaTheme.ivory)
+                                if let mt = app.member115?.memberType, !mt.isEmpty, app.net115LoggedIn {
+                                    Text(mt.uppercased())
+                                        .font(.system(size: 10.5, weight: .bold))
+                                        .foregroundColor(Color(hex: 0x090A0F))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(CinemaTheme.amber)
+                                        .clipShape(Capsule())
+                                }
+                            }
+                            if app.net115LoggedIn, let m = app.member115, m.totalCapacity > 0 {
+                                Text("115 空间：\(JsonHelper.formatBytes(m.useCapacity)) / \(JsonHelper.formatBytes(m.totalCapacity))")
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(CinemaTheme.muted)
+                            } else {
+                                Text(app.net115LoggedIn
+                                     ? "已连接 115 网盘 · 支持 M115 加密原画直链与云端转码流"
+                                     : "支持 115 App 扫码或 Cookie 登录，可与夸克网盘同库共存")
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(CinemaTheme.muted)
+                            }
+                        }
+
+                        Spacer()
+
+                        if app.net115LoggedIn {
+                            Button {
+                                confirmLogout115 = true
+                            } label: {
+                                Label("断开 115", systemImage: "rectangle.portrait.and.arrow.right")
+                            }
+                            .buttonStyle(GlassPillButtonStyle(compact: true))
+                        } else {
+                            Button {
+                                app.show115QrSheet = true
+                            } label: {
+                                Label("扫码连接", systemImage: "qrcode")
+                            }
+                            .buttonStyle(PrimaryAmberButtonStyle(compact: true))
+
+                            Button {
+                                app.cookieSheetProvider = "115"
+                                app.showCookieSheet = true
+                            } label: {
+                                Label("Cookie", systemImage: "key")
+                            }
+                            .buttonStyle(GlassPillButtonStyle(compact: true))
+                        }
                     }
                 }
 
@@ -72,7 +147,7 @@ struct SettingsView: View {
                 sectionCard(title: "网盘片库目录") {
                     VStack(alignment: .leading, spacing: 12) {
                         if app.scanRoots.isEmpty {
-                            Text("尚未指定目录（默认扫描夸克网盘根目录「全部文件」）")
+                            Text("尚未指定目录（默认扫描已登录网盘的根目录「全部文件」）")
                                 .font(.system(size: 13))
                                 .foregroundColor(CinemaTheme.muted)
                         } else {
@@ -80,6 +155,13 @@ struct SettingsView: View {
                                 HStack {
                                     Image(systemName: "folder.fill")
                                         .foregroundColor(CinemaTheme.amber)
+                                    Text(root.provider.lowercased() == "115" ? "115" : "夸克")
+                                        .font(.system(size: 10.5, weight: .bold))
+                                        .foregroundColor(Color(hex: 0x090A0F))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(CinemaTheme.amber.opacity(0.9))
+                                        .clipShape(Capsule())
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(root.name)
                                             .font(.system(size: 13.5, weight: .semibold))
@@ -92,7 +174,7 @@ struct SettingsView: View {
                                     }
                                     Spacer()
                                     Button {
-                                        app.removeScanRoot(fid: root.fid)
+                                        app.removeScanRoot(id: root.id)
                                     } label: {
                                         Image(systemName: "trash")
                                             .foregroundColor(CinemaTheme.danger)
@@ -106,12 +188,25 @@ struct SettingsView: View {
                         }
 
                         HStack(spacing: 12) {
-                            Button {
-                                app.showFolderPicker = true
-                            } label: {
-                                Label("添加网盘目录", systemImage: "folder.badge.plus")
+                            if app.quarkLoggedIn {
+                                Button {
+                                    app.folderPickerProvider = "quark"
+                                    app.showFolderPicker = true
+                                } label: {
+                                    Label("添加夸克目录", systemImage: "folder.badge.plus")
+                                }
+                                .buttonStyle(PrimaryAmberButtonStyle(compact: true))
                             }
-                            .buttonStyle(PrimaryAmberButtonStyle(compact: true))
+
+                            if app.net115LoggedIn {
+                                Button {
+                                    app.folderPickerProvider = "115"
+                                    app.showFolderPicker = true
+                                } label: {
+                                    Label("添加 115 目录", systemImage: "folder.badge.plus")
+                                }
+                                .buttonStyle(PrimaryAmberButtonStyle(compact: true))
+                            }
 
                             if app.scanProgress.running {
                                 Button {
@@ -147,6 +242,16 @@ struct SettingsView: View {
                             set: { app.setAutoMatch($0) }
                         )) {
                             Text("扫描时自动匹配豆瓣 / WMDB 海报、评分与简介")
+                                .font(.system(size: 13.5))
+                                .foregroundColor(CinemaTheme.text)
+                        }
+                        .toggleStyle(.switch)
+
+                        Toggle(isOn: Binding(
+                            get: { app.preferOriginalStream },
+                            set: { app.setPreferOriginalStream($0) }
+                        )) {
+                            Text("默认优先「原画直链」播放（保留 MKV 内嵌字幕、多音轨与杜比视界原画）")
                                 .font(.system(size: 13.5))
                                 .foregroundColor(CinemaTheme.text)
                         }
@@ -228,6 +333,12 @@ struct SettingsView: View {
             Button("退出登录", role: .destructive) { app.logout() }
         } message: {
             Text("退出后需要重新扫码或输入 Cookie 登录。")
+        }
+        .alert("确认断开 115 网盘？", isPresented: $confirmLogout115) {
+            Button("取消", role: .cancel) {}
+            Button("断开连接", role: .destructive) { app.logout115() }
+        } message: {
+            Text("断开后将移除 115 同步目录，本地已缓存的夸克片库不受影响。")
         }
     }
 

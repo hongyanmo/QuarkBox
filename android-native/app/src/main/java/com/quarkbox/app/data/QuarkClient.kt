@@ -61,7 +61,14 @@ class QuarkClient(private val store: AppStore) {
 
     fun clearAuth() {
         setCookie("", persist = true)
-        store.updateConfig { it.copy(cookies = "", user = null, member = null) }
+        store.updateConfig {
+            it.copy(
+                cookies = "",
+                user = null,
+                member = null,
+                scanRoots = it.scanRoots.filter { r -> r.provider.equals("115", ignoreCase = true) }
+            )
+        }
     }
 
     fun playerHeaders(): Map<String, String> = buildMap {
@@ -271,7 +278,10 @@ class QuarkClient(private val store: AppStore) {
         prefer: String = "auto",
         forceRefresh: Boolean = false
     ): PlayStreamInfo {
-        val cacheKey = "$fid:$prefer"
+        val effectivePreferForKey = if (prefer.isBlank() || prefer.equals("auto", ignoreCase = true)) {
+            if (store.config.preferOriginalStream) "original" else "auto"
+        } else prefer
+        val cacheKey = "$fid:$effectivePreferForKey"
         synchronized(cacheLock) {
             val cached = streamCache[cacheKey]
             if (!forceRefresh && cached != null && cached.expiresAt > System.currentTimeMillis()) {
@@ -333,12 +343,16 @@ class QuarkClient(private val store: AppStore) {
         }
 
         val rank = mapOf(
-            "4k" to 7, "2k" to 6, "super" to 5, "high" to 4, "normal" to 3, "low" to 2, "original" to 1
+            "original" to 8, "raw" to 8, "4k" to 7, "2k" to 6, "super" to 5, "high" to 4, "normal" to 3, "low" to 2
         )
         variants.sortByDescending { rank[it.resolution.lowercase()] ?: 0 }
 
+        val effectivePrefer = if (prefer.isBlank() || prefer.equals("auto", ignoreCase = true)) {
+            if (store.config.preferOriginalStream) "original" else "auto"
+        } else prefer
+
         val picked = when {
-            prefer.isBlank() || prefer.equals("auto", ignoreCase = true) -> {
+            effectivePrefer.equals("auto", ignoreCase = true) -> {
                 variants.firstOrNull { it.resolution.equals("4k", true) }
                     ?: variants.firstOrNull { it.resolution.equals("2k", true) }
                     ?: variants.firstOrNull { it.resolution.equals("super", true) }
@@ -346,7 +360,7 @@ class QuarkClient(private val store: AppStore) {
                     ?: variants.first()
             }
             else -> {
-                variants.firstOrNull { it.resolution.equals(prefer, ignoreCase = true) } ?: variants.first()
+                variants.firstOrNull { it.resolution.equals(effectivePrefer, ignoreCase = true) } ?: variants.first()
             }
         }
 

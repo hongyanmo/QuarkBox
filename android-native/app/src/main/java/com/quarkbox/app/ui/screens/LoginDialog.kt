@@ -37,6 +37,8 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -68,6 +70,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.quarkbox.app.data.Netdisk115Client
+import com.quarkbox.app.data.Qr115SessionInfo
 import com.quarkbox.app.data.QrSessionInfo
 import com.quarkbox.app.data.QuarkClient
 import com.quarkbox.app.ui.components.QrCodeImage
@@ -78,18 +82,19 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * 3-Way Android Quark Login Dialog:
- *  - On Phone (COMPACT): defaults to In-App Web Login (no second device needed!)
- *  - On Tablet (MEDIUM/EXPANDED): defaults to QR Code Login (scan tablet with phone!)
- *  - Also supports Manual Cookie Paste on all devices.
+ * Dual-Cloud Android Login Dialog (Quark Cloud Drive + 115 Cloud Drive):
+ *  - Supports WebView Login, QR Code Login, and Cookie Paste for both clouds.
  */
 @Composable
 fun QuarkLoginDialog(
     quarkClient: QuarkClient,
+    netdisk115Client: Netdisk115Client,
+    initialProvider: String = "quark",
     adaptive: AdaptiveLayout,
     onDismiss: () -> Unit,
-    onLoginSuccess: () -> Unit
+    onLoginSuccess: (String) -> Unit
 ) {
+    var provider by remember(initialProvider) { mutableStateOf(if (initialProvider.equals("115", true)) "115" else "quark") }
     val defaultTab = if (adaptive.sizeClass == ScreenSizeClass.COMPACT) 0 else 1
     var selectedTab by remember { mutableIntStateOf(defaultTab) }
 
@@ -105,7 +110,7 @@ fun QuarkLoginDialog(
                 .padding(horizontal = if (adaptive.sizeClass == ScreenSizeClass.COMPACT) 12.dp else 32.dp, vertical = 20.dp)
                 .widthIn(max = 580.dp)
                 .fillMaxWidth()
-                .heightIn(max = 680.dp)
+                .heightIn(max = 700.dp)
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 // Header
@@ -113,11 +118,11 @@ fun QuarkLoginDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 20.dp, end = 12.dp, top = 14.dp, bottom = 8.dp)
+                        .padding(start = 20.dp, end = 12.dp, top = 14.dp, bottom = 6.dp)
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "连接夸克网盘",
+                            text = if (provider == "115") "连接 115 网盘" else "连接夸克网盘",
                             color = ObsidianColors.TextPrimary,
                             style = MaterialTheme.typography.titleLarge
                         )
@@ -130,6 +135,37 @@ fun QuarkLoginDialog(
                     IconButton(onClick = onDismiss) {
                         Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = ObsidianColors.TextSecondary)
                     }
+                }
+
+                // Dual-Cloud Provider Switcher
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 4.dp)
+                ) {
+                    FilterChip(
+                        selected = provider == "quark",
+                        onClick = { provider = "quark" },
+                        label = { Text("夸克网盘", fontWeight = FontWeight.Bold) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = ObsidianColors.AmberDim,
+                            selectedLabelColor = ObsidianColors.AmberBright,
+                            containerColor = ObsidianColors.Card,
+                            labelColor = ObsidianColors.TextSecondary
+                        )
+                    )
+                    FilterChip(
+                        selected = provider == "115",
+                        onClick = { provider = "115" },
+                        label = { Text("115 网盘", fontWeight = FontWeight.Bold) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = ObsidianColors.AmberDim,
+                            selectedLabelColor = ObsidianColors.AmberBright,
+                            containerColor = ObsidianColors.Card,
+                            labelColor = ObsidianColors.TextSecondary
+                        )
+                    )
                 }
 
                 TabRow(
@@ -163,10 +199,18 @@ fun QuarkLoginDialog(
                     )
                 }
 
-                when (selectedTab) {
-                    0 -> WebLoginTab(quarkClient = quarkClient, onLoginSuccess = onLoginSuccess)
-                    1 -> QrLoginTab(quarkClient = quarkClient, onLoginSuccess = onLoginSuccess)
-                    2 -> CookieLoginTab(quarkClient = quarkClient, onLoginSuccess = onLoginSuccess)
+                if (provider == "115") {
+                    when (selectedTab) {
+                        0 -> Web115LoginTab(netdisk115Client = netdisk115Client, onLoginSuccess = { onLoginSuccess("115") })
+                        1 -> Qr115LoginTab(netdisk115Client = netdisk115Client, onLoginSuccess = { onLoginSuccess("115") })
+                        2 -> Cookie115LoginTab(netdisk115Client = netdisk115Client, onLoginSuccess = { onLoginSuccess("115") })
+                    }
+                } else {
+                    when (selectedTab) {
+                        0 -> WebLoginTab(quarkClient = quarkClient, onLoginSuccess = { onLoginSuccess("quark") })
+                        1 -> QrLoginTab(quarkClient = quarkClient, onLoginSuccess = { onLoginSuccess("quark") })
+                        2 -> CookieLoginTab(quarkClient = quarkClient, onLoginSuccess = { onLoginSuccess("quark") })
+                    }
                 }
             }
         }
@@ -511,6 +555,316 @@ private fun CookieLoginTab(
                     )
                 } else {
                     Text("验证并登录", fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+/* ==================== 115 Cloud Drive Login Tabs ==================== */
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun Web115LoginTab(
+    netdisk115Client: Netdisk115Client,
+    onLoginSuccess: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var statusText by remember { mutableStateOf("在下方登录 115 账号后将自动获取凭据") }
+    var validating by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf("") }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    fun collect115Cookies(): String {
+        val cm = CookieManager.getInstance()
+        val urls = listOf("https://115.com/", "https://webapi.115.com/", "https://my.115.com/")
+        val merged = LinkedHashMap<String, String>()
+        for (u in urls) {
+            val raw = cm.getCookie(u).orEmpty()
+            for (part in raw.split(';')) {
+                val idx = part.indexOf('=')
+                if (idx <= 0) continue
+                val k = part.substring(0, idx).trim()
+                val v = part.substring(idx + 1).trim()
+                if (k.isNotEmpty() && v.isNotEmpty()) merged[k] = v
+            }
+        }
+        return merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
+
+    fun tryCaptureAndValidate(manual: Boolean = false) {
+        if (validating) return
+        val c = collect115Cookies()
+        if (!c.contains("UID=") || (!c.contains("CID=") && !c.contains("SEID="))) {
+            if (manual) errorMsg = "尚未检测到 115 登录凭据（UID/CID/SEID），请先完成登录"
+            return
+        }
+        validating = true
+        errorMsg = ""
+        statusText = "检测到 115 凭据，正在校验账号…"
+        scope.launch {
+            try {
+                netdisk115Client.setCookie(c, persist = true)
+                netdisk115Client.validateAndSave()
+                onLoginSuccess()
+            } catch (e: Exception) {
+                validating = false
+                errorMsg = e.message ?: "115 校验失败，请重试"
+                statusText = "在下方登录 115 账号后将自动获取凭据"
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1500L)
+            if (!validating) tryCaptureAndValidate(manual = false)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { webViewRef?.destroy() }
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(ObsidianColors.SurfaceElevated)
+                .padding(horizontal = 16.dp, vertical = 10.dp)
+        ) {
+            if (validating) {
+                CircularProgressIndicator(color = ObsidianColors.Amber, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(
+                text = errorMsg.ifBlank { statusText },
+                color = if (errorMsg.isNotBlank()) ObsidianColors.Error else ObsidianColors.TextSecondary,
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedButton(
+                onClick = { tryCaptureAndValidate(manual = true) },
+                enabled = !validating,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.6f))
+            ) {
+                Text("同步凭据", color = ObsidianColors.AmberBright, style = MaterialTheme.typography.labelMedium)
+            }
+        }
+
+        AndroidView(
+            modifier = Modifier.fillMaxWidth().height(430.dp),
+            factory = { ctx ->
+                CookieManager.getInstance().setAcceptCookie(true)
+                WebView(ctx).apply {
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.userAgentString = Netdisk115Client.UA_115_BROWSER
+                    settings.useWideViewPort = true
+                    settings.loadWithOverviewMode = true
+                    settings.setSupportZoom(true)
+                    settings.builtInZoomControls = true
+                    settings.displayZoomControls = false
+                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                    webChromeClient = WebChromeClient()
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                            val u = request?.url?.toString().orEmpty()
+                            return !(u.startsWith("http://") || u.startsWith("https://"))
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            super.onPageFinished(view, url)
+                            tryCaptureAndValidate(manual = false)
+                        }
+                    }
+                    loadUrl("https://115.com/")
+                    webViewRef = this
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun Qr115LoginTab(
+    netdisk115Client: Netdisk115Client,
+    onLoginSuccess: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var session by remember { mutableStateOf<Qr115SessionInfo?>(null) }
+    var status by remember { mutableStateOf("正在生成 115 登录二维码…") }
+    var isExpired by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(true) }
+    var refreshKey by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(refreshKey) {
+        loading = true
+        isExpired = false
+        status = "正在生成 115 登录二维码…"
+        session = null
+        try {
+            val info = netdisk115Client.startQrLogin()
+            session = info
+            loading = false
+            status = "请使用手机「115 App」扫一扫登录"
+            while (true) {
+                delay(2000L)
+                val poll = netdisk115Client.pollQrLogin(info)
+                status = poll.message
+                when (poll.status) {
+                    "success" -> {
+                        onLoginSuccess()
+                        return@LaunchedEffect
+                    }
+                    "expired", "failed" -> {
+                        isExpired = true
+                        return@LaunchedEffect
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            loading = false
+            isExpired = true
+            status = "115 二维码加载失败：${e.message}"
+        }
+    }
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(24.dp)
+    ) {
+        if (loading) {
+            Box(
+                modifier = Modifier.size(210.dp).clip(RoundedCornerShape(16.dp)).background(ObsidianColors.Card),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(color = ObsidianColors.Amber)
+            }
+        } else if (session != null) {
+            QrCodeImage(content = session!!.qrUrl, sizeDp = 220.dp)
+        }
+
+        Spacer(Modifier.height(16.dp))
+        Text(
+            text = status,
+            color = if (isExpired) ObsidianColors.Error else ObsidianColors.TextPrimary,
+            style = MaterialTheme.typography.bodyMedium
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "打开手机 115 App 右上角扫一扫，支持与夸克网盘同时共存",
+            color = ObsidianColors.TextMuted,
+            style = MaterialTheme.typography.labelMedium
+        )
+        Spacer(Modifier.height(18.dp))
+        OutlinedButton(
+            onClick = { scope.launch { refreshKey++ } },
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, ObsidianColors.Border)
+        ) {
+            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("刷新二维码", color = ObsidianColors.TextPrimary)
+        }
+    }
+}
+
+@Composable
+private fun Cookie115LoginTab(
+    netdisk115Client: Netdisk115Client,
+    onLoginSuccess: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+    var cookieText by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(20.dp)
+    ) {
+        Text(
+            text = "粘贴 115 网页版 Cookie（需包含 UID、CID、SEID 字段）",
+            color = ObsidianColors.TextSecondary,
+            style = MaterialTheme.typography.bodyMedium
+        )
+        Spacer(Modifier.height(12.dp))
+        OutlinedTextField(
+            value = cookieText,
+            onValueChange = { cookieText = it; error = "" },
+            placeholder = { Text("例如：UID=...; CID=...; SEID=...; KID=...", color = ObsidianColors.TextMuted) },
+            minLines = 4,
+            maxLines = 6,
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = ObsidianColors.Amber,
+                unfocusedBorderColor = ObsidianColors.Border,
+                focusedTextColor = ObsidianColors.TextPrimary,
+                unfocusedTextColor = ObsidianColors.TextPrimary
+            ),
+            modifier = Modifier.fillMaxWidth()
+        )
+        if (error.isNotBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Text(error, color = ObsidianColors.Error, style = MaterialTheme.typography.labelMedium)
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = {
+                    val clip = clipboard.getText()?.text.orEmpty().trim()
+                    if (clip.isNotBlank()) cookieText = clip
+                },
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, ObsidianColors.Border),
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(Icons.Rounded.ContentPaste, null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("粘贴剪贴板", color = ObsidianColors.TextPrimary)
+            }
+            Button(
+                enabled = !busy && cookieText.isNotBlank(),
+                onClick = {
+                    busy = true
+                    error = ""
+                    scope.launch {
+                        try {
+                            netdisk115Client.setCookie(cookieText.trim(), persist = true)
+                            netdisk115Client.validateAndSave()
+                            onLoginSuccess()
+                        } catch (e: Exception) {
+                            error = e.message ?: "115 Cookie 无效或已过期"
+                        } finally {
+                            busy = false
+                        }
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ObsidianColors.Amber,
+                    contentColor = ObsidianColors.OnAmber
+                ),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                if (busy) {
+                    CircularProgressIndicator(
+                        color = ObsidianColors.OnAmber,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(18.dp)
+                    )
+                } else {
+                    Text("验证并登录 115", fontWeight = FontWeight.Bold)
                 }
             }
         }

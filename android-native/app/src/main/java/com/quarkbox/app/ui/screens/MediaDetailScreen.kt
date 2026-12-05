@@ -166,7 +166,7 @@ fun MediaDetailScreen(
                 ) {
                     Icon(Icons.Rounded.AutoAwesome, null, tint = ObsidianColors.Amber, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("匹配海报", color = ObsidianColors.AmberBright, style = MaterialTheme.typography.labelLarge)
+                    Text("编辑 / 识别", color = ObsidianColors.AmberBright, style = MaterialTheme.typography.labelLarge)
                 }
             }
 
@@ -373,6 +373,8 @@ private fun DetailBadgesRow(item: MediaItem) {
                 )
             }
         }
+        if (item.provider.equals("115", ignoreCase = true)) MetaPill("115 网盘", accent = true)
+        if (item.manualLocked) MetaPill("已手动锁定")
         if (item.year != null) MetaPill(item.year.toString())
         if (item.bestQuality.label.isNotBlank()) MetaPill(item.bestQuality.label, accent = item.has4K)
         item.meta?.durations?.firstOrNull()?.let { MetaPill(it) }
@@ -625,6 +627,8 @@ private fun MetadataRematchDialog(
 ) {
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf(item.title) }
+    var yearText by remember { mutableStateOf(item.year?.toString().orEmpty()) }
+    var kind by remember { mutableStateOf(item.kind.ifBlank { "movie" }) }
     var searching by remember { mutableStateOf(false) }
     var applyingId by remember { mutableStateOf<String?>(null) }
     var results by remember { mutableStateOf<List<MetaSearchResult>>(emptyList()) }
@@ -651,24 +655,33 @@ private fun MetadataRematchDialog(
             border = BorderStroke(1.dp, ObsidianColors.Border),
             modifier = Modifier
                 .padding(16.dp)
-                .widthIn(max = 560.dp)
+                .widthIn(max = 580.dp)
                 .fillMaxWidth()
-                .heightIn(max = 640.dp)
+                .heightIn(max = 690.dp)
         ) {
             Column(modifier = Modifier.padding(18.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("匹配海报与元数据", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("编辑片名 / 手动识别", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.titleLarge)
+                        Text(
+                            text = "仅修改本机片库并永久锁定，绝不改动网盘原文件名（防和谐）",
+                            color = ObsidianColors.TextMuted,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
                     IconButton(onClick = onDismiss) {
                         Icon(Icons.Rounded.Close, "关闭", tint = ObsidianColors.TextSecondary)
                     }
                 }
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(10.dp))
+
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
                         value = query,
                         onValueChange = { query = it },
                         singleLine = true,
-                        placeholder = { Text("输入片名或英文原名…") },
+                        label = { Text("本地片名 / 搜索词") },
+                        placeholder = { Text("输入正确片名或英文原名…") },
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = ObsidianColors.Amber,
                             unfocusedBorderColor = ObsidianColors.Border,
@@ -677,27 +690,121 @@ private fun MetadataRematchDialog(
                         ),
                         modifier = Modifier.weight(1f)
                     )
+                    OutlinedTextField(
+                        value = yearText,
+                        onValueChange = { if (it.length <= 4) yearText = it.filter { ch -> ch.isDigit() } },
+                        singleLine = true,
+                        label = { Text("年份") },
+                        placeholder = { Text("可选") },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ObsidianColors.Amber,
+                            unfocusedBorderColor = ObsidianColors.Border,
+                            focusedTextColor = ObsidianColors.TextPrimary,
+                            unfocusedTextColor = ObsidianColors.TextPrimary
+                        ),
+                        modifier = Modifier.width(88.dp)
+                    )
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    FilterChip(
+                        selected = kind == "movie",
+                        onClick = { kind = "movie" },
+                        label = { Text("电影") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = ObsidianColors.AmberDim,
+                            selectedLabelColor = ObsidianColors.AmberBright,
+                            containerColor = ObsidianColors.Card,
+                            labelColor = ObsidianColors.TextSecondary
+                        )
+                    )
+                    FilterChip(
+                        selected = kind == "tv",
+                        onClick = { kind = "tv" },
+                        label = { Text("剧集") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = ObsidianColors.AmberDim,
+                            selectedLabelColor = ObsidianColors.AmberBright,
+                            containerColor = ObsidianColors.Card,
+                            labelColor = ObsidianColors.TextSecondary
+                        )
+                    )
+                    Spacer(Modifier.weight(1f))
+                    OutlinedButton(
+                        enabled = query.isNotBlank() && applyingId == null,
+                        onClick = {
+                            val newTitle = query.trim()
+                            val newYear = yearText.toIntOrNull()?.takeIf { it in 1900..2099 }
+                            val updated = item.copy(
+                                title = newTitle,
+                                year = newYear ?: item.year,
+                                kind = kind,
+                                category = if (kind == "tv") "tv" else "movie",
+                                manualLocked = true,
+                                updatedAt = System.currentTimeMillis()
+                            )
+                            onApplied(updated)
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.65f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text("仅保存片名", color = ObsidianColors.AmberBright, style = MaterialTheme.typography.labelLarge)
+                    }
                     Button(
                         onClick = { doSearch() },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = ObsidianColors.Amber,
                             contentColor = ObsidianColors.OnAmber
                         ),
-                        shape = RoundedCornerShape(10.dp)
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     ) {
-                        Icon(Icons.Rounded.Search, null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.Search, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("搜海报", fontWeight = FontWeight.Bold)
                     }
                 }
-                Spacer(Modifier.height(14.dp))
+
+                if (item.manualLocked) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(top = 4.dp)
+                    ) {
+                        Text(
+                            text = "当前已锁定手动识别结果，重新同步不会被覆盖",
+                            color = ObsidianColors.AmberBright,
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                onApplied(item.copy(manualLocked = false, updatedAt = System.currentTimeMillis()))
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, ObsidianColors.Border),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("解除锁定", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
                 when {
                     searching -> {
-                        Box(modifier = Modifier.fillMaxWidth().height(220.dp), contentAlignment = Alignment.Center) {
+                        Box(modifier = Modifier.fillMaxWidth().height(200.dp), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator(color = ObsidianColors.Amber)
                         }
                     }
                     results.isEmpty() -> {
-                        Box(modifier = Modifier.fillMaxWidth().height(180.dp), contentAlignment = Alignment.Center) {
-                            Text("未找到结果，试试精简片名或输入中文译名", color = ObsidianColors.TextMuted)
+                        Box(modifier = Modifier.fillMaxWidth().height(160.dp), contentAlignment = Alignment.Center) {
+                            Text("未找到海报结果，可精简片名重试，或点击「仅保存片名」直接锁定", color = ObsidianColors.TextMuted, style = MaterialTheme.typography.bodySmall)
                         }
                     }
                     else -> {
@@ -712,7 +819,9 @@ private fun MetadataRematchDialog(
                                         if (applyingId != null) return@Surface
                                         applyingId = r.id
                                         scope.launch {
-                                            val updated = metadataService.applySearchResult(item, r)
+                                            val base = item.copy(kind = kind, manualLocked = true)
+                                            val updated = metadataService.applySearchResult(base, r)
+                                                .copy(kind = kind, manualLocked = true)
                                             onApplied(updated)
                                         }
                                     },

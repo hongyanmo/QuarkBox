@@ -25,6 +25,7 @@ namespace QuarkBoxNative
     {
         private readonly AppStore _store;
         private readonly QuarkClient _quark;
+        private readonly Netdisk115Client _net115;
         private readonly MpvVideoHost _mpv;
         private readonly Action _onCloseRequested;
         private readonly Action _onToggleFullscreen;
@@ -132,11 +133,13 @@ namespace QuarkBoxNative
             MpvVideoHost mpv,
             Action onCloseRequested,
             Action onToggleFullscreen,
-            Func<bool> isFullscreen)
+            Func<bool> isFullscreen,
+            Netdisk115Client net115 = null)
         {
             Owner = owner;
             _store = store;
             _quark = quark;
+            _net115 = net115;
             _mpv = mpv;
             _onCloseRequested = onCloseRequested;
             _onToggleFullscreen = onToggleFullscreen;
@@ -1024,30 +1027,92 @@ namespace QuarkBoxNative
             ReloadCurrentAsync(false);
         }
 
+        private bool Is115Current()
+        {
+            return (_file != null && _file.Provider == "115") || (_item != null && _item.Provider == "115");
+        }
+
+        private void ApplyHeadersForCurrentVariant()
+        {
+            if (Is115Current() || (_currentVariant != null && !string.IsNullOrEmpty(_currentVariant.UserAgent)))
+            {
+                string ck = (_currentVariant != null && !string.IsNullOrEmpty(_currentVariant.Cookie))
+                    ? _currentVariant.Cookie : (_net115 != null ? _net115.Cookie : "");
+                string ua = (_currentVariant != null && !string.IsNullOrEmpty(_currentVariant.UserAgent))
+                    ? _currentVariant.UserAgent : Netdisk115Client.UA_115_BROWSER;
+                string rf = (_currentVariant != null && !string.IsNullOrEmpty(_currentVariant.Referer))
+                    ? _currentVariant.Referer : Netdisk115Client.REFERER_115;
+                _mpv.SetCookieHeaders(ck, rf, Netdisk115Client.ORIGIN_115, ua);
+            }
+            else
+            {
+                _mpv.SetCookieHeaders(_quark.Cookie);
+            }
+        }
+
+        private static bool IsChineseSubTrack(MpvTrackInfo t)
+        {
+            string s = ((t.Lang ?? "") + " " + (t.Title ?? "")).ToLowerInvariant();
+            return System.Text.RegularExpressions.Regex.IsMatch(s, @"(zh|chi|chs|cht|zho|cmn|\bsc\b|\btc\b|中文|简|繁|双语|中英|国语)");
+        }
+
+        private async Task EnsureBestEmbeddedSubtitleAsync(int gen)
+        {
+            for (int i = 0; i < 36; i++)
+            {
+                if (gen != _loadGeneration) return;
+                if (_mpv.GetDuration() > 0 && _mpv.GetInt64("video-params/w", 0) > 0) break;
+                await Task.Delay(250);
+            }
+            if (gen != _loadGeneration || !_subEnabled || !string.IsNullOrEmpty(_activeExternalSubPath)) return;
+
+            var embSubs = _mpv.GetTracks().FindAll(delegate(MpvTrackInfo t) { return t.Type == "sub" && !t.External; });
+            if (embSubs.Count == 0) return;
+
+            var sel = embSubs.Find(delegate(MpvTrackInfo t) { return t.Selected; });
+            var zhBest = embSubs.Find(IsChineseSubTrack);
+            var pick = zhBest ?? sel ?? embSubs[0];
+            if (pick != null)
+            {
+                _mpv.SetSubTrack(pick.Id);
+                _mpv.SetSubVisible(true);
+                _mpv.SetSubScale(_subScale);
+                _mpv.SetSubDelay(_subDelay);
+                UpdateSubBtnState();
+            }
+        }
+
         private async void ReloadCurrentAsync(bool forceRefresh)
         {
             int gen = ++_loadGeneration;
             _errorOverlay.Visibility = Visibility.Collapsed;
-            ShowLoading("正在获取高清视频流…");
+            ShowLoading(Is115Current() ? "正在从 115 获取高清视频流…" : "正在获取高清视频流…");
 
             try
             {
                 string prefRes = _store.GetPrefStr("quality", "auto");
-                _streamInfo = await _quark.GetTranscodeStreamAsync(_file.Fid, prefRes, forceRefresh);
-                if (gen != _loadGeneration) return;
-
-                if (_streamInfo == null || _streamInfo.Selected == null)
+                if (Is115Current() && _net115 != null)
                 {
-                    // Fallback to direct download stream if transcode unavailable
-                    string dlUrl = await _quark.GetDownloadUrlAsync(_file.Fid, forceRefresh);
+                    _streamInfo = await _net115.GetPlayStreamAsync(_file.Fid, prefRes, forceRefresh);
                     if (gen != _loadGeneration) return;
-                    var directVar = new VideoVariant { Resolution = "raw", Url = dlUrl };
-                    _streamInfo = new PlayStreamInfo
+                }
+                else
+                {
+                    _streamInfo = await _quark.GetTranscodeStreamAsync(_file.Fid, prefRes, forceRefresh);
+                    if (gen != _loadGeneration) return;
+
+                    if (_streamInfo == null || _streamInfo.Selected == null)
                     {
-                        Fid = _file.Fid,
-                        Selected = directVar,
-                        All = new List<VideoVariant> { directVar }
-                    };
+                        string dlUrl = await _quark.GetDownloadUrlAsync(_file.Fid, forceRefresh);
+                        if (gen != _loadGeneration) return;
+                        var directVar = new VideoVariant { Resolution = "raw", Url = dlUrl, Format = "direct" };
+                        _streamInfo = new PlayStreamInfo
+                        {
+                            Fid = _file.Fid,
+                            Selected = directVar,
+                            All = new List<VideoVariant> { directVar }
+                        };
+                    }
                 }
 
                 _currentVariant = _streamInfo.Selected;
@@ -1062,7 +1127,7 @@ namespace QuarkBoxNative
                     ShowToast("已从 " + FmtTime(startSec) + " 继续播放");
                 }
 
-                _mpv.SetCookieHeaders(_quark.Cookie);
+                ApplyHeadersForCurrentVariant();
                 _mpv.SetVolume(_volume);
                 _mpv.SetMute(_muted);
                 _mpv.SetSpeed(_speed);
@@ -1073,12 +1138,16 @@ namespace QuarkBoxNative
 
                 _mpv.LoadMedia(_currentVariant.Url, startSec);
 
-                // Auto-download & load best-matched Quark cloud subtitle for current episode/file!
+                // Auto-download & load best-matched cloud subtitle, OR auto-pick best embedded subtitle!
                 if (_cloudSubs.Count > 0)
                 {
                     var defSub = PickBestSubtitleForFile(_cloudSubs, _file);
                     if (defSub != null)
                         await AttachCloudSubtitleAsync(defSub, gen, true);
+                }
+                else
+                {
+                    await EnsureBestEmbeddedSubtitleAsync(gen);
                 }
             }
             catch (Exception ex)
@@ -1120,7 +1189,9 @@ namespace QuarkBoxNative
             if (sub == null) return;
             try
             {
-                string localPath = await _quark.DownloadSubtitleToLocalAsync(sub);
+                string localPath = (sub.Provider == "115" && _net115 != null)
+                    ? await _net115.DownloadSubtitleToLocalAsync(sub)
+                    : await _quark.DownloadSubtitleToLocalAsync(sub);
                 if (gen != _loadGeneration || string.IsNullOrEmpty(localPath)) return;
                 _activeExternalSubPath = localPath;
                 _activeCloudSubFid = sub.Fid;
@@ -1174,13 +1245,15 @@ namespace QuarkBoxNative
                 // Refresh URL if close to expiry
                 if (_streamInfo.ExpiresAt - JsonHelper.NowMs() < 60000)
                 {
-                    _streamInfo = await _quark.GetTranscodeStreamAsync(_file.Fid, target.Resolution, true);
+                    _streamInfo = (Is115Current() && _net115 != null)
+                        ? await _net115.GetPlayStreamAsync(_file.Fid, target.Resolution, true)
+                        : await _quark.GetTranscodeStreamAsync(_file.Fid, target.Resolution, true);
                     if (gen != _loadGeneration) return;
                     if (_streamInfo != null && _streamInfo.Selected != null)
                         _currentVariant = _streamInfo.Selected;
                 }
 
-                _mpv.SetCookieHeaders(_quark.Cookie);
+                ApplyHeadersForCurrentVariant();
                 _reattachSubPending = !string.IsNullOrEmpty(_activeExternalSubPath);
                 _mpv.LoadMedia(_currentVariant.Url, keepTime);
                 if (wasPaused) _mpv.SetPaused(true);
@@ -1206,13 +1279,18 @@ namespace QuarkBoxNative
                             _mpv.SetSubScale(_subScale);
                             _mpv.SetSubDelay(_subDelay);
                         }
-                        else if (!string.IsNullOrEmpty(keepEmbSubKey))
+                        else
                         {
                             var postSubs = _mpv.GetTracks().FindAll(delegate(MpvTrackInfo t) { return t.Type == "sub" && !t.External; });
-                            var matchSub = postSubs.Find(delegate(MpvTrackInfo t) { return (t.Lang + "|" + t.Title) == keepEmbSubKey; });
+                            var matchSub = !string.IsNullOrEmpty(keepEmbSubKey)
+                                ? postSubs.Find(delegate(MpvTrackInfo t) { return (t.Lang + "|" + t.Title) == keepEmbSubKey; })
+                                : null;
+                            if (matchSub == null && postSubs.Count > 0)
+                                matchSub = postSubs.Find(IsChineseSubTrack) ?? postSubs[0];
                             if (matchSub != null)
                             {
                                 _mpv.SetSubTrack(matchSub.Id);
+                                _mpv.SetSubVisible(true);
                                 _mpv.SetSubScale(_subScale);
                                 _mpv.SetSubDelay(_subDelay);
                             }
@@ -1533,7 +1611,9 @@ namespace QuarkBoxNative
             {
                 var localV = v;
                 bool isCur = _currentVariant != null && string.Equals(_currentVariant.Resolution, localV.Resolution, StringComparison.OrdinalIgnoreCase);
-                string dim = localV.Height > 0 ? (localV.Width + "×" + localV.Height) : "";
+                string dim = localV.Resolution == "raw"
+                    ? "含内嵌字幕/多音轨/杜比视界"
+                    : (localV.Height > 0 ? (localV.Width + "×" + localV.Height) : "");
                 AddPopupItem(localV.DisplayLabel, dim, isCur, delegate { SwitchResolution(localV); });
             }
         }
@@ -1580,6 +1660,24 @@ namespace QuarkBoxNative
 
             var mpvSubs = _mpv.GetTracks().FindAll(delegate(MpvTrackInfo t) { return t.Type == "sub"; });
             bool anyActive = _subEnabled && mpvSubs.Any(delegate(MpvTrackInfo t) { return t.Selected; });
+
+            // If playing cloud transcode stream with 0 embedded subtitles, offer 1-click switch to Original direct link!
+            if (_currentVariant != null && !string.Equals(_currentVariant.Resolution, "raw", StringComparison.OrdinalIgnoreCase) &&
+                mpvSubs.FindAll(delegate(MpvTrackInfo t) { return !t.External; }).Count == 0 && _streamInfo != null)
+            {
+                var rawVar = _streamInfo.All.Find(delegate(VideoVariant v) { return string.Equals(v.Resolution, "raw", StringComparison.OrdinalIgnoreCase); });
+                if (rawVar != null)
+                {
+                    var tipBtn = AddPopupItem("切换「原画直链」加载内嵌字幕", "转码流不含内封字幕", false, delegate
+                    {
+                        _subEnabled = true;
+                        _activeCloudSubFid = "";
+                        _activeExternalSubPath = "";
+                        SwitchResolution(rawVar);
+                    });
+                    tipBtn.Background = CinemaTheme.AccentSoftBrush;
+                }
+            }
 
             AddPopupItem("关闭字幕", "", !anyActive, delegate
             {

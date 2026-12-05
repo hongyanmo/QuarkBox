@@ -182,51 +182,17 @@ namespace QuarkBoxNative
                 }
 
                 long wid = _hwnd.ToInt64();
-                MpvApi.mpv_set_option(_mpv, MpvApi.Utf8Z("wid"), MpvApi.MPV_FORMAT_INT64, ref wid);
-                SetOpt("vo", "gpu");
-                SetOpt("hwdec", "auto-safe");
-                SetOpt("keep-open", "yes");
-                SetOpt("idle", "yes");
-                SetOpt("osc", "no");
-                SetOpt("osd-level", "0");
-                SetOpt("input-default-bindings", "no");
-                SetOpt("input-vo-keyboard", "no");
-                SetOpt("cursor-autohide", "no");
-                SetOpt("force-window", "no");
-
-                // Network & streaming optimization for 4K Quark CDN
-                SetOpt("user-agent", QuarkClient.WEB_UA);
-                SetOpt("referrer", "https://pan.quark.cn/");
-                SetOpt("cache", "yes");
-                SetOpt("demuxer-max-bytes", "128MiB");
-                SetOpt("demuxer-max-back-bytes", "32MiB");
-                SetOpt("network-timeout", "30");
-                SetOpt("tls-verify", "no");
-
-                // Native libass Chinese subtitle rendering
-                SetOpt("sub-auto", "no");
-                SetOpt("sub-visibility", "yes");
-                SetOpt("secondary-sid", "no");
-                SetOpt("sub-font", "Microsoft YaHei UI");
-                SetOpt("sub-font-size", "46");
-                SetOpt("sub-bold", "yes");
-                SetOpt("sub-border-size", "2.4");
-                SetOpt("sub-border-color", "#CC000000");
-                SetOpt("sub-shadow-offset", "1.4");
-                SetOpt("sub-shadow-color", "#88000000");
-                SetOpt("sub-margin-y", "48");
-                SetOpt("sub-codepage", "gb18030");
-                SetOpt("slang", "zh,chi,chs,sc,zho,en,eng");
-                SetOpt("alang", "zh,chi,cmn,en,eng");
-
-                int err = MpvApi.mpv_initialize(_mpv);
-                if (err < 0)
+                // Try gpu-next (libplacebo: Dolby Vision P5/P8/P7-RPU tone mapping & HDR) first,
+                // cleanly falling back to standard gpu if an older graphics driver rejects gpu-next.
+                bool initOk = ConfigureAndInitializeMpv(wid, true);
+                if (!initOk)
                 {
-                    string errStr = MpvApi.PtrToUtf8(MpvApi.mpv_error_string(err));
-                    InitError = "libmpv 启动失败：" + errStr;
-                    _store.Log(InitError);
-                    MpvApi.mpv_terminate_destroy(_mpv);
-                    _mpv = IntPtr.Zero;
+                    _mpv = MpvApi.mpv_create();
+                    if (_mpv != IntPtr.Zero)
+                        initOk = ConfigureAndInitializeMpv(wid, false);
+                }
+                if (!initOk)
+                {
                     return;
                 }
 
@@ -241,21 +207,80 @@ namespace QuarkBoxNative
             }
         }
 
+        private bool ConfigureAndInitializeMpv(long wid, bool tryGpuNext)
+        {
+            MpvApi.mpv_set_option(_mpv, MpvApi.Utf8Z("wid"), MpvApi.MPV_FORMAT_INT64, ref wid);
+            SetOpt("vo", tryGpuNext ? "gpu-next" : "gpu");
+            SetOpt("hwdec", "auto-safe");
+            SetOpt("tone-mapping", "auto");
+            SetOpt("hdr-compute-peak", "yes");
+            if (tryGpuNext) SetOpt("target-colorspace-hint", "yes");
+            SetOpt("keep-open", "yes");
+            SetOpt("idle", "yes");
+            SetOpt("osc", "no");
+            SetOpt("osd-level", "0");
+            SetOpt("input-default-bindings", "no");
+            SetOpt("input-vo-keyboard", "no");
+            SetOpt("cursor-autohide", "no");
+            SetOpt("force-window", "no");
+
+            // Network & streaming optimization for 4K Quark / 115 CDN
+            SetOpt("user-agent", QuarkClient.WEB_UA);
+            SetOpt("referrer", "https://pan.quark.cn/");
+            SetOpt("cache", "yes");
+            SetOpt("demuxer-max-bytes", "128MiB");
+            SetOpt("demuxer-max-back-bytes", "32MiB");
+            SetOpt("network-timeout", "30");
+            SetOpt("tls-verify", "no");
+
+            // Native libass + PGS embedded & external Chinese subtitle rendering
+            SetOpt("sub-auto", "no");
+            SetOpt("sub-visibility", "yes");
+            SetOpt("secondary-sid", "no");
+            SetOpt("embeddedfonts", "yes");
+            SetOpt("sub-fix-timing", "yes");
+            SetOpt("sub-ass-override", "no");
+            SetOpt("sub-font", "Microsoft YaHei UI");
+            SetOpt("sub-font-size", "46");
+            SetOpt("sub-bold", "yes");
+            SetOpt("sub-border-size", "2.4");
+            SetOpt("sub-border-color", "#CC000000");
+            SetOpt("sub-shadow-offset", "1.4");
+            SetOpt("sub-shadow-color", "#88000000");
+            SetOpt("sub-margin-y", "48");
+            SetOpt("sub-codepage", "gb18030");
+            SetOpt("slang", "zh,chi,chs,cht,sc,tc,zho,cmn,en,eng");
+            SetOpt("alang", "zh,chi,cmn,en,eng");
+
+            int err = MpvApi.mpv_initialize(_mpv);
+            if (err < 0)
+            {
+                string errStr = MpvApi.PtrToUtf8(MpvApi.mpv_error_string(err));
+                _store.Log("libmpv init (" + (tryGpuNext ? "gpu-next" : "gpu") + ") failed: " + errStr);
+                if (!tryGpuNext) InitError = "libmpv 启动失败：" + errStr;
+                MpvApi.mpv_terminate_destroy(_mpv);
+                _mpv = IntPtr.Zero;
+                return false;
+            }
+            return true;
+        }
+
         private void SetOpt(string name, string val)
         {
             if (_mpv == IntPtr.Zero) return;
             MpvApi.mpv_set_option_string(_mpv, MpvApi.Utf8Z(name), MpvApi.Utf8Z(val));
         }
 
-        public void SetCookieHeaders(string cookie)
+        public void SetCookieHeaders(string cookie, string referer = "https://pan.quark.cn/", string origin = "https://pan.quark.cn", string userAgent = null)
         {
             if (!IsReady) return;
             MpvApi.Command(_mpv, false, "change-list", "http-header-fields", "clr", "");
             if (!string.IsNullOrEmpty(cookie))
                 MpvApi.Command(_mpv, false, "change-list", "http-header-fields", "append", "Cookie: " + cookie);
-            MpvApi.Command(_mpv, false, "change-list", "http-header-fields", "append", "Origin: https://pan.quark.cn");
-            MpvApi.mpv_set_property_string(_mpv, MpvApi.Utf8Z("referrer"), MpvApi.Utf8Z("https://pan.quark.cn/"));
-            MpvApi.mpv_set_property_string(_mpv, MpvApi.Utf8Z("user-agent"), MpvApi.Utf8Z(QuarkClient.WEB_UA));
+            if (!string.IsNullOrEmpty(origin))
+                MpvApi.Command(_mpv, false, "change-list", "http-header-fields", "append", "Origin: " + origin);
+            MpvApi.mpv_set_property_string(_mpv, MpvApi.Utf8Z("referrer"), MpvApi.Utf8Z(referer ?? ""));
+            MpvApi.mpv_set_property_string(_mpv, MpvApi.Utf8Z("user-agent"), MpvApi.Utf8Z(string.IsNullOrEmpty(userAgent) ? QuarkClient.WEB_UA : userAgent));
         }
 
         public void LoadMedia(string url, double startSeconds = 0)

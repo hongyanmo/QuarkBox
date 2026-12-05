@@ -23,15 +23,21 @@ public struct ContinueWatchingEntry: Identifiable {
 public final class AppState: ObservableObject {
     public let store: AppStore
     public let quark: QuarkClient
+    public let net115: Netdisk115Client
     public let metaService: MetadataService
     public let scanner: LibraryScanner
 
     @Published public var isLoggedIn: Bool = false
+    @Published public var quarkLoggedIn: Bool = false
+    @Published public var net115LoggedIn: Bool = false
     @Published public var checkingAuth: Bool = true
     @Published public var user: QuarkUser?
     @Published public var member: QuarkMember?
+    @Published public var user115: QuarkUser?
+    @Published public var member115: QuarkMember?
     @Published public var scanRoots: [ScanRoot] = []
     @Published public var autoMatch: Bool = true
+    @Published public var preferOriginalStream: Bool = false
 
     @Published public var items: [MediaItem] = []
     @Published public var progressMap: [String: ItemProgress] = [:]
@@ -44,7 +50,10 @@ public final class AppState: ObservableObject {
     @Published public var toastMessage: String = ""
     @Published public var showSearch: Bool = false
     @Published public var showFolderPicker: Bool = false
+    @Published public var folderPickerProvider: String = "quark"
     @Published public var showCookieSheet: Bool = false
+    @Published public var cookieSheetProvider: String = "quark"
+    @Published public var show115QrSheet: Bool = false
     @Published public var rematchTarget: MediaItem?
     @Published public var checkingUpdate: Bool = false
     @Published public var availableUpdate: AppUpdateInfo?
@@ -55,57 +64,91 @@ public final class AppState: ObservableObject {
     public init() {
         let s = AppStore()
         let q = QuarkClient(store: s)
+        let n115 = Netdisk115Client(store: s)
         let m = MetadataService(store: s)
-        let sc = LibraryScanner(store: s, quark: q, meta: m)
+        let sc = LibraryScanner(store: s, quark: q, net115: n115, meta: m)
         self.store = s
         self.quark = q
+        self.net115 = n115
         self.metaService = m
         self.scanner = sc
 
         self.user = s.config.user
         self.member = s.config.member
+        self.user115 = s.config.user115
+        self.member115 = s.config.member115
         self.scanRoots = s.config.scanRoots
         self.autoMatch = s.config.autoMatch
+        self.preferOriginalStream = s.config.preferOriginalStream
         self.items = s.library
         self.progressMap = s.progress
-        self.isLoggedIn = q.hasCookie
+        self.quarkLoggedIn = q.hasCookie
+        self.net115LoggedIn = n115.hasAuth
+        self.isLoggedIn = q.hasCookie || n115.hasAuth
     }
 
     public func bootstrap() async {
         checkingAuth = true
         if quark.hasCookie {
-            isLoggedIn = true
+            quarkLoggedIn = true
             do {
                 let (u, m) = try await quark.validateAndSave()
                 user = u
                 member = m
             } catch QuarkError.authExpired(let msg) {
-                isLoggedIn = false
+                quarkLoggedIn = false
                 showToast(msg)
             } catch {
                 // Keep cached session when offline
             }
         } else {
-            isLoggedIn = false
+            quarkLoggedIn = false
         }
+
+        if net115.hasAuth {
+            net115LoggedIn = true
+            do {
+                let (u115, m115) = try await net115.validateAndSave()
+                user115 = u115
+                member115 = m115
+            } catch Netdisk115Error.authExpired(let msg) {
+                net115LoggedIn = false
+                showToast(msg)
+            } catch {
+                // Keep cached session when offline
+            }
+        } else {
+            net115LoggedIn = false
+        }
+
+        isLoggedIn = quarkLoggedIn || net115LoggedIn
         checkingAuth = false
         if isLoggedIn && autoMatch && !items.isEmpty {
-            let hasMissing = items.contains { $0.meta == nil || store.resolveLocalCoverPath(for: $0) == nil }
+            let hasMissing = items.contains { !$0.manualLocked && ($0.meta == nil || store.resolveLocalCoverPath(for: $0) == nil) }
             if hasMissing {
                 enrichUnmatched()
             }
         }
     }
 
-    public func onLoginSuccess() {
+    public func onLoginSuccess(provider: String = "quark") {
         user = store.config.user
         member = store.config.member
+        user115 = store.config.user115
+        member115 = store.config.member115
         scanRoots = store.config.scanRoots
-        isLoggedIn = true
+        quarkLoggedIn = quark.hasCookie
+        net115LoggedIn = net115.hasAuth
+        isLoggedIn = quarkLoggedIn || net115LoggedIn
         activeTab = .home
-        showToast("欢迎回来，\(user?.nickname ?? "夸克用户")")
+        if provider == "115" {
+            showToast("115 网盘已连接，欢迎 \(user115?.nickname ?? "115 用户")")
+        } else {
+            showToast("欢迎回来，\(user?.nickname ?? "夸克用户")")
+        }
         if items.isEmpty {
             if scanRoots.isEmpty {
+                folderPickerProvider = provider
                 showFolderPicker = true
             } else {
                 startScan()
@@ -113,19 +156,37 @@ public final class AppState: ObservableObject {
         }
     }
 
-    public func loginWithCookie(_ rawCookie: String) async throws {
+    public func loginWithCookie(_ rawCookie: String, provider: String = "quark") async throws {
         let trimmed = rawCookie.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw QuarkError.apiError("Cookie 不能为空") }
-        quark.setCookie(trimmed, persist: true)
-        do {
-            let (u, m) = try await quark.validateAndSave()
-            user = u
-            member = m
-            showCookieSheet = false
-            onLoginSuccess()
-        } catch {
-            quark.clearAuth()
-            throw error
+        if provider == "115" {
+            net115.setCookie(trimmed, persist: true)
+            do {
+                let (u, m) = try await net115.validateAndSave()
+                user115 = u
+                member115 = m
+                net115LoggedIn = true
+                isLoggedIn = true
+                showCookieSheet = false
+                onLoginSuccess(provider: "115")
+            } catch {
+                net115.clearAuth()
+                throw error
+            }
+        } else {
+            quark.setCookie(trimmed, persist: true)
+            do {
+                let (u, m) = try await quark.validateAndSave()
+                user = u
+                member = m
+                quarkLoggedIn = true
+                isLoggedIn = true
+                showCookieSheet = false
+                onLoginSuccess(provider: "quark")
+            } catch {
+                quark.clearAuth()
+                throw error
+            }
         }
     }
 
@@ -136,8 +197,23 @@ public final class AppState: ObservableObject {
         quark.clearAuth()
         user = nil
         member = nil
-        isLoggedIn = false
+        scanRoots = store.config.scanRoots
+        quarkLoggedIn = false
+        isLoggedIn = quarkLoggedIn || net115LoggedIn
         showToast("已退出当前夸克账号")
+    }
+
+    public func logout115() {
+        cancelScan()
+        playingSession = nil
+        selectedItem = nil
+        net115.clearAuth()
+        user115 = nil
+        member115 = nil
+        scanRoots = store.config.scanRoots
+        net115LoggedIn = false
+        isLoggedIn = quarkLoggedIn || net115LoggedIn
+        showToast("已断开 115 网盘")
     }
 
     public func showToast(_ msg: String) {
@@ -233,8 +309,14 @@ public final class AppState: ObservableObject {
         store.saveConfig()
     }
 
+    public func setPreferOriginalStream(_ enabled: Bool) {
+        preferOriginalStream = enabled
+        store.config.preferOriginalStream = enabled
+        store.saveConfig()
+    }
+
     public func addScanRoot(_ root: ScanRoot) {
-        if !scanRoots.contains(where: { $0.fid == root.fid }) {
+        if !scanRoots.contains(where: { $0.provider == root.provider && $0.fid == root.fid }) {
             scanRoots.append(root)
             store.config.scanRoots = scanRoots
             store.saveConfig()
@@ -242,8 +324,8 @@ public final class AppState: ObservableObject {
         }
     }
 
-    public func removeScanRoot(fid: String) {
-        scanRoots.removeAll { $0.fid == fid }
+    public func removeScanRoot(id: String) {
+        scanRoots.removeAll { $0.id == id }
         store.config.scanRoots = scanRoots
         store.saveConfig()
     }
@@ -256,15 +338,44 @@ public final class AppState: ObservableObject {
         showToast("已清空本地片库缓存")
     }
 
-    public func applyRematch(itemId: String, result: MetaSearchResult) async {
+    public func applyManualTitleLock(itemId: String, title: String, year: Int?, kind: String) {
         guard let idx = items.firstIndex(where: { $0.id == itemId }) else { return }
         var target = items[idx]
-        await metaService.applySearchResult(result, to: &target)
+        target.title = title
+        if let y = year { target.year = y }
+        target.kind = kind
+        target.category = (kind == "tv") ? "tv" : "movie"
+        target.manualLocked = true
+        target.updatedAt = JsonHelper.nowMs()
         items[idx] = target
         store.library = items
         store.saveLibrary()
         refreshSelectedItem()
-        showToast("已更新为《\(target.displayTitle)》")
+        showToast("已保存本地片名《\(target.displayTitle)》并永久锁定")
+    }
+
+    public func unlockManualItem(itemId: String) {
+        guard let idx = items.firstIndex(where: { $0.id == itemId }) else { return }
+        items[idx].manualLocked = false
+        items[idx].updatedAt = JsonHelper.nowMs()
+        store.library = items
+        store.saveLibrary()
+        refreshSelectedItem()
+        showToast("已解除手动锁定")
+    }
+
+    public func applyRematch(itemId: String, result: MetaSearchResult, kindOverride: String? = nil) async {
+        guard let idx = items.firstIndex(where: { $0.id == itemId }) else { return }
+        var target = items[idx]
+        if let k = kindOverride, !k.isEmpty { target.kind = k }
+        await metaService.applySearchResult(result, to: &target)
+        if let k = kindOverride, !k.isEmpty { target.kind = k }
+        target.manualLocked = true
+        items[idx] = target
+        store.library = items
+        store.saveLibrary()
+        refreshSelectedItem()
+        showToast("已更新并锁定为《\(target.displayTitle)》")
     }
 
     public func refreshItemMeta(_ item: MediaItem) async {

@@ -12,9 +12,15 @@ namespace QuarkBoxNative
     public class LoginView : Grid
     {
         private readonly QuarkClient _quark;
+        private readonly Netdisk115Client _net115;
         private readonly Action _onLoginSuccess;
-        private readonly Action _onCookieClick;
+        private readonly Action<string> _onCookieClick;
 
+        private string _provider = "quark"; // "quark" | "115"
+        private readonly Button _tabQuark;
+        private readonly Button _tab115;
+        private readonly TextBlock _cardTitle;
+        private readonly TextBlock _cardSub;
         private readonly Image _qrImage;
         private readonly Border _qrOverlay;
         private readonly TextBlock _qrOverlayText;
@@ -27,13 +33,15 @@ namespace QuarkBoxNative
         private readonly DispatcherTimer _pollTimer;
         private readonly DispatcherTimer _secTimer;
         private QrSessionInfo _session;
+        private Qr115SessionInfo _session115;
         private int _remainSec;
         private bool _polling;
         private bool _disposed;
 
-        public LoginView(QuarkClient quark, string initialError, Action onLoginSuccess, Action onCookieClick)
+        public LoginView(QuarkClient quark, string initialError, Action onLoginSuccess, Action<string> onCookieClick, Netdisk115Client net115 = null)
         {
             _quark = quark;
+            _net115 = net115;
             _onLoginSuccess = onLoginSuccess;
             _onCookieClick = onCookieClick;
 
@@ -96,13 +104,13 @@ namespace QuarkBoxNative
                 Foreground = CinemaTheme.TextBrush,
                 Margin = new Thickness(0, 0, 0, 16)
             };
-            h1.Inlines.Add(new System.Windows.Documents.Run("连接夸克网盘，\n开启你的"));
+            h1.Inlines.Add(new System.Windows.Documents.Run("连接夸克 / 115 网盘，\n开启你的"));
             h1.Inlines.Add(new System.Windows.Documents.Run("私人影院") { Foreground = CinemaTheme.AccentBrush });
             left.Children.Add(h1);
 
             left.Children.Add(new TextBlock
             {
-                Text = "Windows 原生桌面影院客户端。无需浏览器与网盘客户端，扫码登录一次，即可自动整理电影剧集、匹配精美海报墙并流畅播放 4K 片源。",
+                Text = "Windows 原生桌面影院客户端。同时支持夸克网盘与 115 网盘直连，扫码登录一次，即可自动整理电影剧集、匹配精美海报墙并硬解播放 4K 原画与内嵌字幕。",
                 FontSize = 14.5,
                 LineHeight = 24,
                 Foreground = CinemaTheme.MutedBrush,
@@ -142,7 +150,43 @@ namespace QuarkBoxNative
             };
             var cardStack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
 
-            cardStack.Children.Add(new TextBlock
+            // Provider tabs: 夸克网盘 | 115 网盘
+            var tabWrap = new Border
+            {
+                CornerRadius = new CornerRadius(999),
+                Background = new SolidColorBrush(Color.FromArgb(20, 255, 255, 255)),
+                BorderBrush = CinemaTheme.LineBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(3),
+                Margin = new Thickness(0, 0, 0, 16),
+                HorizontalAlignment = HorizontalAlignment.Center
+            };
+            var tabRow = new StackPanel { Orientation = Orientation.Horizontal };
+            _tabQuark = new Button
+            {
+                Content = new TextBlock { Text = "夸克网盘", FontSize = 12.5, FontWeight = FontWeights.Bold },
+                Height = 30,
+                Padding = new Thickness(16, 0, 16, 0),
+                BorderThickness = new Thickness(0),
+                Cursor = System.Windows.Input.Cursors.Hand,
+                Template = CinemaTheme.RoundedButtonTemplate(15)
+            };
+            _tab115 = new Button
+            {
+                Content = new TextBlock { Text = "115 网盘", FontSize = 12.5, FontWeight = FontWeights.Bold },
+                Height = 30,
+                Padding = new Thickness(16, 0, 16, 0),
+                Margin = new Thickness(4, 0, 0, 0),
+                BorderThickness = new Thickness(0),
+                Cursor = System.Windows.Input.Cursors.Hand,
+                Template = CinemaTheme.RoundedButtonTemplate(15)
+            };
+            tabRow.Children.Add(_tabQuark);
+            if (_net115 != null) tabRow.Children.Add(_tab115);
+            tabWrap.Child = tabRow;
+            cardStack.Children.Add(tabWrap);
+
+            _cardTitle = new TextBlock
             {
                 Text = "夸克扫码登录",
                 FontSize = 20,
@@ -150,15 +194,22 @@ namespace QuarkBoxNative
                 Foreground = CinemaTheme.TextBrush,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Margin = new Thickness(0, 0, 0, 6)
-            });
-            cardStack.Children.Add(new TextBlock
+            };
+            cardStack.Children.Add(_cardTitle);
+
+            _cardSub = new TextBlock
             {
                 Text = "打开手机夸克 App，点击「扫一扫」确认登录",
                 FontSize = 12.5,
                 Foreground = CinemaTheme.MutedBrush,
                 HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 0, 0, 22)
-            });
+                Margin = new Thickness(0, 0, 0, 20)
+            };
+            cardStack.Children.Add(_cardSub);
+
+            _tabQuark.Click += delegate { SwitchProvider("quark"); };
+            _tab115.Click += delegate { SwitchProvider("115"); };
+            UpdateProviderTabUi();
 
             var qrFrame = new Border
             {
@@ -246,7 +297,7 @@ namespace QuarkBoxNative
             };
             cookieLink.MouseEnter += delegate { ((TextBlock)cookieLink.Content).Foreground = CinemaTheme.AccentBrush; };
             cookieLink.MouseLeave += delegate { ((TextBlock)cookieLink.Content).Foreground = CinemaTheme.MutedBrush; };
-            cookieLink.Click += delegate { if (_onCookieClick != null) _onCookieClick(); };
+            cookieLink.Click += delegate { if (_onCookieClick != null) _onCookieClick(_provider); };
             cardStack.Children.Add(cookieLink);
 
             card.Child = cardStack;
@@ -322,24 +373,58 @@ namespace QuarkBoxNative
             _secTimer.Stop();
         }
 
+        private void SwitchProvider(string prov)
+        {
+            if (_provider == prov) return;
+            _provider = prov;
+            _session = null;
+            _session115 = null;
+            UpdateProviderTabUi();
+            LoadQrAsync();
+        }
+
+        private void UpdateProviderTabUi()
+        {
+            bool is115 = _provider == "115";
+            _tabQuark.Background = !is115 ? CinemaTheme.AccentBrush : Brushes.Transparent;
+            ((TextBlock)_tabQuark.Content).Foreground = !is115 ? CinemaTheme.DarkTextBrush : CinemaTheme.MutedBrush;
+            _tab115.Background = is115 ? CinemaTheme.AccentBrush : Brushes.Transparent;
+            ((TextBlock)_tab115.Content).Foreground = is115 ? CinemaTheme.DarkTextBrush : CinemaTheme.MutedBrush;
+            _cardTitle.Text = is115 ? "115 网盘扫码登录" : "夸克扫码登录";
+            _cardSub.Text = is115 ? "打开手机 115 App，扫一扫确认登录" : "打开手机夸克 App，点击「扫一扫」确认登录";
+        }
+
         private async void LoadQrAsync()
         {
+            string targetProv = _provider;
             _pollTimer.Stop();
             _secTimer.Stop();
             _qrOverlay.Visibility = Visibility.Visible;
             _qrOverlayText.Text = "正在获取二维码…";
             _qrRefreshBtn.Visibility = Visibility.Collapsed;
-            _statusText.Text = "正在连接夸克…";
+            _statusText.Text = targetProv == "115" ? "正在连接 115 网盘…" : "正在连接夸克…";
             _countdownText.Text = "";
 
             try
             {
-                var sess = await _quark.StartQrLoginAsync();
-                if (_disposed) return;
-                _session = sess;
-                _qrImage.Source = QrCodeEncoder.RenderToBitmap(sess.QrUrl, 6, 2);
-                _qrOverlay.Visibility = Visibility.Collapsed;
-                _remainSec = Math.Max(30, (int)((sess.ExpiresAt - JsonHelper.NowMs()) / 1000));
+                if (targetProv == "115" && _net115 != null)
+                {
+                    var sess115 = await _net115.StartQrLoginAsync();
+                    if (_disposed || _provider != "115") return;
+                    _session115 = sess115;
+                    _qrImage.Source = QrCodeEncoder.RenderToBitmap(sess115.QrUrl, 6, 2);
+                    _qrOverlay.Visibility = Visibility.Collapsed;
+                    _remainSec = Math.Max(30, (int)((sess115.ExpiresAt - JsonHelper.NowMs()) / 1000));
+                }
+                else
+                {
+                    var sess = await _quark.StartQrLoginAsync();
+                    if (_disposed || _provider != "quark") return;
+                    _session = sess;
+                    _qrImage.Source = QrCodeEncoder.RenderToBitmap(sess.QrUrl, 6, 2);
+                    _qrOverlay.Visibility = Visibility.Collapsed;
+                    _remainSec = Math.Max(30, (int)((sess.ExpiresAt - JsonHelper.NowMs()) / 1000));
+                }
                 _statusDot.Fill = CinemaTheme.AccentBrush;
                 _statusText.Text = "等待扫码确认";
                 UpdateCountdown();
@@ -348,7 +433,7 @@ namespace QuarkBoxNative
             }
             catch (Exception ex)
             {
-                if (_disposed) return;
+                if (_disposed || _provider != targetProv) return;
                 ShowExpired("获取二维码失败：" + ex.Message);
             }
         }
@@ -370,12 +455,17 @@ namespace QuarkBoxNative
 
         private async void OnPollTick(object sender, EventArgs e)
         {
-            if (_polling || _session == null || _disposed) return;
+            if (_polling || _disposed) return;
+            if (_provider == "115" && _session115 == null) return;
+            if (_provider != "115" && _session == null) return;
+            string activeProv = _provider;
             _polling = true;
             try
             {
-                var res = await _quark.PollQrLoginAsync(_session.Token);
-                if (_disposed) return;
+                var res = (activeProv == "115" && _net115 != null)
+                    ? await _net115.PollQrLoginAsync(_session115)
+                    : await _quark.PollQrLoginAsync(_session.Token);
+                if (_disposed || _provider != activeProv) return;
                 if (res.Status == "success")
                 {
                     _pollTimer.Stop();

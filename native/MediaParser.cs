@@ -343,6 +343,7 @@ namespace QuarkBoxNative
                     {
                         Id = (isTv ? "t_" : "m_") + AppStore.Sha1Short(key, 14),
                         Key = key,
+                        Provider = string.IsNullOrEmpty(vf.Provider) ? "quark" : vf.Provider,
                         Kind = kind,
                         Category = category,
                         Title = primaryTitle,
@@ -362,7 +363,9 @@ namespace QuarkBoxNative
 
                 item.Files.Add(new MediaFile
                 {
+                    Provider = string.IsNullOrEmpty(vf.Provider) ? "quark" : vf.Provider,
                     Fid = vf.Fid,
+                    PickCode = vf.PickCode ?? "",
                     Name = vf.Name,
                     Path = vf.Path,
                     Size = vf.Size,
@@ -910,7 +913,9 @@ namespace QuarkBoxNative
                     var s = cands[i].Item1;
                     item.Subtitles.Add(new SubtitleTrack
                     {
+                        Provider = string.IsNullOrEmpty(s.Provider) ? "quark" : s.Provider,
                         Fid = s.Fid,
+                        PickCode = s.PickCode ?? "",
                         Name = s.Name,
                         Ext = Path.GetExtension(s.Name ?? "").TrimStart('.').ToLowerInvariant(),
                         IsDefault = i == 0

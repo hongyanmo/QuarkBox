@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
@@ -30,6 +31,7 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -108,8 +110,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -149,6 +153,9 @@ import com.quarkbox.app.ui.theme.ObsidianColors
 import com.quarkbox.app.ui.theme.QuarkBoxTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -180,6 +187,8 @@ class PlayerActivity : ComponentActivity() {
         private const val EXTRA_ITEM_ID = "item_id"
         private const val EXTRA_FID = "fid"
         private const val EXTRA_DIRECT_TITLE = "direct_title"
+        private const val EXTRA_PROVIDER = "provider"
+        private const val EXTRA_PICK_CODE = "pick_code"
 
         fun createIntent(context: Context, itemId: String, fid: String): Intent =
             Intent(context, PlayerActivity::class.java).apply {
@@ -187,10 +196,18 @@ class PlayerActivity : ComponentActivity() {
                 putExtra(EXTRA_FID, fid)
             }
 
-        fun createDirectIntent(context: Context, fid: String, title: String): Intent =
+        fun createDirectIntent(
+            context: Context,
+            fid: String,
+            title: String,
+            provider: String = "quark",
+            pickCode: String = ""
+        ): Intent =
             Intent(context, PlayerActivity::class.java).apply {
                 putExtra(EXTRA_FID, fid)
                 putExtra(EXTRA_DIRECT_TITLE, title)
+                putExtra(EXTRA_PROVIDER, provider)
+                putExtra(EXTRA_PICK_CODE, pickCode)
             }
     }
 
@@ -211,6 +228,8 @@ class PlayerActivity : ComponentActivity() {
         val itemId = intent.getStringExtra(EXTRA_ITEM_ID).orEmpty()
         val initialFid = intent.getStringExtra(EXTRA_FID).orEmpty()
         val directTitle = intent.getStringExtra(EXTRA_DIRECT_TITLE).orEmpty()
+        val directProvider = intent.getStringExtra(EXTRA_PROVIDER).orEmpty().ifBlank { "quark" }
+        val directPickCode = intent.getStringExtra(EXTRA_PICK_CODE).orEmpty()
 
         val mediaItem = if (itemId.isNotBlank()) app.store.findMediaItem(itemId) else null
 
@@ -221,6 +240,8 @@ class PlayerActivity : ComponentActivity() {
                     mediaItem = mediaItem,
                     initialFid = initialFid,
                     directTitle = directTitle,
+                    directProvider = directProvider,
+                    directPickCode = directPickCode,
                     isInPip = isInPipState.value,
                     onBindPlayer = { player, saver ->
                         activePlayerRef = player
@@ -305,6 +326,8 @@ private fun CinemaPlayerRoot(
     mediaItem: MediaItem?,
     initialFid: String,
     directTitle: String,
+    directProvider: String,
+    directPickCode: String,
     isInPip: Boolean,
     onBindPlayer: (ExoPlayer, () -> Unit) -> Unit,
     onEnterPip: () -> Unit,
@@ -314,6 +337,7 @@ private fun CinemaPlayerRoot(
     val app = QuarkBoxApp.instance
     val store = app.store
     val quark = app.quarkClient
+    val net115 = app.netdisk115Client
     val scope = rememberCoroutineScope()
     val config = LocalConfiguration.current
     val isTablet = config.smallestScreenWidthDp >= 600
@@ -326,9 +350,13 @@ private fun CinemaPlayerRoot(
     }
     val currentFile: MediaFile? = files.getOrNull(currentFileIndex)
     val currentFid = currentFile?.fid ?: initialFid
-    val displayTitle = remember(mediaItem, currentFile, currentFileIndex, directTitle) {
+    val currentProvider = (currentFile?.provider?.ifBlank { mediaItem?.provider.orEmpty() } ?: mediaItem?.provider.orEmpty())
+        .ifBlank { directProvider }.ifBlank { "quark" }
+    val currentPickCode = (currentFile?.pickCode ?: "").ifBlank { directPickCode }
+    val is115 = currentProvider.equals("115", ignoreCase = true)
+    val displayTitle = remember(mediaItem, currentFile, currentFileIndex, directTitle, is115) {
         when {
-            mediaItem == null -> directTitle.ifBlank { "夸克视频" }
+            mediaItem == null -> directTitle.ifBlank { if (is115) "115 视频" else "夸克视频" }
             mediaItem.isTv && currentFile != null -> "${mediaItem.title} · ${currentFile.displayEpisodeLabel(currentFileIndex)}"
             else -> mediaItem.title
         }
@@ -364,9 +392,10 @@ private fun CinemaPlayerRoot(
     val triedFallbackUrls = remember { HashSet<String>() }
     var refreshedOnError by remember { mutableStateOf(false) }
 
-    // Subtitles state (External Cloud + Local SAF + Embedded MKV/MP4)
+    // Subtitles state (External Cloud + Local SAF + Embedded MKV/MP4 Text & PGS/VobSub Bitmap)
     var externalCues by remember { mutableStateOf<List<SubtitleCue>>(emptyList()) }
     var embeddedCaptionText by remember { mutableStateOf("") }
+    var embeddedCaptionBitmaps by remember { mutableStateOf<List<Bitmap>>(emptyList()) }
     var activeSubId by remember { mutableStateOf("auto") } // "auto" | "off" | "cloud:<fid>" | "local:<name>" | "emb_<g>_<t>"
     var preferredEmbeddedSubLabel by remember { mutableStateOf("") }
     var preferredAudioLabel by remember { mutableStateOf("") }
@@ -385,10 +414,45 @@ private fun CinemaPlayerRoot(
     var gestureText by remember { mutableStateOf("") }
     var gesturePercent by remember { mutableFloatStateOf(0f) }
 
-    // Build ExoPlayer with OkHttpDataSource injecting Quark Cookie/Referer/Origin/UA
+    // Dynamic HTTP header holder so ExoPlayer seamlessly injects exact Quark or 115Browser headers per stream
+    val activeStreamHeaders = remember { AtomicReference<Map<String, String>>(quark.playerHeaders()) }
+
+    fun applyHeadersForVariant(variant: VideoVariant?, provider: String) {
+        if (provider.equals("115", ignoreCase = true)) {
+            activeStreamHeaders.set(net115.playerHeaders(variant))
+        } else {
+            activeStreamHeaders.set(quark.playerHeaders())
+        }
+    }
+
+    suspend fun fetchStreamForCurrent(prefer: String, forceRefresh: Boolean): PlayStreamInfo {
+        return if (is115) {
+            net115.getPlayStream(currentPickCode.ifBlank { currentFid }, prefer, forceRefresh)
+        } else {
+            quark.getPlayStream(currentFid, prefer, forceRefresh)
+        }
+    }
+
+    suspend fun downloadCloudSubtitle(sub: SubtitleTrack) =
+        if (sub.provider.equals("115", ignoreCase = true)) net115.downloadSubtitleToLocal(sub)
+        else quark.downloadSubtitleToLocal(sub)
+
+    // Build ExoPlayer with dynamic multi-cloud OkHttpDataSource + Chinese/undetermined embedded subtitle priority
     val exoPlayer = remember {
-        val dataSourceFactory = OkHttpDataSource.Factory(quark.httpClient)
-            .setDefaultRequestProperties(quark.playerHeaders())
+        val playerOkHttp = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(35, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .addInterceptor { chain ->
+                val b = chain.request().newBuilder()
+                for ((k, v) in activeStreamHeaders.get()) {
+                    if (v.isNotBlank()) b.header(k, v)
+                }
+                chain.proceed(b.build())
+            }
+            .build()
+        val dataSourceFactory = OkHttpDataSource.Factory(playerOkHttp)
         val audioAttrs = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
@@ -397,7 +461,12 @@ private fun CinemaPlayerRoot(
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .setAudioAttributes(audioAttrs, true)
             .setHandleAudioBecomingNoisy(true)
-            .build()
+            .build().apply {
+                trackSelectionParameters = trackSelectionParameters.buildUpon()
+                    .setPreferredTextLanguages("zh", "chi", "zho", "zh-CN", "zh-Hans", "zh-Hant", "cmn", "en")
+                    .setSelectUndeterminedTextLanguage(true)
+                    .build()
+            }
     }
 
     fun persistProgressNow() {
@@ -499,23 +568,23 @@ private fun CinemaPlayerRoot(
                                 .build()
                         }
                         embeddedCaptionText = ""
+                        embeddedCaptionBitmaps = emptyList()
                     }
                     activeSubId == "auto" && subs.isNotEmpty() -> {
                         val pick = if (preferredEmbeddedSubLabel.isNotBlank()) {
                             subs.firstOrNull { it.label == preferredEmbeddedSubLabel }
                         } else null
-                        val chosen = pick
-                            ?: selectedSubOpt
-                            ?: subs.firstOrNull {
-                                Regex("""(zh|chi|chs|cht|zho|中文|简|繁)""", RegexOption.IGNORE_CASE).containsMatchIn(it.label)
-                            }
-                            ?: subs.first()
+                        val zhMatch = subs.firstOrNull {
+                            Regex("""(zh|chi|chs|cht|zho|cmn|中文|简|繁|国语|双语)""", RegexOption.IGNORE_CASE).containsMatchIn(it.label)
+                        }
+                        val chosen = pick ?: zhMatch ?: selectedSubOpt ?: subs.first()
                         activeSubId = chosen.id
                         preferredEmbeddedSubLabel = chosen.label
                         if (selectedSubOpt?.id != chosen.id) {
                             exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
                                 .buildUpon()
                                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                                .setSelectUndeterminedTextLanguage(true)
                                 .setOverrideForType(TrackSelectionOverride(chosen.group.mediaTrackGroup, chosen.trackIndex))
                                 .build()
                         }
@@ -529,8 +598,10 @@ private fun CinemaPlayerRoot(
                         .mapNotNull { it.text?.toString()?.trim() }
                         .filter { it.isNotEmpty() }
                         .joinToString("\n") { SubtitleDecoder.repairLatin1Mojibake(it) }
+                    embeddedCaptionBitmaps = cueGroup.cues.mapNotNull { it.bitmap }
                 } else {
                     embeddedCaptionText = ""
+                    embeddedCaptionBitmaps = emptyList()
                 }
             }
 
@@ -543,6 +614,8 @@ private fun CinemaPlayerRoot(
                     val resumeAt = exoPlayer.currentPosition.coerceAtLeast(0L)
                     activeVariant = nextAlt
                     embeddedCaptionText = ""
+                    embeddedCaptionBitmaps = emptyList()
+                    applyHeadersForVariant(nextAlt, currentProvider)
                     exoPlayer.setMediaItem(Media3Item.fromUri(nextAlt.url))
                     exoPlayer.prepare()
                     if (resumeAt > 1000L) exoPlayer.seekTo(resumeAt)
@@ -556,12 +629,14 @@ private fun CinemaPlayerRoot(
                     val gen = ++loadGeneration
                     scope.launch {
                         runCatching {
-                            val fresh = quark.getPlayStream(currentFid, targetPref, forceRefresh = true)
+                            val fresh = fetchStreamForCurrent(targetPref, forceRefresh = true)
                             if (gen != loadGeneration) return@launch
                             streamInfo = fresh
                             activeVariant = fresh.selected
                             triedFallbackUrls.clear()
                             embeddedCaptionText = ""
+                            embeddedCaptionBitmaps = emptyList()
+                            applyHeadersForVariant(fresh.selected, currentProvider)
                             exoPlayer.setMediaItem(Media3Item.fromUri(fresh.selected.url))
                             exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
                             exoPlayer.prepare()
@@ -603,6 +678,7 @@ private fun CinemaPlayerRoot(
                     localSubTracks = localSubTracks + (name to cues)
                     externalCues = cues
                     embeddedCaptionText = ""
+                    embeddedCaptionBitmaps = emptyList()
                     activeSubId = "local:$name"
                     exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
                         .buildUpon()
@@ -630,24 +706,27 @@ private fun CinemaPlayerRoot(
         nextEpCountdown = -1
         externalCues = emptyList()
         embeddedCaptionText = ""
+        embeddedCaptionBitmaps = emptyList()
         activeSubId = "auto"
         triedFallbackUrls.clear()
         refreshedOnError = false
         val gen = ++loadGeneration
 
         try {
-            val info = quark.getPlayStream(
-                fid = currentFid,
+            val info = fetchStreamForCurrent(
                 prefer = store.prefs.preferredResolution,
                 forceRefresh = retryToken > 0
             )
             if (gen != loadGeneration) return@LaunchedEffect
             streamInfo = info
             activeVariant = info.selected
+            applyHeadersForVariant(info.selected, currentProvider)
 
             exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
                 .buildUpon()
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .setPreferredTextLanguages("zh", "chi", "zho", "zh-CN", "zh-Hans", "zh-Hant", "cmn", "en")
+                .setSelectUndeterminedTextLanguage(true)
                 .clearOverridesOfType(C.TRACK_TYPE_TEXT)
                 .build()
             exoPlayer.setMediaItem(Media3Item.fromUri(info.selected.url))
@@ -675,10 +754,12 @@ private fun CinemaPlayerRoot(
             val bestSub = pickBestSubtitleForFile(subs, currentFile)
             if (bestSub != null) {
                 runCatching {
-                    val file = quark.downloadSubtitleToLocal(bestSub)
+                    val file = downloadCloudSubtitle(bestSub)
                     val cues = SubtitleDecoder.parseCues(file.readText(Charsets.UTF_8), bestSub.ext)
                     if (cues.isNotEmpty()) {
                         externalCues = cues
+                        embeddedCaptionText = ""
+                        embeddedCaptionBitmaps = emptyList()
                         activeSubId = "cloud:${bestSub.fid}"
                         exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
                             .buildUpon()
@@ -775,7 +856,7 @@ private fun CinemaPlayerRoot(
             if (needRefresh && currentFid.isNotBlank()) {
                 subStatusToast = "正在刷新 ${variant.label} 播放流…"
                 val fresh = runCatching {
-                    quark.getPlayStream(currentFid, variant.resolution, forceRefresh = true)
+                    fetchStreamForCurrent(variant.resolution, forceRefresh = true)
                 }.getOrNull()
                 if (gen != loadGeneration) return@launch
                 if (fresh != null) {
@@ -789,12 +870,16 @@ private fun CinemaPlayerRoot(
             triedFallbackUrls.clear()
             refreshedOnError = false
             embeddedCaptionText = ""
+            embeddedCaptionBitmaps = emptyList()
+            applyHeadersForVariant(targetVariant, currentProvider)
             // Preserve embedded subtitle preference across resolution switch (re-matched in onTracksChanged)
-            if (activeSubId.startsWith("emb_")) {
+            if (activeSubId.startsWith("emb_") || activeSubId == "auto") {
                 activeSubId = "auto"
                 exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
                     .buildUpon()
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    .setPreferredTextLanguages("zh", "chi", "zho", "zh-CN", "zh-Hans", "zh-Hant", "cmn", "en")
+                    .setSelectUndeterminedTextLanguage(true)
                     .clearOverridesOfType(C.TRACK_TYPE_TEXT)
                     .build()
             } else if (activeSubId == "off" || externalCues.isNotEmpty()) {
@@ -816,10 +901,11 @@ private fun CinemaPlayerRoot(
         scope.launch {
             subStatusToast = "正在加载字幕：${sub.name}…"
             runCatching {
-                val file = quark.downloadSubtitleToLocal(sub)
+                val file = downloadCloudSubtitle(sub)
                 val cues = SubtitleDecoder.parseCues(file.readText(Charsets.UTF_8), sub.ext)
                 externalCues = cues
                 embeddedCaptionText = ""
+                embeddedCaptionBitmaps = emptyList()
                 preferredEmbeddedSubLabel = ""
                 activeSubId = "cloud:${sub.fid}"
                 exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
@@ -836,11 +922,13 @@ private fun CinemaPlayerRoot(
     fun selectEmbeddedSubtitle(opt: EmbeddedTrackOption) {
         externalCues = emptyList()
         embeddedCaptionText = ""
+        embeddedCaptionBitmaps = emptyList()
         activeSubId = opt.id
         preferredEmbeddedSubLabel = opt.label
         exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
             .buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .setSelectUndeterminedTextLanguage(true)
             .setOverrideForType(TrackSelectionOverride(opt.group.mediaTrackGroup, opt.trackIndex))
             .build()
         subStatusToast = "已切换内封字幕：${opt.label}"
@@ -849,6 +937,7 @@ private fun CinemaPlayerRoot(
     fun disableSubtitles() {
         externalCues = emptyList()
         embeddedCaptionText = ""
+        embeddedCaptionBitmaps = emptyList()
         preferredEmbeddedSubLabel = ""
         activeSubId = "off"
         exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
@@ -1066,18 +1155,35 @@ private fun CinemaPlayerRoot(
             )
         }
 
-        // 3. Obsidian Cinema Subtitle Overlay (works identically in fullscreen & PiP!)
-        if (activeCaption.isNotBlank()) {
-            val bottomPad = when {
-                isInPip -> 8.dp
-                controlsVisible && !isLocked -> 112.dp
-                else -> 28.dp
+        // 3. Obsidian Cinema Subtitle Overlay (text + PGS/VobSub bitmap embedded subs, fullscreen & PiP!)
+        val subtitleBottomPad = when {
+            isInPip -> 8.dp
+            controlsVisible && !isLocked -> 112.dp
+            else -> 28.dp
+        }
+        if (activeSubId != "off" && externalCues.isEmpty() && embeddedCaptionBitmaps.isNotEmpty()) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth(0.86f)
+                    .padding(bottom = subtitleBottomPad)
+            ) {
+                embeddedCaptionBitmaps.forEach { bmp ->
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
+        } else if (activeCaption.isNotBlank()) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(horizontal = if (isInPip) 10.dp else 36.dp)
-                    .padding(bottom = bottomPad)
+                    .padding(bottom = subtitleBottomPad)
                     .clip(RoundedCornerShape(8.dp))
                     .background(Color.Black.copy(alpha = store.prefs.subtitleBgOpacity))
                     .padding(horizontal = 14.dp, vertical = 6.dp)
@@ -1102,7 +1208,11 @@ private fun CinemaPlayerRoot(
                 CircularProgressIndicator(color = ObsidianColors.Amber, strokeWidth = 3.dp)
                 if (loadingStream) {
                     Spacer(Modifier.height(10.dp))
-                    Text("正在连接夸克高清流…", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        text = if (is115) "正在连接 115 高清流…" else "正在连接夸克高清流…",
+                        color = ObsidianColors.TextPrimary,
+                        style = MaterialTheme.typography.labelLarge
+                    )
                 }
             }
         }
@@ -1549,7 +1659,50 @@ private fun CinemaPlayerRoot(
                         }
 
                         DrawerType.SUBTITLE -> {
+                            val origVariant = streamInfo?.all?.firstOrNull {
+                                it.resolution.equals("original", true) || it.resolution.equals("raw", true)
+                            }
+                            val isTranscodeWithoutSubs = activeVariant != null &&
+                                !activeVariant!!.resolution.equals("original", true) &&
+                                !activeVariant!!.resolution.equals("raw", true) &&
+                                embeddedSubTracks.isEmpty()
+
                             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (isTranscodeWithoutSubs && origVariant != null) {
+                                    item {
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = ObsidianColors.AmberDim,
+                                            border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.7f)),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(modifier = Modifier.padding(12.dp)) {
+                                                Text(
+                                                    text = "提示：网盘云端转码流会剥离 MKV 内嵌字幕",
+                                                    color = ObsidianColors.AmberBright,
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                                Spacer(Modifier.height(6.dp))
+                                                Button(
+                                                    onClick = {
+                                                        activeSubId = "auto"
+                                                        switchResolution(origVariant)
+                                                    },
+                                                    colors = ButtonDefaults.buttonColors(
+                                                        containerColor = ObsidianColors.Amber,
+                                                        contentColor = ObsidianColors.OnAmber
+                                                    ),
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    modifier = Modifier.fillMaxWidth()
+                                                ) {
+                                                    Text("一键切换「原画直链」加载内嵌字幕", fontWeight = FontWeight.Bold)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 item {
                                     OutlinedButton(
                                         onClick = { localSubLauncher.launch(arrayOf("*/*")) },

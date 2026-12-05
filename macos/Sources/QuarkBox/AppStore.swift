@@ -245,11 +245,16 @@ public final class AppStore {
         guard let d = readJsonDict(dataDir.appendingPathComponent("config.json")) else { return }
         var cfg = AppConfig()
         cfg.cookies = JsonHelper.str(d, "cookies")
+        cfg.cookies115 = JsonHelper.str(d, "cookies115")
         cfg.lastScanAt = JsonHelper.int64Val(d, "lastScanAt")
-        if let s = JsonHelper.dict(d, "settings"), s["autoMatch"] != nil {
-            cfg.autoMatch = JsonHelper.boolVal(s, "autoMatch", true)
+        if let s = JsonHelper.dict(d, "settings") {
+            if s["autoMatch"] != nil { cfg.autoMatch = JsonHelper.boolVal(s, "autoMatch", true) }
+            if s["preferOriginalStream"] != nil { cfg.preferOriginalStream = JsonHelper.boolVal(s, "preferOriginalStream", false) }
         } else if d["autoMatch"] != nil {
             cfg.autoMatch = JsonHelper.boolVal(d, "autoMatch", true)
+        }
+        if d["preferOriginalStream"] != nil {
+            cfg.preferOriginalStream = JsonHelper.boolVal(d, "preferOriginalStream", cfg.preferOriginalStream)
         }
 
         if let u = JsonHelper.dict(d, "user") {
@@ -272,14 +277,33 @@ public final class AppStore {
             )
         }
 
+        if let u115 = JsonHelper.dict(d, "user115") {
+            cfg.user115 = QuarkUser(
+                nickname: JsonHelper.str(u115, "nickname", "115 用户"),
+                avatar: JsonHelper.str(u115, "avatar"),
+                mobile: JsonHelper.str(u115, "mobile"),
+                memberType: JsonHelper.str(u115, "memberType")
+            )
+        }
+
+        if let m115 = JsonHelper.dict(d, "member115") {
+            cfg.member115 = QuarkMember(
+                memberType: JsonHelper.str(m115, "memberType"),
+                totalCapacity: JsonHelper.int64Val(m115, "totalCapacity"),
+                useCapacity: JsonHelper.int64Val(m115, "useCapacity")
+            )
+        }
+
         for rObj in JsonHelper.list(d, "scanRoots") {
             guard let rd = rObj as? [String: Any] else { continue }
             let fid = JsonHelper.str(rd, "fid")
             if !fid.isEmpty {
+                let prov = JsonHelper.str(rd, "provider", "quark")
                 cfg.scanRoots.append(ScanRoot(
                     fid: fid,
                     name: JsonHelper.str(rd, "name", fid),
-                    path: JsonHelper.str(rd, "path")
+                    path: JsonHelper.str(rd, "path"),
+                    provider: prov.isEmpty ? "quark" : prov
                 ))
             }
         }
@@ -289,10 +313,14 @@ public final class AppStore {
     public func saveConfig() {
         var payload: [String: Any] = [
             "cookies": config.cookies,
+            "cookies115": config.cookies115,
             "lastScanAt": config.lastScanAt,
-            "settings": ["autoMatch": config.autoMatch],
+            "settings": [
+                "autoMatch": config.autoMatch,
+                "preferOriginalStream": config.preferOriginalStream
+            ],
             "scanRoots": config.scanRoots.map { r -> [String: Any] in
-                ["fid": r.fid, "name": r.name, "path": r.path]
+                ["fid": r.fid, "name": r.name, "path": r.path, "provider": r.provider.isEmpty ? "quark" : r.provider]
             }
         ]
         if let u = config.user {
@@ -308,6 +336,21 @@ public final class AppStore {
                 "memberType": m.memberType,
                 "totalCapacity": m.totalCapacity,
                 "useCapacity": m.useCapacity
+            ]
+        }
+        if let u115 = config.user115 {
+            payload["user115"] = [
+                "nickname": u115.nickname,
+                "avatar": u115.avatar,
+                "mobile": u115.mobile,
+                "memberType": u115.memberType
+            ]
+        }
+        if let m115 = config.member115 {
+            payload["member115"] = [
+                "memberType": m115.memberType,
+                "totalCapacity": m115.totalCapacity,
+                "useCapacity": m115.useCapacity
             ]
         }
         writeJsonAtomic(dataDir.appendingPathComponent("config.json"), payload)
@@ -327,8 +370,14 @@ public final class AppStore {
         var item = MediaItem()
         item.id = JsonHelper.str(d, "id")
         item.key = JsonHelper.str(d, "key")
+        let prov = JsonHelper.str(d, "provider", "quark")
+        item.provider = prov.isEmpty ? "quark" : prov
+        item.manualLocked = JsonHelper.boolVal(d, "manualLocked", false)
         item.kind = JsonHelper.str(d, "kind", "movie")
+        item.category = JsonHelper.str(d, "category")
         item.title = JsonHelper.str(d, "title")
+        item.rawTitle = JsonHelper.str(d, "rawTitle")
+        item.altTitle = JsonHelper.str(d, "altTitle")
         item.year = JsonHelper.nullableInt(d, "year")
         item.season = JsonHelper.nullableInt(d, "season")
         item.defaultFid = JsonHelper.str(d, "defaultFid")
@@ -353,6 +402,7 @@ public final class AppStore {
                 codec: JsonHelper.str(qd, "codec"),
                 label: JsonHelper.str(qd, "label")
             )
+            let fp = JsonHelper.str(fd, "provider", item.provider)
             item.files.append(MediaFile(
                 fid: JsonHelper.str(fd, "fid"),
                 name: JsonHelper.str(fd, "name"),
@@ -362,17 +412,22 @@ public final class AppStore {
                 episode: JsonHelper.nullableInt(fd, "episode"),
                 quality: q,
                 ext: JsonHelper.str(fd, "ext"),
-                updatedAt: JsonHelper.int64Val(fd, "updatedAt")
+                updatedAt: JsonHelper.int64Val(fd, "updatedAt"),
+                provider: fp.isEmpty ? "quark" : fp,
+                pickCode: JsonHelper.str(fd, "pickCode")
             ))
         }
 
         for so in JsonHelper.list(d, "subtitles") {
             guard let sd = so as? [String: Any] else { continue }
+            let sp = JsonHelper.str(sd, "provider", item.provider)
             item.subtitles.append(SubtitleTrack(
                 fid: JsonHelper.str(sd, "fid"),
                 name: JsonHelper.str(sd, "name"),
                 ext: JsonHelper.str(sd, "ext"),
-                isDefault: JsonHelper.boolVal(sd, "default")
+                isDefault: JsonHelper.boolVal(sd, "default"),
+                provider: sp.isEmpty ? "quark" : sp,
+                pickCode: JsonHelper.str(sd, "pickCode")
             ))
         }
 
@@ -412,6 +467,8 @@ public final class AppStore {
                     "size": f.size,
                     "ext": f.ext,
                     "updatedAt": f.updatedAt,
+                    "provider": f.provider.isEmpty ? "quark" : f.provider,
+                    "pickCode": f.pickCode,
                     "quality": [
                         "resolution": f.quality.resolution,
                         "source": f.quality.source,
@@ -425,13 +482,25 @@ public final class AppStore {
                 return fd
             }
             let subs: [[String: Any]] = it.subtitles.map { s in
-                ["fid": s.fid, "name": s.name, "ext": s.ext, "default": s.isDefault]
+                [
+                    "fid": s.fid,
+                    "name": s.name,
+                    "ext": s.ext,
+                    "default": s.isDefault,
+                    "provider": s.provider.isEmpty ? "quark" : s.provider,
+                    "pickCode": s.pickCode
+                ]
             }
             var dict: [String: Any] = [
                 "id": it.id,
                 "key": it.key,
+                "provider": it.provider.isEmpty ? "quark" : it.provider,
+                "manualLocked": it.manualLocked,
                 "kind": it.kind,
+                "category": it.category,
                 "title": it.title,
+                "rawTitle": it.rawTitle,
+                "altTitle": it.altTitle,
                 "files": files,
                 "defaultFid": it.defaultFid,
                 "cover": it.cover,

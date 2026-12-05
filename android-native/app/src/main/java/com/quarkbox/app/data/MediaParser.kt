@@ -279,6 +279,7 @@ object MediaParser {
                 MutableGroup(
                     id = (if (isTv) "t_" else "m_") + AppStore.sha1Short(key, 14),
                     key = key,
+                    provider = vf.provider.ifBlank { "quark" },
                     kind = kind,
                     category = category,
                     title = title,
@@ -305,7 +306,9 @@ object MediaParser {
                     episode = episode,
                     quality = parseQuality(vf.name, parentFolderName),
                     ext = ext,
-                    updatedAt = vf.updatedAt
+                    updatedAt = vf.updatedAt,
+                    provider = vf.provider.ifBlank { "quark" },
+                    pickCode = vf.pickCode
                 )
             )
         }
@@ -321,6 +324,7 @@ object MediaParser {
             MediaItem(
                 id = g.id,
                 key = g.key,
+                provider = g.provider,
                 kind = g.kind,
                 category = g.category,
                 title = g.title,
@@ -558,6 +562,7 @@ object MediaParser {
     private class MutableGroup(
         val id: String,
         val key: String,
+        val provider: String,
         val kind: String,
         val category: String,
         val title: String,
@@ -758,7 +763,9 @@ object MediaParser {
                     fid = s.fid,
                     name = s.name,
                     ext = extOf(s.name).ifBlank { "srt" },
-                    isDefault = i == 0
+                    isDefault = i == 0,
+                    provider = s.provider.ifBlank { "quark" },
+                    pickCode = s.pickCode
                 )
             }
             item.copy(

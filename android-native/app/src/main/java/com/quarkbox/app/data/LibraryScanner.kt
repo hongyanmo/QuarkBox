@@ -13,6 +13,7 @@ import kotlinx.coroutines.launch
 class LibraryScanner(
     private val store: AppStore,
     private val quark: QuarkClient,
+    private val netdisk115: Netdisk115Client,
     private val metadata: MetadataService
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -32,14 +33,19 @@ class LibraryScanner(
         val useRoots = when {
             !roots.isNullOrEmpty() -> roots
             store.config.scanRoots.isNotEmpty() -> store.config.scanRoots
-            else -> listOf(ScanRoot("0", "全部文件", "/"))
+            else -> buildList {
+                val hasQuark = store.config.cookies.contains("__puus=") || store.config.cookies.contains("__pus=")
+                if (hasQuark) add(ScanRoot("0", "夸克全部文件", "/", "quark"))
+                if (netdisk115.hasAuth()) add(ScanRoot("0", "115 全部文件", "/", "115"))
+                if (isEmpty()) add(ScanRoot("0", "全部文件", "/", "quark"))
+            }
         }
 
         scanJob = scope.launch {
             _state.value = ScanProgressState(
                 running = true,
                 phase = "scanning",
-                message = "正在连接夸克网盘…"
+                message = "正在连接云端网盘…"
             )
             try {
                 val videos = ArrayList<QuarkFileEntry>()
@@ -47,8 +53,9 @@ class LibraryScanner(
                 val visited = HashSet<String>()
 
                 for (root in useRoots) {
+                    val prov = root.provider.ifBlank { "quark" }
                     val prefix = if (root.path == "/") "" else root.path.trimEnd('/')
-                    walkDir(root.fid, prefix, visited, videos, subs)
+                    walkDir(prov, root.fid, prefix, visited, videos, subs)
                 }
 
                 _state.value = _state.value.copy(
@@ -66,27 +73,52 @@ class LibraryScanner(
                 val grouped = grouping.items
                 val noiseCount = grouping.filteredNoiseCount
 
-                // Self-healing metadata preservation: ONLY reuse cached metadata if it passes strict
-                // lexical consistency check (automatically purges old bogus phantom matches!).
+                // Self-healing metadata preservation:
+                //  1. ManualLocked items are ALWAYS preserved unconditionally (matching by Key OR any shared File.Fid)
+                //     so user's local title / manual match is NEVER overwritten on re-sync!
+                //  2. Non-locked cached metadata is reused only if it passes strict lexical consistency check.
                 val oldByKey = store.library.associateBy { it.key.lowercase() }
+                val oldLockedByFid = HashMap<String, MediaItem>()
+                for (old in store.library) {
+                    if (old.manualLocked) {
+                        for (f in old.files) {
+                            if (f.fid.isNotBlank()) oldLockedByFid[f.fid] = old
+                        }
+                    }
+                }
                 val merged = grouped.map { item ->
-                    val prev = if (forceRevalidateMeta) null else oldByKey[item.key.lowercase()]
-                    val prevMeta = prev?.meta
-                    if (prev != null && prevMeta != null && metadata.isMetaConsistentWithLocal(item, prevMeta)) {
-                        val distinctSeasons = item.files.mapNotNull { it.season }.distinct().size
-                        val cleanMetaTitle = if (item.isTv && distinctSeasons >= 2) {
-                            Regex("""[\s·:：\-]*(?:第\s*(?:\d{1,2}|[一二三四五六七八九十]+)\s*季|Season\s*\d{1,2})$""", RegexOption.IGNORE_CASE)
-                                .replace(prevMeta.title.trim(), "").ifBlank { prevMeta.title }
-                        } else prevMeta.title
+                    val prevLocked = oldByKey[item.key.lowercase()]?.takeIf { it.manualLocked }
+                        ?: item.files.firstNotNullOfOrNull { oldLockedByFid[it.fid] }
+                    if (prevLocked != null) {
                         item.copy(
-                            title = cleanMetaTitle.ifBlank { item.title },
-                            category = prev.category.ifBlank { item.category },
-                            year = prevMeta.year ?: item.year,
-                            coverLocal = prev.coverLocal,
-                            coverRemote = prev.coverRemote,
-                            meta = prevMeta
+                            title = prevLocked.title.ifBlank { item.title },
+                            kind = prevLocked.kind.ifBlank { item.kind },
+                            category = prevLocked.category.ifBlank { item.category },
+                            year = prevLocked.year ?: item.year,
+                            coverLocal = prevLocked.coverLocal,
+                            coverRemote = prevLocked.coverRemote,
+                            meta = prevLocked.meta,
+                            manualLocked = true
                         )
-                    } else item
+                    } else {
+                        val prev = if (forceRevalidateMeta) null else oldByKey[item.key.lowercase()]
+                        val prevMeta = prev?.meta
+                        if (prev != null && prevMeta != null && metadata.isMetaConsistentWithLocal(item, prevMeta)) {
+                            val distinctSeasons = item.files.mapNotNull { it.season }.distinct().size
+                            val cleanMetaTitle = if (item.isTv && distinctSeasons >= 2) {
+                                Regex("""[\s·:：\-]*(?:第\s*(?:\d{1,2}|[一二三四五六七八九十]+)\s*季|Season\s*\d{1,2})$""", RegexOption.IGNORE_CASE)
+                                    .replace(prevMeta.title.trim(), "").ifBlank { prevMeta.title }
+                            } else prevMeta.title
+                            item.copy(
+                                title = cleanMetaTitle.ifBlank { item.title },
+                                category = prev.category.ifBlank { item.category },
+                                year = prevMeta.year ?: item.year,
+                                coverLocal = prev.coverLocal,
+                                coverRemote = prev.coverRemote,
+                                meta = prevMeta
+                            )
+                        } else item
+                    }
                 }.toMutableList()
 
                 store.setLibrary(merged)
@@ -100,7 +132,7 @@ class LibraryScanner(
                 if (store.config.autoMatch) {
                     val indices = merged.indices.filter { idx ->
                         val it = merged[idx]
-                        it.meta == null || !store.hasLocalCover(it)
+                        !it.manualLocked && (it.meta == null || !store.hasLocalCover(it))
                     }
                     if (indices.isNotEmpty()) {
                         _state.value = _state.value.copy(
@@ -172,10 +204,10 @@ class LibraryScanner(
         val working = items.toMutableList()
         val absorbed = HashSet<Int>()
 
-        // Pass 1: Sibling obfuscated mask unification
+        // Pass 1: Sibling obfuscated mask unification (never absorb manually locked items)
         for (i in working.indices) {
             val unmatched = working[i]
-            if (unmatched.meta != null) continue
+            if (unmatched.meta != null || unmatched.manualLocked) continue
             val raw = unmatched.rawTitle.ifBlank { unmatched.title }
             for (j in working.indices) {
                 if (i == j || j in absorbed) continue
@@ -270,7 +302,7 @@ class LibraryScanner(
             bestMeta?.year ?: target.year
         }
         return target.copy(
-            title = mergedTitle,
+            title = if (target.manualLocked) target.title else mergedTitle,
             year = mergedYear,
             meta = bestMeta,
             coverLocal = bestCoverLocal,
@@ -278,7 +310,8 @@ class LibraryScanner(
             files = combinedFiles,
             defaultFid = combinedFiles.firstOrNull()?.fid ?: target.defaultFid,
             subtitles = combinedSubs,
-            defaultSubtitle = combinedSubs.firstOrNull()?.fid ?: target.defaultSubtitle
+            defaultSubtitle = combinedSubs.firstOrNull()?.fid ?: target.defaultSubtitle,
+            manualLocked = target.manualLocked || src.manualLocked
         )
     }
 
@@ -287,6 +320,7 @@ class LibraryScanner(
         val currentList = store.library.toMutableList()
         val missingIndices = currentList.indices.filter { idx ->
             val it = currentList[idx]
+            if (it.manualLocked) return@filter false
             val meta = it.meta
             meta == null || !metadata.isMetaConsistentWithLocal(it, meta) || !store.hasLocalCover(it)
         }
@@ -348,28 +382,33 @@ class LibraryScanner(
     }
 
     private suspend fun walkDir(
+        provider: String,
         fid: String,
         prefix: String,
         visited: MutableSet<String>,
         videos: MutableList<QuarkFileEntry>,
         subs: MutableList<QuarkFileEntry>
     ) {
-        if (!visited.add(fid)) return
+        val vKey = "$provider:$fid"
+        if (!visited.add(vKey)) return
         val entries = try {
-            quark.listDir(fid)
+            if (provider.equals("115", ignoreCase = true)) netdisk115.listDir(fid) else quark.listDir(fid)
         } catch (e: QuarkAuthException) {
+            throw e
+        } catch (e: Netdisk115AuthException) {
             throw e
         } catch (_: Exception) {
             return
         }
 
+        val provTag = if (provider.equals("115", ignoreCase = true)) "[115] " else ""
         for (e in entries) {
             val fullPath = "$prefix/${e.name}"
-            val withPath = e.copy(path = fullPath)
+            val withPath = e.copy(path = fullPath, provider = provider)
             when {
                 e.isDir -> {
-                    _state.value = _state.value.copy(message = "正在扫描目录：${e.name}")
-                    walkDir(e.fid, fullPath, visited, videos, subs)
+                    _state.value = _state.value.copy(message = "正在扫描${provTag}目录：${e.name}")
+                    walkDir(provider, e.fid, fullPath, visited, videos, subs)
                 }
                 MediaParser.isVideo(e.name) -> {
                     videos.add(withPath)

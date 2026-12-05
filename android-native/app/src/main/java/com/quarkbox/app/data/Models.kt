@@ -55,19 +55,22 @@ data class QuarkMember(
 data class ScanRoot(
     val fid: String = "0",
     val name: String = "全部文件",
-    val path: String = "/"
+    val path: String = "/",
+    val provider: String = "quark" // "quark" | "115"
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("fid", fid)
         put("name", name)
         put("path", path)
+        put("provider", provider)
     }
 
     companion object {
         fun fromJson(o: JSONObject): ScanRoot = ScanRoot(
             fid = o.optString("fid", "0"),
             name = o.optString("name", "全部文件"),
-            path = o.optString("path", "/")
+            path = o.optString("path", "/"),
+            provider = o.optString("provider", "quark").ifBlank { "quark" }
         )
     }
 }
@@ -76,9 +79,13 @@ data class AppConfig(
     val cookies: String = "",
     val user: QuarkUser? = null,
     val member: QuarkMember? = null,
+    val cookies115: String = "",
+    val user115: QuarkUser? = null,
+    val member115: QuarkMember? = null,
     val scanRoots: List<ScanRoot> = emptyList(),
     val autoMatch: Boolean = true,
     val smartIntentFilter: Boolean = true,
+    val preferOriginalStream: Boolean = false,
     val lastScanAt: Long = 0L
 )
 
@@ -120,7 +127,9 @@ data class MediaFile(
     val episode: Int? = null,
     val quality: MediaQuality = MediaQuality(),
     val ext: String = "",
-    val updatedAt: Long = 0L
+    val updatedAt: Long = 0L,
+    val provider: String = "quark",
+    val pickCode: String = ""
 ) {
     fun displayEpisodeLabel(index: Int): String {
         return when {
@@ -140,6 +149,8 @@ data class MediaFile(
         put("quality", quality.toJson())
         put("ext", ext)
         put("updatedAt", updatedAt)
+        put("provider", provider)
+        if (pickCode.isNotBlank()) put("pickCode", pickCode)
     }
 
     companion object {
@@ -152,7 +163,9 @@ data class MediaFile(
             episode = if (o.has("episode") && !o.isNull("episode")) o.optInt("episode") else null,
             quality = MediaQuality.fromJson(o.optJSONObject("quality")),
             ext = o.optString("ext", ""),
-            updatedAt = o.optLong("updatedAt", 0L)
+            updatedAt = o.optLong("updatedAt", 0L),
+            provider = o.optString("provider", "quark").ifBlank { "quark" },
+            pickCode = o.optString("pickCode", "")
         )
     }
 }
@@ -162,7 +175,9 @@ data class SubtitleTrack(
     val name: String = "",
     val ext: String = "srt",
     val isDefault: Boolean = false,
-    val localPath: String = ""
+    val localPath: String = "",
+    val provider: String = "quark",
+    val pickCode: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("fid", fid)
@@ -170,6 +185,8 @@ data class SubtitleTrack(
         put("ext", ext)
         put("isDefault", isDefault)
         put("localPath", localPath)
+        put("provider", provider)
+        if (pickCode.isNotBlank()) put("pickCode", pickCode)
     }
 
     companion object {
@@ -178,7 +195,9 @@ data class SubtitleTrack(
             name = o.optString("name", ""),
             ext = o.optString("ext", "srt"),
             isDefault = o.optBoolean("isDefault", false),
-            localPath = o.optString("localPath", "")
+            localPath = o.optString("localPath", ""),
+            provider = o.optString("provider", "quark").ifBlank { "quark" },
+            pickCode = o.optString("pickCode", "")
         )
     }
 }
@@ -271,7 +290,9 @@ data class MediaItem(
     val defaultSubtitle: String = "",
     val coverLocal: String = "",
     val coverRemote: String = "",
-    val meta: MediaMeta? = null
+    val meta: MediaMeta? = null,
+    val provider: String = "quark",
+    val manualLocked: Boolean = false
 ) {
     val isTv: Boolean get() = kind == "tv"
     val effectiveCategory: String
@@ -308,6 +329,8 @@ data class MediaItem(
         put("defaultSubtitle", defaultSubtitle)
         put("coverLocal", coverLocal)
         put("coverRemote", coverRemote)
+        put("provider", provider)
+        put("manualLocked", manualLocked)
         if (meta != null) put("meta", meta.toJson())
     }
 
@@ -349,7 +372,9 @@ data class MediaItem(
                 defaultSubtitle = o.optString("defaultSubtitle", ""),
                 coverLocal = o.optString("coverLocal", ""),
                 coverRemote = o.optString("coverRemote", ""),
-                meta = MediaMeta.fromJson(o.optJSONObject("meta"))
+                meta = MediaMeta.fromJson(o.optJSONObject("meta")),
+                provider = o.optString("provider", "quark").ifBlank { "quark" },
+                manualLocked = o.optBoolean("manualLocked", false)
             )
         }
     }
@@ -429,11 +454,13 @@ data class QuarkFileEntry(
     val isDir: Boolean = false,
     val category: Int = 0,
     val updatedAt: Long = 0L,
-    val path: String = ""
+    val path: String = "",
+    val provider: String = "quark",
+    val pickCode: String = ""
 )
 
 data class VideoVariant(
-    val resolution: String, // 4k | 2k | super | high | normal | low | original
+    val resolution: String, // original | 4k | 2k | super | high | normal | low
     val url: String,
     val width: Int = 0,
     val height: Int = 0,
@@ -442,7 +469,10 @@ data class VideoVariant(
     val format: String = "",
     val codec: String = "",
     val audioCodec: String = "",
-    val bitrate: Long = 0L
+    val bitrate: Long = 0L,
+    val userAgent: String = "",
+    val cookie: String = "",
+    val referer: String = ""
 ) {
     val label: String
         get() = when (resolution.lowercase()) {
@@ -452,7 +482,7 @@ data class VideoVariant(
             "high" -> "720P 高清"
             "normal" -> "标清"
             "low" -> "流畅"
-            "original" -> "原画直链"
+            "original", "raw" -> "原画直链"
             else -> resolution.uppercase()
         }
 
@@ -464,16 +494,21 @@ data class VideoVariant(
             "high" -> "高清"
             "normal" -> "标清"
             "low" -> "流畅"
-            "original" -> "原画"
+            "original", "raw" -> "原画"
             else -> resolution.uppercase()
         }
 
     val techSpec: String
-        get() = buildList {
-            if (width > 0 && height > 0) add("${width}×${height}")
-            if (codec.isNotBlank()) add(codec.uppercase())
-            if (format.isNotBlank()) add(format.uppercase())
-        }.joinToString(" · ")
+        get() {
+            if (resolution.equals("original", true) || resolution.equals("raw", true)) {
+                return "含内嵌字幕 · 多音轨 · 杜比视界"
+            }
+            return buildList {
+                if (width > 0 && height > 0) add("${width}×${height}")
+                if (codec.isNotBlank()) add(codec.uppercase())
+                if (format.isNotBlank()) add(format.uppercase())
+            }.joinToString(" · ")
+        }
 }
 
 data class PlayStreamInfo(

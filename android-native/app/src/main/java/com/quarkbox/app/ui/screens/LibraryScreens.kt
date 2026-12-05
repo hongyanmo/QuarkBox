@@ -91,6 +91,7 @@ import com.quarkbox.app.data.AppStore
 import com.quarkbox.app.data.AppUpdateInfo
 import com.quarkbox.app.data.MediaItem
 import com.quarkbox.app.data.MediaParser
+import com.quarkbox.app.data.Netdisk115Client
 import com.quarkbox.app.data.PlayerPrefs
 import com.quarkbox.app.data.QuarkClient
 import com.quarkbox.app.data.UpdateDownloadProgress
@@ -552,31 +553,46 @@ fun ContinueWatchingScreen(
 @Composable
 fun CloudBrowserScreen(
     quarkClient: QuarkClient,
+    netdisk115Client: Netdisk115Client,
     config: AppConfig,
-    loggedIn: Boolean,
+    quarkLoggedIn: Boolean,
+    net115LoggedIn: Boolean,
     adaptive: AdaptiveLayout,
-    onLoginClick: () -> Unit,
+    onLoginClick: (String) -> Unit,
     onSaveRootsAndScan: (List<ScanRoot>) -> Unit,
     onDirectPlayFile: (QuarkFileEntry) -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    val breadcrumbs = remember { mutableStateListOf(ScanRoot("0", "全部文件", "/")) }
+    var activeProvider by remember(quarkLoggedIn, net115LoggedIn) {
+        mutableStateOf(if (!quarkLoggedIn && net115LoggedIn) "115" else "quark")
+    }
+    val providerLoggedIn = if (activeProvider == "115") net115LoggedIn else quarkLoggedIn
+    val breadcrumbs = remember(activeProvider) {
+        mutableStateListOf(ScanRoot("0", if (activeProvider == "115") "115 全部文件" else "夸克全部文件", "/", activeProvider))
+    }
     var entries by remember { mutableStateOf<List<QuarkFileEntry>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf("") }
-    var selectedRoots by remember(config.scanRoots) { mutableStateOf(config.scanRoots.associateBy { it.fid }) }
+    var selectedRoots by remember(config.scanRoots) {
+        mutableStateOf(config.scanRoots.associateBy { "${it.provider}:${it.fid}" })
+    }
 
     val currentDir = breadcrumbs.last()
 
     fun loadFolder(dir: ScanRoot) {
-        if (!loggedIn) return
+        if (!providerLoggedIn) return
         loading = true
         errorMsg = ""
         scope.launch {
             try {
-                entries = quarkClient.listDir(dir.fid).map {
+                val rawList = if (activeProvider == "115") {
+                    netdisk115Client.listDir(dir.fid)
+                } else {
+                    quarkClient.listDir(dir.fid)
+                }
+                entries = rawList.map {
                     val prefix = if (dir.path == "/") "" else dir.path.trimEnd('/')
-                    it.copy(path = "$prefix/${it.name}")
+                    it.copy(path = "$prefix/${it.name}", provider = activeProvider)
                 }
             } catch (e: Exception) {
                 errorMsg = e.message ?: "读取目录失败"
@@ -586,8 +602,10 @@ fun CloudBrowserScreen(
         }
     }
 
-    LaunchedEffect(loggedIn, currentDir.fid) {
-        if (loggedIn) loadFolder(currentDir)
+    LaunchedEffect(activeProvider, providerLoggedIn, currentDir.fid) {
+        entries = emptyList()
+        errorMsg = ""
+        if (providerLoggedIn) loadFolder(currentDir)
     }
 
     val hPad = adaptive.horizontalPadding
@@ -601,17 +619,21 @@ fun CloudBrowserScreen(
                 .padding(horizontal = hPad, vertical = 14.dp)
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("夸克网盘目录", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.headlineMedium)
+                Text(
+                    text = if (activeProvider == "115") "115 网盘目录" else "夸克网盘目录",
+                    color = ObsidianColors.TextPrimary,
+                    style = MaterialTheme.typography.headlineMedium
+                )
                 Text(
                     text = if (selectedRoots.isEmpty()) "勾选影视文件夹加入片库，或直接点击视频播放"
-                    else "已选 ${selectedRoots.size} 个同步目录：${selectedRoots.values.joinToString("、") { it.name }}",
+                    else "已选 ${selectedRoots.size} 个同步目录：${selectedRoots.values.joinToString("、") { (if (it.provider == "115") "[115]" else "[夸克]") + it.name }}",
                     color = ObsidianColors.TextSecondary,
                     style = MaterialTheme.typography.labelMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            if (loggedIn) {
+            if (providerLoggedIn) {
                 Button(
                     onClick = {
                         val list = if (selectedRoots.isEmpty()) listOf(currentDir) else selectedRoots.values.toList()
@@ -633,11 +655,43 @@ fun CloudBrowserScreen(
             }
         }
 
-        if (!loggedIn) {
+        // Cloud Provider Switcher Bar
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = hPad)
+                .padding(bottom = 8.dp)
+        ) {
+            FilterChip(
+                selected = activeProvider == "quark",
+                onClick = { activeProvider = "quark" },
+                label = { Text(if (quarkLoggedIn) "夸克网盘 · 已连" else "夸克网盘") },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = ObsidianColors.AmberDim,
+                    selectedLabelColor = ObsidianColors.AmberBright,
+                    containerColor = ObsidianColors.Card,
+                    labelColor = ObsidianColors.TextSecondary
+                )
+            )
+            FilterChip(
+                selected = activeProvider == "115",
+                onClick = { activeProvider = "115" },
+                label = { Text(if (net115LoggedIn) "115 网盘 · 已连" else "115 网盘") },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = ObsidianColors.AmberDim,
+                    selectedLabelColor = ObsidianColors.AmberBright,
+                    containerColor = ObsidianColors.Card,
+                    labelColor = ObsidianColors.TextSecondary
+                )
+            )
+        }
+
+        if (!providerLoggedIn) {
             Box(modifier = Modifier.fillMaxSize().padding(hPad), contentAlignment = Alignment.Center) {
                 EmptyLibraryPrompt(
                     loggedIn = false,
-                    onLoginClick = onLoginClick,
+                    onLoginClick = { onLoginClick(activeProvider) },
                     onChooseFolders = {},
                     onScanAll = {}
                 )
@@ -714,15 +768,16 @@ fun CloudBrowserScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(entries, key = { it.fid }) { entry ->
+                    items(entries, key = { "${it.provider}:${it.fid}" }) { entry ->
                         val isVideo = !entry.isDir && MediaParser.isVideo(entry.name)
                         val isSub = !entry.isDir && MediaParser.isSubtitle(entry.name)
-                        val checked = selectedRoots.containsKey(entry.fid)
+                        val rootKey = "${entry.provider}:${entry.fid}"
+                        val checked = selectedRoots.containsKey(rootKey)
 
                         Surface(
                             onClick = {
                                 when {
-                                    entry.isDir -> breadcrumbs.add(ScanRoot(entry.fid, entry.name, entry.path))
+                                    entry.isDir -> breadcrumbs.add(ScanRoot(entry.fid, entry.name, entry.path, entry.provider))
                                     isVideo -> onDirectPlayFile(entry)
                                 }
                             },
@@ -776,8 +831,8 @@ fun CloudBrowserScreen(
                                     IconButton(
                                         onClick = {
                                             selectedRoots = selectedRoots.toMutableMap().apply {
-                                                if (checked) remove(entry.fid)
-                                                else put(entry.fid, ScanRoot(entry.fid, entry.name, entry.path))
+                                                if (checked) remove(rootKey)
+                                                else put(rootKey, ScanRoot(entry.fid, entry.name, entry.path, entry.provider))
                                             }
                                         }
                                     ) {
@@ -811,12 +866,15 @@ fun SettingsScreen(
     config: AppConfig,
     prefs: PlayerPrefs,
     libraryCount: Int,
-    loggedIn: Boolean,
+    quarkLoggedIn: Boolean,
+    net115LoggedIn: Boolean,
     adaptive: AdaptiveLayout,
-    onLoginClick: () -> Unit,
-    onLogoutClick: () -> Unit,
+    onLoginClick: (String) -> Unit,
+    onLogoutQuarkClick: () -> Unit,
+    onLogout115Click: () -> Unit,
     onUpdateAutoMatch: (Boolean) -> Unit,
     onUpdateSmartIntentFilter: (Boolean) -> Unit,
+    onUpdatePreferOriginalStream: (Boolean) -> Unit,
     onUpdatePrefs: ((PlayerPrefs) -> PlayerPrefs) -> Unit,
     onSyncNow: () -> Unit,
     onDeepReorganize: () -> Unit,
@@ -826,6 +884,7 @@ fun SettingsScreen(
     checkingUpdate: Boolean,
     onCheckUpdate: () -> Unit
 ) {
+    val loggedIn = quarkLoggedIn || net115LoggedIn
     val hPad = adaptive.horizontalPadding
     val scroll = rememberScrollState()
 
@@ -844,7 +903,7 @@ fun SettingsScreen(
                 modifier = Modifier.padding(bottom = 16.dp)
             )
 
-            // Account Card
+            // Quark Account Card
             SettingsCard(title = "夸克网盘账号") {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -858,7 +917,7 @@ fun SettingsScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         val avatar = config.user?.avatar.orEmpty()
-                        if (loggedIn && avatar.isNotBlank()) {
+                        if (quarkLoggedIn && avatar.isNotBlank()) {
                             AsyncImage(
                                 model = avatar,
                                 contentDescription = null,
@@ -872,23 +931,23 @@ fun SettingsScreen(
                     Spacer(Modifier.width(14.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (loggedIn) (config.user?.nickname ?: "夸克用户") else "未登录",
+                            text = if (quarkLoggedIn) (config.user?.nickname ?: "夸克用户") else "未登录",
                             color = ObsidianColors.TextPrimary,
                             style = MaterialTheme.typography.titleLarge
                         )
                         val member = config.member
-                        val capText = if (loggedIn && member != null && member.totalCapacity > 0L) {
+                        val capText = if (quarkLoggedIn && member != null && member.totalCapacity > 0L) {
                             "已用 ${formatFileSize(member.useCapacity)} / 共 ${formatFileSize(member.totalCapacity)}"
-                        } else if (loggedIn) {
+                        } else if (quarkLoggedIn) {
                             "已连接夸克网盘"
                         } else {
                             "支持网页一键登录、平板扫码登录与 Cookie 导入"
                         }
                         Text(capText, color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelMedium)
                     }
-                    if (loggedIn) {
+                    if (quarkLoggedIn) {
                         OutlinedButton(
-                            onClick = onLogoutClick,
+                            onClick = onLogoutQuarkClick,
                             border = BorderStroke(1.dp, ObsidianColors.Error.copy(alpha = 0.5f)),
                             shape = RoundedCornerShape(10.dp)
                         ) {
@@ -898,14 +957,83 @@ fun SettingsScreen(
                         }
                     } else {
                         Button(
-                            onClick = onLoginClick,
+                            onClick = { onLoginClick("quark") },
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = ObsidianColors.Amber,
                                 contentColor = ObsidianColors.OnAmber
                             ),
                             shape = RoundedCornerShape(10.dp)
                         ) {
-                            Text("立即登录", fontWeight = FontWeight.Bold)
+                            Text("登录夸克", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            // 115 Cloud Drive Account Card
+            SettingsCard(title = "115 网盘账号（双云盘共存）") {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(52.dp)
+                            .clip(CircleShape)
+                            .background(ObsidianColors.Card),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val avatar115 = config.user115?.avatar.orEmpty()
+                        if (net115LoggedIn && avatar115.isNotBlank()) {
+                            AsyncImage(
+                                model = avatar115,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Icon(Icons.Rounded.Person, null, tint = ObsidianColors.Amber, modifier = Modifier.size(28.dp))
+                        }
+                    }
+                    Spacer(Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (net115LoggedIn) (config.user115?.nickname ?: "115 用户") else "未连接 115 网盘",
+                            color = ObsidianColors.TextPrimary,
+                            style = MaterialTheme.typography.titleLarge
+                        )
+                        val m115 = config.member115
+                        val cap115 = if (net115LoggedIn && m115 != null && m115.totalCapacity > 0L) {
+                            "已用 ${formatFileSize(m115.useCapacity)} / 共 ${formatFileSize(m115.totalCapacity)}"
+                        } else if (net115LoggedIn) {
+                            "已连接 115 网盘 · 支持原画直链与在线转码流"
+                        } else {
+                            "支持 115 App 扫码、网页登录与 Cookie 导入，可与夸克同库共存"
+                        }
+                        Text(cap115, color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelMedium)
+                    }
+                    if (net115LoggedIn) {
+                        OutlinedButton(
+                            onClick = onLogout115Click,
+                            border = BorderStroke(1.dp, ObsidianColors.Error.copy(alpha = 0.5f)),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.Logout, null, tint = ObsidianColors.Error, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("断开", color = ObsidianColors.Error)
+                        }
+                    } else {
+                        Button(
+                            onClick = { onLoginClick("115") },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ObsidianColors.Amber,
+                                contentColor = ObsidianColors.OnAmber
+                            ),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("连接 115", fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -915,8 +1043,8 @@ fun SettingsScreen(
 
             // Library & Poster Matching Card
             SettingsCard(title = "影视库与高清海报匹配") {
-                val rootsDesc = if (config.scanRoots.isEmpty()) "全部网盘文件（可在「网盘目录」勾选专属文件夹）"
-                else config.scanRoots.joinToString("、") { it.name }
+                val rootsDesc = if (config.scanRoots.isEmpty()) "全部已登录网盘文件（可在「网盘」页勾选专属文件夹）"
+                else config.scanRoots.joinToString("、") { (if (it.provider == "115") "[115]" else "[夸克]") + it.name }
                 Text("同步目录：$rootsDesc", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.bodyMedium)
                 Spacer(Modifier.height(10.dp))
 
@@ -1033,6 +1161,12 @@ fun SettingsScreen(
                 }
 
                 Spacer(Modifier.height(10.dp))
+                SettingsToggleRow(
+                    title = "默认优先「原画直链」播放",
+                    subtitle = "保留 MKV/MP4 内嵌多国字幕、次音轨与杜比视界原画，避免网盘转码剥离内嵌字幕",
+                    checked = config.preferOriginalStream,
+                    onCheckedChange = onUpdatePreferOriginalStream
+                )
                 SettingsToggleRow(
                     title = "剧集自动连播下一集",
                     subtitle = "单集播完后自动倒计时切换至下一集",
