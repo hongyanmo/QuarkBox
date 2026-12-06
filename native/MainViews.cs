@@ -128,10 +128,50 @@ namespace QuarkBoxNative
             });
             artGrid.Children.Add(fbStack);
 
-            var img = new Image { Stretch = Stretch.UniformToFill };
+            var imgScale = new ScaleTransform(1.0, 1.0);
+            var img = new Image
+            {
+                Stretch = Stretch.UniformToFill,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = imgScale
+            };
             RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
             ImageCache.LoadCoverInto(img, item, store, meta, 340);
             artGrid.Children.Add(img);
+
+            // Subtle cinema bottom vignette for hover preview & dual-cloud badges
+            artGrid.Children.Add(new Border
+            {
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Height = 68,
+                IsHitTestVisible = false,
+                Background = new LinearGradientBrush(Color.FromArgb(0, 9, 10, 15), Color.FromArgb(205, 9, 10, 15), 90)
+            });
+
+            // Diagonal glass specular sweep sheen across poster on hover
+            var sheenTx = new TranslateTransform(-width * 1.45, 0);
+            var sheenGroup = new TransformGroup();
+            sheenGroup.Children.Add(new RotateTransform(22));
+            sheenGroup.Children.Add(sheenTx);
+            var sheenBand = new Border
+            {
+                Width = width * 0.42,
+                Height = height * 1.6,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false,
+                Opacity = 0,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = sheenGroup,
+                Background = new LinearGradientBrush(
+                    new GradientStopCollection
+                    {
+                        new GradientStop(Color.FromArgb(0, 255, 255, 255), 0),
+                        new GradientStop(Color.FromArgb(52, 255, 238, 196), 0.5),
+                        new GradientStop(Color.FromArgb(0, 255, 255, 255), 1)
+                    }, 0)
+            };
+            artGrid.Children.Add(sheenBand);
 
             // Top badges
             var topGrid = new Grid { VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(8) };
@@ -176,31 +216,103 @@ namespace QuarkBoxNative
             }
             artGrid.Children.Add(topGrid);
 
-            // Hover scrim + Play FAB
+            // Dual-cloud / 115 source pill badge (bottom-right)
+            string provBadge = item.ProviderBadgeLabel;
+            if (!string.IsNullOrEmpty(provBadge))
+            {
+                var pbBadge = new Border
+                {
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    VerticalAlignment = VerticalAlignment.Bottom,
+                    Margin = new Thickness(0, 0, 8, resume != null ? 10 : 8),
+                    CornerRadius = new CornerRadius(6),
+                    Background = item.HasMultipleProviders
+                        ? new SolidColorBrush(Color.FromArgb(205, 36, 28, 12))
+                        : new SolidColorBrush(Color.FromArgb(195, 16, 28, 52)),
+                    BorderBrush = item.HasMultipleProviders
+                        ? CinemaTheme.AccentBorderBrush
+                        : new SolidColorBrush(Color.FromArgb(125, 99, 130, 246)),
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(6, 2, 6, 2),
+                    Child = new TextBlock
+                    {
+                        Text = provBadge,
+                        FontSize = 9.5,
+                        FontWeight = FontWeights.Bold,
+                        Foreground = item.HasMultipleProviders ? CinemaTheme.Accent2Brush : new SolidColorBrush(Color.FromRgb(147, 197, 253))
+                    }
+                };
+                artGrid.Children.Add(pbBadge);
+            }
+
+            // Hover scrim + Spring Play FAB + Slide-up quick-info capsule
             var scrim = new Grid
             {
-                Background = new SolidColorBrush(Color.FromArgb(128, 9, 10, 15)),
+                Background = new SolidColorBrush(Color.FromArgb(122, 9, 10, 15)),
                 Opacity = 0
             };
+            var fabScale = new ScaleTransform(0.72, 0.72);
             var playFab = new Button
             {
-                Width = 48,
-                Height = 48,
+                Width = 50,
+                Height = 50,
                 Background = CinemaTheme.IvoryBrush,
                 BorderThickness = new Thickness(0),
                 Cursor = Cursors.Hand,
-                Template = CinemaTheme.RoundedButtonTemplate(24),
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = fabScale,
+                Template = CinemaTheme.RoundedButtonTemplate(25),
                 Content = CinemaTheme.MakeIcon("play", 20, CinemaTheme.DarkTextBrush),
-                Padding = new Thickness(2, 0, 0, 0)
+                Padding = new Thickness(2, 0, 0, 0),
+                Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 18, ShadowDepth = 3, Opacity = 0.6 }
             };
-            playFab.MouseEnter += delegate { playFab.Background = CinemaTheme.AccentBrush; };
-            playFab.MouseLeave += delegate { playFab.Background = CinemaTheme.IvoryBrush; };
+            playFab.MouseEnter += delegate
+            {
+                playFab.Background = CinemaTheme.AccentBrush;
+                fabScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.10, TimeSpan.FromMilliseconds(140)));
+                fabScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.10, TimeSpan.FromMilliseconds(140)));
+            };
+            playFab.MouseLeave += delegate
+            {
+                playFab.Background = CinemaTheme.IvoryBrush;
+                fabScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(140)));
+                fabScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(140)));
+            };
             playFab.Click += delegate(object s, RoutedEventArgs e)
             {
                 e.Handled = true;
                 if (onPlay != null) onPlay(item, resume != null ? resume.Fid : null);
             };
             scrim.Children.Add(playFab);
+
+            // Hover quick preview strip sliding up at bottom
+            var quickTx = new TranslateTransform(0, 14);
+            string quickHint = resume != null
+                ? ("继续 " + (resume.EpLabel.Length > 0 ? resume.EpLabel : (resume.Mins + "分钟")))
+                : (item.HasMultipleProviders ? "夸克 + 115 双源可选" : (item.Kind == "tv" ? ("全 " + item.EpisodeTotal + " 集 · 查看选集") : "点击查看详情"));
+            var quickBar = new Border
+            {
+                VerticalAlignment = VerticalAlignment.Bottom,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                Margin = new Thickness(8, 0, 8, resume != null ? 10 : 8),
+                Padding = new Thickness(8, 5, 8, 5),
+                CornerRadius = new CornerRadius(8),
+                Background = new SolidColorBrush(Color.FromArgb(205, 13, 16, 26)),
+                BorderBrush = CinemaTheme.LineStrongBrush,
+                BorderThickness = new Thickness(1),
+                RenderTransform = quickTx,
+                IsHitTestVisible = false,
+                Child = new TextBlock
+                {
+                    Text = quickHint,
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = CinemaTheme.Accent2Brush,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                }
+            };
+            scrim.Children.Add(quickBar);
             artGrid.Children.Add(scrim);
 
             // Progress bar
@@ -216,11 +328,24 @@ namespace QuarkBoxNative
                 artGrid.Children.Add(pb);
             }
 
+            var cardShadow = new DropShadowEffect { Color = Colors.Black, BlurRadius = 12, ShadowDepth = 4, Opacity = 0.32 };
+            var shadowLayer = new Border
+            {
+                Width = width,
+                Height = height,
+                CornerRadius = artBorder.CornerRadius,
+                Background = CinemaTheme.SurfaceBrush,
+                IsHitTestVisible = false,
+                Effect = cardShadow
+            };
             artBorder.Child = artGrid;
-            root.Children.Add(artBorder);
+            var cardFrame = new Grid { Width = width, Height = height };
+            cardFrame.Children.Add(shadowLayer);
+            cardFrame.Children.Add(artBorder);
+            root.Children.Add(cardFrame);
 
             // Title & metadata subtitle
-            root.Children.Add(new TextBlock
+            var titleTb = new TextBlock
             {
                 Text = item.DisplayTitle,
                 FontSize = 13.5,
@@ -229,10 +354,12 @@ namespace QuarkBoxNative
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 Margin = new Thickness(2, 9, 2, 0),
                 ToolTip = item.DisplayTitle
-            });
+            };
+            root.Children.Add(titleTb);
 
             string subLine = (item.Year.HasValue ? item.Year.Value.ToString() : "—") + " · " +
                 (item.Kind == "tv" ? (item.EpisodeTotal > 0 ? ("全 " + item.EpisodeTotal + " 集") : "剧集") : "电影");
+            if (item.HasMultipleProviders) subLine += " · 双源";
             root.Children.Add(new TextBlock
             {
                 Text = subLine,
@@ -242,20 +369,48 @@ namespace QuarkBoxNative
             });
 
             var liftTx = new TranslateTransform(0, 0);
-            artBorder.RenderTransform = liftTx;
+            var cardScale = new ScaleTransform(1.0, 1.0);
+            var cardTransform = new TransformGroup();
+            cardTransform.Children.Add(cardScale);
+            cardTransform.Children.Add(liftTx);
+            cardFrame.RenderTransformOrigin = new Point(0.5, 0.5);
+            cardFrame.RenderTransform = cardTransform;
             var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+            var springBack = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.35 };
 
             root.MouseEnter += delegate
             {
                 scrim.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease });
-                liftTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-5.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = ease });
+                liftTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-8.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease });
+                cardScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.032, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease });
+                cardScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.032, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease });
+                imgScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.08, TimeSpan.FromMilliseconds(320)) { EasingFunction = ease });
+                imgScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.08, TimeSpan.FromMilliseconds(320)) { EasingFunction = ease });
+                fabScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.72, 1.0, TimeSpan.FromMilliseconds(240)) { EasingFunction = springBack });
+                fabScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.72, 1.0, TimeSpan.FromMilliseconds(240)) { EasingFunction = springBack });
+                quickTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(14.0, 0.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease });
+                sheenBand.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.85, 0.0, TimeSpan.FromMilliseconds(520)) { EasingFunction = ease });
+                sheenTx.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(-width * 1.45, width * 1.45, TimeSpan.FromMilliseconds(520)) { EasingFunction = ease });
+                cardShadow.Color = Color.FromRgb(245, 181, 71);
+                cardShadow.BeginAnimation(DropShadowEffect.BlurRadiusProperty, new DoubleAnimation(26.0, TimeSpan.FromMilliseconds(220)));
+                cardShadow.BeginAnimation(DropShadowEffect.OpacityProperty, new DoubleAnimation(0.36, TimeSpan.FromMilliseconds(220)));
                 artBorder.BorderBrush = CinemaTheme.AccentBorderBrush;
+                titleTb.Foreground = CinemaTheme.Accent2Brush;
             };
             root.MouseLeave += delegate
             {
                 scrim.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = ease });
-                liftTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease });
+                liftTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(240)) { EasingFunction = ease });
+                cardScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(240)) { EasingFunction = ease });
+                cardScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(240)) { EasingFunction = ease });
+                imgScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(280)) { EasingFunction = ease });
+                imgScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(280)) { EasingFunction = ease });
+                quickTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(14.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease });
+                cardShadow.Color = Colors.Black;
+                cardShadow.BeginAnimation(DropShadowEffect.BlurRadiusProperty, new DoubleAnimation(12.0, TimeSpan.FromMilliseconds(240)));
+                cardShadow.BeginAnimation(DropShadowEffect.OpacityProperty, new DoubleAnimation(0.32, TimeSpan.FromMilliseconds(240)));
                 artBorder.BorderBrush = CinemaTheme.LineBrush;
+                titleTb.Foreground = CinemaTheme.TextBrush;
             };
             root.MouseLeftButtonUp += delegate
             {
@@ -294,7 +449,13 @@ namespace QuarkBoxNative
 
             var g = new Grid { Clip = new RectangleGeometry(new Rect(0, 0, w, h), 13, 13) };
 
-            var img = new Image { Stretch = Stretch.UniformToFill };
+            var cImgScale = new ScaleTransform(1.0, 1.0);
+            var img = new Image
+            {
+                Stretch = Stretch.UniformToFill,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = cImgScale
+            };
             RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
             ImageCache.LoadCoverInto(img, item, store, meta, 480);
             g.Children.Add(img);
@@ -310,6 +471,7 @@ namespace QuarkBoxNative
                     }, 90)
             });
 
+            var playScale = new ScaleTransform(1.0, 1.0);
             var playCircle = new Border
             {
                 Width = 46,
@@ -320,6 +482,9 @@ namespace QuarkBoxNative
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 0, 22),
                 Padding = new Thickness(2, 0, 0, 0),
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = playScale,
+                Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 14, ShadowDepth = 2, Opacity = 0.5 },
                 Child = CinemaTheme.MakeIcon("play", 19, CinemaTheme.DarkTextBrush)
             };
             g.Children.Add(playCircle);
@@ -366,21 +531,51 @@ namespace QuarkBoxNative
             pb.Children.Add(new Border { HorizontalAlignment = HorizontalAlignment.Left, Width = w * (resume.Pct / 100.0), Background = CinemaTheme.AccentBrush });
             g.Children.Add(pb);
 
+            var cLift = new TranslateTransform(0, 0);
+            var cShadow = new DropShadowEffect { Color = Colors.Black, BlurRadius = 12, ShadowDepth = 4, Opacity = 0.32 };
+            var cShadowLayer = new Border
+            {
+                Width = w,
+                Height = h,
+                CornerRadius = card.CornerRadius,
+                Background = CinemaTheme.SurfaceBrush,
+                IsHitTestVisible = false,
+                Effect = cShadow
+            };
             card.Child = g;
-            card.MouseEnter += delegate
+            card.Margin = new Thickness(0);
+            var cHost = new Grid { Width = w, Height = h, Margin = new Thickness(0, 0, 16, 0), Cursor = Cursors.Hand, RenderTransform = cLift };
+            cHost.Children.Add(cShadowLayer);
+            cHost.Children.Add(card);
+            var cEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+            cHost.MouseEnter += delegate
             {
                 card.BorderBrush = CinemaTheme.AccentBorderBrush;
                 playCircle.Background = CinemaTheme.AccentBrush;
-                infoBtn.Opacity = 1;
+                cLift.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-5.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = cEase });
+                cImgScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.07, TimeSpan.FromMilliseconds(300)) { EasingFunction = cEase });
+                cImgScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.07, TimeSpan.FromMilliseconds(300)) { EasingFunction = cEase });
+                playScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.12, TimeSpan.FromMilliseconds(200)) { EasingFunction = cEase });
+                playScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.12, TimeSpan.FromMilliseconds(200)) { EasingFunction = cEase });
+                infoBtn.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = cEase });
+                cShadow.Color = Color.FromRgb(245, 181, 71);
+                cShadow.BeginAnimation(DropShadowEffect.BlurRadiusProperty, new DoubleAnimation(22.0, TimeSpan.FromMilliseconds(200)));
             };
-            card.MouseLeave += delegate
+            cHost.MouseLeave += delegate
             {
                 card.BorderBrush = CinemaTheme.LineBrush;
                 playCircle.Background = new SolidColorBrush(Color.FromArgb(230, 255, 255, 255));
-                infoBtn.Opacity = 0;
+                cLift.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = cEase });
+                cImgScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(260)) { EasingFunction = cEase });
+                cImgScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(260)) { EasingFunction = cEase });
+                playScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = cEase });
+                playScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = cEase });
+                infoBtn.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = cEase });
+                cShadow.Color = Colors.Black;
+                cShadow.BeginAnimation(DropShadowEffect.BlurRadiusProperty, new DoubleAnimation(12.0, TimeSpan.FromMilliseconds(220)));
             };
-            card.MouseLeftButtonUp += delegate { if (onPlay != null) onPlay(item, resume.Fid); };
-            return card;
+            cHost.MouseLeftButtonUp += delegate { if (onPlay != null) onPlay(item, resume.Fid); };
+            return cHost;
         }
 
         private static FrameworkElement CreateHorizontalShelf(
@@ -610,10 +805,13 @@ namespace QuarkBoxNative
             int idx = 0;
             var host = new Grid { Height = 490, ClipToBounds = true, Background = CinemaTheme.BgElevBrush };
 
+            var bgScale = new ScaleTransform(1.06, 1.06);
             var bgImg = new Image
             {
                 Stretch = Stretch.UniformToFill,
                 Opacity = 0.55,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = bgScale,
                 Effect = new BlurEffect { Radius = 36, KernelType = KernelType.Gaussian }
             };
             host.Children.Add(bgImg);
@@ -650,7 +848,8 @@ namespace QuarkBoxNative
             contentWrap.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
             contentWrap.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(216) });
 
-            var left = new StackPanel { VerticalAlignment = VerticalAlignment.Bottom };
+            var leftTx = new TranslateTransform(0, 0);
+            var left = new StackPanel { VerticalAlignment = VerticalAlignment.Bottom, RenderTransform = leftTx };
             var eyebrow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 12) };
             var titleTb = new TextBlock { FontSize = 40, FontWeight = FontWeights.ExtraBold, Foreground = CinemaTheme.TextBrush, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 0, 0, 10) };
             var metaRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 12) };
@@ -665,6 +864,11 @@ namespace QuarkBoxNative
             Grid.SetColumn(left, 0);
             contentWrap.Children.Add(left);
 
+            var heroPosterScale = new ScaleTransform(1.0, 1.0);
+            var heroPosterTx = new TranslateTransform(0, 0);
+            var heroPosterTf = new TransformGroup();
+            heroPosterTf.Children.Add(heroPosterScale);
+            heroPosterTf.Children.Add(heroPosterTx);
             var posterBorder = new Border
             {
                 Width = 216,
@@ -674,13 +878,34 @@ namespace QuarkBoxNative
                 BorderThickness = new Thickness(1),
                 Background = CinemaTheme.SurfaceBrush,
                 Cursor = Cursors.Hand,
-                ClipToBounds = true
+                ClipToBounds = true,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = heroPosterTf,
+                Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 28, ShadowDepth = 8, Opacity = 0.65 }
             };
             var posterImg = new Image { Stretch = Stretch.UniformToFill, Clip = new RectangleGeometry(new Rect(0, 0, 216, 324), 14, 14) };
             RenderOptions.SetBitmapScalingMode(posterImg, BitmapScalingMode.HighQuality);
             posterBorder.Child = posterImg;
             Grid.SetColumn(posterBorder, 2);
             contentWrap.Children.Add(posterBorder);
+
+            MediaItem currentHeroItem = null;
+            var heroEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+            posterBorder.MouseEnter += delegate
+            {
+                heroPosterScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.04, TimeSpan.FromMilliseconds(220)) { EasingFunction = heroEase });
+                heroPosterScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.04, TimeSpan.FromMilliseconds(220)) { EasingFunction = heroEase });
+                heroPosterTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-6.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = heroEase });
+                posterBorder.BorderBrush = CinemaTheme.AccentBorderBrush;
+            };
+            posterBorder.MouseLeave += delegate
+            {
+                heroPosterScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(240)) { EasingFunction = heroEase });
+                heroPosterScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(240)) { EasingFunction = heroEase });
+                heroPosterTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(240)) { EasingFunction = heroEase });
+                posterBorder.BorderBrush = CinemaTheme.LineStrongBrush;
+            };
+            posterBorder.MouseLeftButtonUp += delegate { if (currentHeroItem != null && onOpen != null) onOpen(currentHeroItem); };
 
             host.Children.Add(contentWrap);
 
@@ -693,11 +918,13 @@ namespace QuarkBoxNative
             };
             host.Children.Add(dotsBar);
 
+            var heroQuint = new QuinticEase { EasingMode = EasingMode.EaseOut };
             Action renderSlide = null;
             renderSlide = delegate
             {
                 if (heroList.Count == 0) return;
                 var it = heroList[idx % heroList.Count];
+                currentHeroItem = it;
                 var res = GetResume(it, store);
 
                 bgImg.Source = null;
@@ -705,8 +932,19 @@ namespace QuarkBoxNative
                 ImageCache.LoadCoverInto(bgImg, it, store, meta, 320);
                 ImageCache.LoadCoverInto(posterImg, it, store, meta, 420);
 
+                // Silky Hero cross-fade + gentle Ken Burns zoom + staggered rise
+                bgImg.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.12, 0.56, TimeSpan.FromMilliseconds(560)) { EasingFunction = heroEase });
+                bgScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.10, 1.02, TimeSpan.FromMilliseconds(950)) { EasingFunction = heroEase });
+                bgScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.10, 1.02, TimeSpan.FromMilliseconds(950)) { EasingFunction = heroEase });
+                left.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(360)) { EasingFunction = heroQuint });
+                leftTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(18.0, 0.0, TimeSpan.FromMilliseconds(380)) { EasingFunction = heroQuint });
+                posterBorder.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(380)) { EasingFunction = heroQuint });
+                heroPosterTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(14.0, 0.0, TimeSpan.FromMilliseconds(400)) { EasingFunction = heroQuint });
+
                 eyebrow.Children.Clear();
                 eyebrow.Children.Add(MakePill("精选 · " + (it.Kind == "tv" ? "剧集" : "电影"), CinemaTheme.AccentSoftBrush, CinemaTheme.AccentBorderBrush, CinemaTheme.Accent2Brush));
+                if (it.HasMultipleProviders)
+                    eyebrow.Children.Add(MakePill("夸克 · 115 双源", CinemaTheme.AccentSoftBrush, CinemaTheme.AccentBorderBrush, CinemaTheme.Accent2Brush));
                 if (!string.IsNullOrEmpty(it.ResolutionBadge))
                     eyebrow.Children.Add(MakePill(it.ResolutionBadge, CinemaTheme.GlassLightBrush, CinemaTheme.LineStrongBrush, CinemaTheme.TextBrush));
                 if (it.RatingValue > 0)
@@ -737,8 +975,6 @@ namespace QuarkBoxNative
                 detailBtn.Click += delegate { if (onOpen != null) onOpen(it); };
                 actions.Children.Add(playBtn);
                 actions.Children.Add(detailBtn);
-
-                posterBorder.MouseLeftButtonUp += delegate { if (onOpen != null) onOpen(it); };
 
                 dotsBar.Children.Clear();
                 if (heroList.Count > 1)
@@ -1127,7 +1363,9 @@ namespace QuarkBoxNative
             var info = new StackPanel();
             var pills = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 10) };
             pills.Children.Add(MakePill(item.Kind == "tv" ? "剧集" : "电影", CinemaTheme.AccentSoftBrush, CinemaTheme.AccentBorderBrush, CinemaTheme.Accent2Brush));
-            if (item.Provider == "115")
+            if (item.HasMultipleProviders)
+                pills.Children.Add(MakePill("夸克 + 115 双源已合并", CinemaTheme.AccentSoftBrush, CinemaTheme.AccentBorderBrush, CinemaTheme.Accent2Brush));
+            else if (item.Has115)
                 pills.Children.Add(MakePill("115 网盘", new SolidColorBrush(Color.FromArgb(42, 99, 130, 246)), new SolidColorBrush(Color.FromArgb(110, 99, 130, 246)), new SolidColorBrush(Color.FromRgb(147, 197, 253))));
             if (!string.IsNullOrEmpty(item.ResolutionBadge))
                 pills.Children.Add(MakePill(item.ResolutionBadge, CinemaTheme.GlassLightBrush, CinemaTheme.LineStrongBrush, CinemaTheme.TextBrush));
@@ -1256,6 +1494,7 @@ namespace QuarkBoxNative
         {
             var seasons = item.Files.Select(delegate(MediaFile f) { return f.Season ?? item.Season ?? 1; }).Distinct().OrderBy(delegate(int s) { return s; }).ToList();
             int curSeason = seasons.Count > 0 ? seasons[0] : 1;
+            string curProvider = "all"; // all | quark | 115
 
             var card = new Border
             {
@@ -1267,18 +1506,53 @@ namespace QuarkBoxNative
                 BorderThickness = new Thickness(1)
             };
             var stack = new StackPanel();
-            var head = new Grid { Margin = new Thickness(0, 0, 0, 18) };
+            var head = new Grid { Margin = new Thickness(0, 0, 0, 14) };
             head.Children.Add(new TextBlock { Text = "选集播放", FontSize = 18, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush, VerticalAlignment = VerticalAlignment.Center });
             var seasonPanel = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
             head.Children.Add(seasonPanel);
             stack.Children.Add(head);
 
+            var provPanel = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 14) };
+            if (item.HasMultipleProviders) stack.Children.Add(provPanel);
+
             var grid = new WrapPanel();
             stack.Children.Add(grid);
 
+            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
             Action renderSeason = null;
             renderSeason = delegate
             {
+                var displayPool = item.GetDisplayFiles(curProvider);
+                if (item.HasMultipleProviders)
+                {
+                    provPanel.Children.Clear();
+                    provPanel.Children.Add(new TextBlock
+                    {
+                        Text = "片源切换：",
+                        FontSize = 12.5,
+                        Foreground = CinemaTheme.MutedBrush,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(0, 0, 8, 0)
+                    });
+                    var tabs = new[]
+                    {
+                        Tuple.Create("all", "自动最优 (" + item.EpisodeTotal + "集)"),
+                        Tuple.Create("quark", "夸克网盘"),
+                        Tuple.Create("115", "115 网盘")
+                    };
+                    foreach (var t in tabs)
+                    {
+                        var lt = t;
+                        bool act = curProvider == lt.Item1;
+                        var pb = act
+                            ? CinemaTheme.CreateIvoryButton(lt.Item2, null, 28, 12)
+                            : CinemaTheme.CreateGlassButton(lt.Item2, null, 28, 12);
+                        pb.Margin = new Thickness(0, 0, 8, 0);
+                        pb.Click += delegate { curProvider = lt.Item1; renderSeason(); };
+                        provPanel.Children.Add(pb);
+                    }
+                }
+
                 seasonPanel.Children.Clear();
                 if (seasons.Count > 1)
                 {
@@ -1298,7 +1572,7 @@ namespace QuarkBoxNative
                 {
                     seasonPanel.Children.Add(new TextBlock
                     {
-                        Text = "第 " + curSeason + " 季 · 共 " + item.Files.Count + " 集",
+                        Text = "第 " + curSeason + " 季 · 共 " + displayPool.Count + " 集",
                         FontSize = 13,
                         Foreground = CinemaTheme.Muted2Brush,
                         VerticalAlignment = VerticalAlignment.Center
@@ -1306,7 +1580,7 @@ namespace QuarkBoxNative
                 }
 
                 grid.Children.Clear();
-                var eps = item.Files.Where(delegate(MediaFile f) { return (f.Season ?? item.Season ?? 1) == curSeason; })
+                var eps = displayPool.Where(delegate(MediaFile f) { return (f.Season ?? item.Season ?? 1) == curSeason; })
                     .OrderBy(delegate(MediaFile f) { return f.Episode ?? 0; }).ToList();
 
                 foreach (var ep in eps)
@@ -1318,7 +1592,7 @@ namespace QuarkBoxNative
                     bool finished = watched && !watching;
                     double pct = (watching && pf.Duration > 0) ? Math.Max(5, Math.Min(100, (pf.Time / pf.Duration) * 100.0)) : 0;
 
-                    var cell = new Grid { Width = 122, Height = 68 };
+                    var cell = new Grid { Width = 128, Height = 70 };
                     var inner = new StackPanel { Margin = new Thickness(12, 10, 12, 8) };
                     var top = new Grid();
                     top.Children.Add(new TextBlock
@@ -1347,6 +1621,19 @@ namespace QuarkBoxNative
                         ck.VerticalAlignment = VerticalAlignment.Center;
                         top.Children.Add(ck);
                     }
+                    else if (item.HasMultipleProviders)
+                    {
+                        bool is115Ep = string.Equals(lep.Provider, "115", StringComparison.OrdinalIgnoreCase);
+                        top.Children.Add(new TextBlock
+                        {
+                            Text = is115Ep ? "115" : "夸克",
+                            FontSize = 10,
+                            FontWeight = FontWeights.Bold,
+                            Foreground = is115Ep ? new SolidColorBrush(Color.FromRgb(147, 197, 253)) : CinemaTheme.Accent2Brush,
+                            HorizontalAlignment = HorizontalAlignment.Right,
+                            VerticalAlignment = VerticalAlignment.Center
+                        });
+                    }
                     inner.Children.Add(top);
 
                     var bot = new Grid { Margin = new Thickness(0, 6, 0, 0) };
@@ -1369,10 +1656,11 @@ namespace QuarkBoxNative
                     if (pct > 0)
                     {
                         var bar = new Grid { VerticalAlignment = VerticalAlignment.Bottom, Height = 3, Background = new SolidColorBrush(Color.FromArgb(40, 255, 255, 255)) };
-                        bar.Children.Add(new Border { HorizontalAlignment = HorizontalAlignment.Left, Width = 122 * (pct / 100.0), Background = CinemaTheme.AccentBrush });
+                        bar.Children.Add(new Border { HorizontalAlignment = HorizontalAlignment.Left, Width = 128 * (pct / 100.0), Background = CinemaTheme.AccentBrush });
                         cell.Children.Add(bar);
                     }
 
+                    var epTx = new TranslateTransform(0, 0);
                     var btn = new Button
                     {
                         Content = cell,
@@ -1382,12 +1670,23 @@ namespace QuarkBoxNative
                         BorderBrush = watching ? CinemaTheme.AccentBorderBrush : CinemaTheme.LineBrush,
                         BorderThickness = new Thickness(1),
                         Opacity = finished ? 0.72 : 1.0,
-                        ToolTip = lep.Name,
+                        ToolTip = (string.Equals(lep.Provider, "115", StringComparison.OrdinalIgnoreCase) ? "[115] " : "[夸克] ") + lep.Name,
                         Cursor = Cursors.Hand,
+                        RenderTransform = epTx,
                         Template = CinemaTheme.RoundedButtonTemplate(12)
                     };
-                    btn.MouseEnter += delegate { btn.BorderBrush = CinemaTheme.AccentBorderBrush; btn.Background = CinemaTheme.Surface2Brush; };
-                    btn.MouseLeave += delegate { btn.BorderBrush = watching ? CinemaTheme.AccentBorderBrush : CinemaTheme.LineBrush; btn.Background = watching ? CinemaTheme.AccentSoftBrush : new SolidColorBrush(Color.FromArgb(14, 255, 255, 255)); };
+                    btn.MouseEnter += delegate
+                    {
+                        btn.BorderBrush = CinemaTheme.AccentBorderBrush;
+                        btn.Background = CinemaTheme.Surface2Brush;
+                        epTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-3.0, TimeSpan.FromMilliseconds(160)) { EasingFunction = ease });
+                    };
+                    btn.MouseLeave += delegate
+                    {
+                        btn.BorderBrush = watching ? CinemaTheme.AccentBorderBrush : CinemaTheme.LineBrush;
+                        btn.Background = watching ? CinemaTheme.AccentSoftBrush : new SolidColorBrush(Color.FromArgb(14, 255, 255, 255));
+                        epTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease });
+                    };
                     btn.Click += delegate { if (onPlay != null) onPlay(item, lep.Fid); };
                     grid.Children.Add(btn);
                 }
@@ -1412,16 +1711,18 @@ namespace QuarkBoxNative
             var stack = new StackPanel();
             stack.Children.Add(new TextBlock
             {
-                Text = "片源版本 (" + item.Files.Count + ")",
+                Text = item.HasMultipleProviders ? ("多网盘片源版本 (" + item.Files.Count + ")") : ("片源版本 (" + item.Files.Count + ")"),
                 FontSize = 18,
                 FontWeight = FontWeights.Bold,
                 Foreground = CinemaTheme.TextBrush,
                 Margin = new Thickness(0, 0, 0, 16)
             });
 
+            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
             foreach (var f in item.Files)
             {
                 var lf = f;
+                bool is115File = string.Equals(lf.Provider, "115", StringComparison.OrdinalIgnoreCase);
                 var row = new Grid();
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -1432,15 +1733,35 @@ namespace QuarkBoxNative
                     Width = 38,
                     Height = 38,
                     CornerRadius = new CornerRadius(10),
-                    Background = CinemaTheme.AccentSoftBrush,
+                    Background = is115File ? new SolidColorBrush(Color.FromArgb(42, 99, 130, 246)) : CinemaTheme.AccentSoftBrush,
                     Margin = new Thickness(0, 0, 14, 0),
-                    Child = CinemaTheme.MakeIcon("film", 18, CinemaTheme.AccentBrush)
+                    Child = CinemaTheme.MakeIcon("film", 18, is115File ? new SolidColorBrush(Color.FromRgb(147, 197, 253)) : CinemaTheme.AccentBrush)
                 };
                 Grid.SetColumn(ic, 0);
                 row.Children.Add(ic);
 
                 var tx = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-                tx.Children.Add(new TextBlock { Text = lf.Name, FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = CinemaTheme.TextBrush, TextTrimming = TextTrimming.CharacterEllipsis });
+                var nameRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                nameRow.Children.Add(new Border
+                {
+                    CornerRadius = new CornerRadius(5),
+                    Background = is115File ? new SolidColorBrush(Color.FromArgb(45, 99, 130, 246)) : CinemaTheme.AccentSoftBrush,
+                    BorderBrush = is115File ? new SolidColorBrush(Color.FromArgb(115, 99, 130, 246)) : CinemaTheme.AccentBorderBrush,
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(6, 1, 6, 1),
+                    Margin = new Thickness(0, 0, 8, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = new TextBlock
+                    {
+                        Text = is115File ? "115" : "夸克",
+                        FontSize = 10.5,
+                        FontWeight = FontWeights.Bold,
+                        Foreground = is115File ? new SolidColorBrush(Color.FromRgb(147, 197, 253)) : CinemaTheme.Accent2Brush
+                    }
+                });
+                nameRow.Children.Add(new TextBlock { Text = lf.Name, FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = CinemaTheme.TextBrush, TextTrimming = TextTrimming.CharacterEllipsis });
+                tx.Children.Add(nameRow);
+
                 string meta = string.Join(" · ", new[]
                 {
                     lf.Quality != null ? lf.Quality.Resolution : "",
@@ -1457,6 +1778,7 @@ namespace QuarkBoxNative
                 Grid.SetColumn(playIc, 2);
                 row.Children.Add(playIc);
 
+                var varTx = new TranslateTransform(0, 0);
                 var btn = new Button
                 {
                     Content = row,
@@ -1467,10 +1789,21 @@ namespace QuarkBoxNative
                     BorderBrush = CinemaTheme.LineBrush,
                     BorderThickness = new Thickness(1),
                     Cursor = Cursors.Hand,
+                    RenderTransform = varTx,
                     Template = CinemaTheme.RoundedButtonTemplate(12)
                 };
-                btn.MouseEnter += delegate { btn.BorderBrush = CinemaTheme.AccentBorderBrush; btn.Background = CinemaTheme.Surface2Brush; };
-                btn.MouseLeave += delegate { btn.BorderBrush = CinemaTheme.LineBrush; btn.Background = new SolidColorBrush(Color.FromArgb(12, 255, 255, 255)); };
+                btn.MouseEnter += delegate
+                {
+                    btn.BorderBrush = CinemaTheme.AccentBorderBrush;
+                    btn.Background = CinemaTheme.Surface2Brush;
+                    varTx.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(4.0, TimeSpan.FromMilliseconds(160)) { EasingFunction = ease });
+                };
+                btn.MouseLeave += delegate
+                {
+                    btn.BorderBrush = CinemaTheme.LineBrush;
+                    btn.Background = new SolidColorBrush(Color.FromArgb(12, 255, 255, 255));
+                    varTx.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease });
+                };
                 btn.Click += delegate { if (onPlay != null) onPlay(item, lf.Fid); };
                 stack.Children.Add(btn);
             }

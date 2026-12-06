@@ -1179,6 +1179,12 @@ fun SettingsScreen(
                     checked = prefs.autoLandscapeOnPhone,
                     onCheckedChange = { v -> onUpdatePrefs { it.copy(autoLandscapeOnPhone = v) } }
                 )
+                SettingsToggleRow(
+                    title = "TV / 投影仪大屏遥控模式",
+                    subtitle = "电视与投影仪自动开启 10 英尺安全边距与遥控器焦点；普通盒子或平板也可手动启用",
+                    checked = prefs.tvModeOverride,
+                    onCheckedChange = { v -> onUpdatePrefs { it.copy(tvModeOverride = v) } }
+                )
             }
 
             Spacer(Modifier.height(14.dp))

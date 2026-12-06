@@ -70,26 +70,42 @@ struct RootShellView: View {
             if let session = app.playingSession {
                 PlayerView(session: session)
                     .id(session.file.fid)
+                    .transition(.opacity)
             } else if !app.isLoggedIn {
                 LoginView()
+                    .transition(.opacity)
             } else {
                 ZStack(alignment: .top) {
-                    if let detail = app.selectedItem {
-                        DetailView(item: detail)
-                    } else {
-                        switch app.activeTab {
-                        case .home: HomeView()
-                        case .library: LibraryView()
-                        case .settings: SettingsView()
+                    Group {
+                        if let detail = app.selectedItem {
+                            DetailView(item: detail)
+                                .id("detail-\(detail.id)")
+                                .transition(.opacity.combined(with: .scale(scale: 0.975)).combined(with: .offset(y: 12)))
+                        } else {
+                            switch app.activeTab {
+                            case .home:
+                                HomeView()
+                                    .transition(.opacity.combined(with: .offset(y: 10)))
+                            case .library:
+                                LibraryView()
+                                    .transition(.opacity.combined(with: .offset(y: 10)))
+                            case .settings:
+                                SettingsView()
+                                    .transition(.opacity.combined(with: .offset(y: 10)))
+                            }
                         }
                     }
+                    .animation(.spring(response: 0.34, dampingFraction: 0.86), value: app.selectedItem?.id)
+                    .animation(.easeOut(duration: 0.24), value: app.activeTab)
 
                     floatingTopBar
                 }
+                .transition(.opacity)
             }
 
             if app.showSearch {
                 SearchOverlayView()
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
             }
 
             // Global Toast
@@ -108,8 +124,12 @@ struct RootShellView: View {
                         .padding(.bottom, 28)
                 }
                 .allowsHitTesting(false)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .animation(.easeOut(duration: 0.24), value: app.playingSession != nil)
+        .animation(.easeOut(duration: 0.2), value: app.showSearch)
+        .animation(.spring(response: 0.32, dampingFraction: 0.85), value: app.toastMessage)
         .sheet(isPresented: $app.showCookieSheet) {
             CookieLoginSheet(provider: app.cookieSheetProvider).environmentObject(app)
         }

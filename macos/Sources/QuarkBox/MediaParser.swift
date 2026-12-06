@@ -18,7 +18,9 @@ public enum MediaParser {
     private static let personalFilePattern = "^(VID|IMG|MOV|PXL|DCIM|WX|MMexport|wx_camera|ScreenRecord|Screenshot|RPReplay|Record|Camera|douyin|kuaishou|bili|lv_0)[_\\-\\s]?\\d+"
     private static let personalPathPattern = "(微信视频|手机备份|相册备份|相机胶卷|录屏|屏幕录制|行车记录|监控录像|直播回放|抖音|快手|小红书|教程|网课|培训|讲座|公开课|考研|考公|真题|课件|作业|会议录像|演示视频|素材库|剪辑素材|模板|短视频)"
     private static let courseEpPattern = "第\\s*\\d{1,3}\\s*[讲节课章]"
-    private static let genericDirPattern = "^(来自[：:]分享|我的网盘|全部文件|电影|电视剧|剧集|连续剧|美剧|韩剧|日剧|英剧|国剧|国产剧|港剧|台剧|动漫|动画|番剧|国漫|日漫|纪录片|综艺|合集|全集|系列|全系列|正片|视频|影视|资源|收藏|下载|未分类|新建文件夹|高分电影|蓝光|原盘|国语|粤语|英语|双语|中字|外挂字幕|内嵌字幕|内封字幕|字幕|未删减|修复版|高码率|剧场版|真人版|bdmv|stream|video_ts|extras?|bonus|specials?|sp|4k|2k|1080p|1020p|720p|hdr|sdr|uhd)$"
+    private static let genericDirPattern = "^(来自[：:]分享|我的网盘|全部文件|夸克全部文件|115\\s*全部文件|115\\s*根目录|夸克根目录|网盘根目录|我的资源|影视库|影视资源|电影合集|剧集合集|电视剧合集|动漫合集|综艺合集|纪录片合集|电影|电视剧|剧集|连续剧|美剧|韩剧|日剧|英剧|国剧|国产剧|港剧|台剧|动漫|动画|番剧|国漫|日漫|纪录片|综艺|合集|全集|系列|全系列|正片|视频|影视|资源|收藏|下载|未分类|新建文件夹|高分电影|蓝光|原盘|国语|粤语|英语|双语|中字|外挂字幕|内嵌字幕|内封字幕|字幕|未删减|修复版|高码率|剧场版|真人版|quarkbox|media|movies?|tv\\s*shows?|series|anime|videos?|downloads?|bdmv|stream|video_ts|extras?|bonus|specials?|sp|4k|2k|1080p|1020p|720p|hdr|sdr|uhd)$"
+    private static let genericFileStemPattern = "^(movie|video|film|main|feature|clip|media|play|stream|full|hd|uhd|bd|raw|正片|全集|主视频|视频|电影|完整版|未删减|高码率|蓝光|原盘|国语|粤语|英语|双语|中字)$"
+    private static let movieCollectionDirPattern = "(电影|影史|豆瓣|top\\s*\\d+|排行榜|佳片|经典|片单|合集|全系列|系列|导演作品)"
     private static let seasonDirPattern = "^(?:[Ss](?:eason)?\\s*0?(\\d{1,2})|第\\s*(\\d{1,2}|[一二三四五六七八九十]+)\\s*季)$"
     private static let sequelPartPattern = "第\\s*(\\d{1,2}|[一二三四五六七八九十]+)\\s*部"
     private static let collectionBundlePattern = "(全系列|合集|全\\d+-\\d+部|全\\d+部|\\+[^+]+\\+)"
@@ -78,15 +80,45 @@ public enum MediaParser {
         return t
     }
 
+    private static func extractTitleFromBrackets(_ raw: String) -> String {
+        guard !raw.isEmpty,
+              let re = try? NSRegularExpression(pattern: "[\\[【「『《]([^\\]】」』》]+)[\\]】」』》]") else { return "" }
+        let ms = re.matches(in: raw, range: NSRange(raw.startIndex..., in: raw))
+        var fallbackEn = ""
+        for m in ms {
+            guard let r = Range(m.range(at: 1), in: raw) else { continue }
+            let v = String(raw[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if v.count < 2 { continue }
+            if v.allSatisfy({ $0.isNumber }) { continue }
+            if matches(seasonDirPattern, in: v) || matches(genericDirPattern, in: v) { continue }
+            var stripped = replaceRegex(editionTokenPattern, in: v, with: " ")
+            stripped = replaceRegex("[\\s\\p{P}\\p{S}\\d]+", in: stripped, with: "")
+            if stripped.count < 2 || matches(genericDirPattern, in: stripped) { continue }
+            if matches("^(?:压制|字幕组|官译|国英|国粤|中英|双语|简英|繁英|内嵌|内封|外挂|特效|弹幕|高码|修复|未删减|蓝光|原盘|杜比|无水印)", in: v) {
+                continue
+            }
+            if hasCjk(v) { return v }
+            if fallbackEn.isEmpty { fallbackEn = v }
+        }
+        return fallbackEn
+    }
+
     public static func isTechnicalOrEditionOnly(_ folderName: String) -> Bool {
         let s = folderName.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.isEmpty { return true }
         if matches(genericDirPattern, in: s) || matches(seasonDirPattern, in: s) { return true }
+        if matches("^(?:[Ee][Pp]?0*\\d{1,4}|[Ss]0*\\d{1,2}[Ee][Pp]?0*\\d{1,4}|0*\\d{1,3}\\s*[集话話])$", in: s) { return true }
         var stripped = replaceRegex("\\[[^\\]]*\\]|【[^】]*】|\\([^\\)]*\\)|（[^）]*）", in: s, with: " ")
         stripped = replaceRegex(editionTokenPattern, in: stripped, with: " ")
+        let keepDigits = replaceRegex("[\\s\\p{P}\\p{S}]+", in: stripped, with: "")
+        if matches("^(?:19|20)\\d{2}$", in: keepDigits),
+           let yrRe = try? NSRegularExpression(pattern: "(?<!\\d)(?:19|20)\\d{2}(?!\\d)") {
+            let yrCount = yrRe.numberOfMatches(in: s, range: NSRange(s.startIndex..., in: s))
+            if matches("[\\(（]\\s*(?:19|20)\\d{2}\\s*[\\)）]", in: s) || yrCount >= 2 { return false }
+        }
         stripped = replaceRegex("[\\s\\p{P}\\p{S}\\d]+", in: stripped, with: "")
-        if stripped.count < 2 { return true }
-        return matches(genericDirPattern, in: stripped)
+        if stripped.count >= 2 && !matches(genericDirPattern, in: stripped) { return false }
+        return extractTitleFromBrackets(s).count < 2
     }
 
     private static func matches(_ pattern: String, in text: String, caseInsensitive: Bool = true) -> Bool {
@@ -210,7 +242,8 @@ public enum MediaParser {
         }
         var tvClusterDirs: [String: [String: Int]] = [:]
         for (d, list) in byDir where list.count >= 2 {
-            if let inferred = inferDirectoryEpisodeCluster(list) {
+            let rawDir = dirOfRaw(list[0].path)
+            if let inferred = inferDirectoryEpisodeCluster(list, dirPath: rawDir) {
                 tvClusterDirs[d] = inferred
             }
         }
@@ -243,6 +276,14 @@ public enum MediaParser {
                 isTv = true
                 episode = clusterEp
                 season = extractSeasonFromPath(vf.path) ?? 1
+            }
+            if !isTv, let (singleEp, singlePre) = parseLooseEpisodeNumber(baseName), singlePre.isEmpty {
+                let pathSeason = extractSeasonFromPath(vf.path)
+                if pathSeason != nil || matches(tvPathHintPattern, in: vf.path) {
+                    isTv = true
+                    episode = singleEp
+                    season = pathSeason ?? 1
+                }
             }
 
             let year = parseBestYear(baseName, fullPath: vf.path)
@@ -317,7 +358,7 @@ public enum MediaParser {
 
     public static func deduplicateTvEpisodes(_ files: [MediaFile]) -> [MediaFile] {
         guard files.count > 1 else { return files }
-        var bestBySe: [String: MediaFile] = [:]
+        var bestByKey: [String: MediaFile] = [:]
         var order: [String] = []
         var noSe: [MediaFile] = []
 
@@ -326,20 +367,46 @@ public enum MediaParser {
                 noSe.append(f)
                 continue
             }
-            let k = "\(f.season ?? 1):\(ep)"
-            if let cur = bestBySe[k] {
+            let prov = f.provider.isEmpty ? "quark" : f.provider.lowercased()
+            let k = "\(prov):\(f.season ?? 1):\(ep)"
+            if let cur = bestByKey[k] {
                 if scoreTvEditionFile(f) > scoreTvEditionFile(cur) {
-                    bestBySe[k] = f
+                    bestByKey[k] = f
                 }
             } else {
-                bestBySe[k] = f
+                bestByKey[k] = f
                 order.append(k)
             }
         }
-        return order.compactMap { bestBySe[$0] } + noSe
+        return order.compactMap { bestByKey[$0] } + noSe
     }
 
-    private static func scoreTvEditionFile(_ f: MediaFile) -> Int {
+    public static func collapseBestEpisodeAcrossProviders(_ files: [MediaFile]) -> [MediaFile] {
+        guard files.count > 1 else { return files }
+        var bestBySe: [String: MediaFile] = [:]
+        var noSe: [MediaFile] = []
+        for f in files {
+            guard let ep = f.episode else {
+                noSe.append(f)
+                continue
+            }
+            let k = "\(f.season ?? 1):\(ep)"
+            if let cur = bestBySe[k] {
+                if scoreTvEditionFile(f) > scoreTvEditionFile(cur) { bestBySe[k] = f }
+            } else {
+                bestBySe[k] = f
+            }
+        }
+        return (Array(bestBySe.values) + noSe).sorted { a, b in
+            let sa = a.season ?? 1, sb = b.season ?? 1
+            if sa != sb { return sa < sb }
+            let ea = a.episode ?? 0, eb = b.episode ?? 0
+            if ea != eb { return ea < eb }
+            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+        }
+    }
+
+    public static func scoreTvEditionFile(_ f: MediaFile) -> Int {
         var sc = 0
         switch f.quality.resolution {
         case "4K": sc += 45
@@ -373,7 +440,7 @@ public enum MediaParser {
         return false
     }
 
-    private static func inferDirectoryEpisodeCluster(_ dirFiles: [QuarkFileEntry]) -> [String: Int]? {
+    private static func inferDirectoryEpisodeCluster(_ dirFiles: [QuarkFileEntry], dirPath: String) -> [String: Int]? {
         if dirFiles.contains(where: { matches(sequelPartPattern, in: $0.name) }) { return nil }
         let distinctYears = Set(dirFiles.compactMap { parseYearFromSingle(($0.name as NSString).deletingPathExtension) })
         if distinctYears.count >= 2 { return nil }
@@ -401,7 +468,7 @@ public enum MediaParser {
         }
         if extracted.count >= 2 && Double(extracted.count) >= Double(dirFiles.count) * 0.7 {
             let uniq = Set(extracted.values)
-            if uniq.count < extracted.count { return nil }
+            if uniq.count < 2 { return nil }
             guard let minEp = uniq.min(), let maxEp = uniq.max(), minEp >= 0, minEp <= 500, maxEp <= 1500 else { return nil }
             let nonEmpty = prefixes.filter { !$0.isEmpty }
             if nonEmpty.isEmpty { return extracted }
@@ -409,12 +476,24 @@ public enum MediaParser {
             for p in nonEmpty { counts[p, default: 0] += 1 }
             let dominant = counts.values.max() ?? 0
             if Double(dominant) >= Double(nonEmpty.count) * 0.65 { return extracted }
+
+            let parentLeaf = (dirPath as NSString).lastPathComponent
+            let hasSeasonOrTvHint = extractSeasonFromPath(dirPath) != nil || matches(tvPathHintPattern, in: dirPath)
+            let isSpecificShowDir = !parentLeaf.isEmpty
+                && !isTechnicalOrEditionOnly(parentLeaf)
+                && !matches(collectionBundlePattern, in: parentLeaf)
+                && !matches(movieCollectionDirPattern, in: parentLeaf)
+            let isContiguousSeq = uniq.count >= 3 && minEp <= 2 && maxEp <= uniq.count + 4
+            if (hasSeasonOrTvHint && minEp <= 5) || (isSpecificShowDir && isContiguousSeq) {
+                return extracted
+            }
         }
         return nil
     }
 
     private static func parseLooseEpisodeNumber(_ baseName: String) -> (Int, String)? {
-        let stripped = stripTechnicalTags(baseName).trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedTags = replaceRegex("[\\[【\\(（][^\\]】\\)）]*(?:4k|2k|1080[pi]|720p|hdr|sdr|hevc|x265|x264|中字|双语|国语|粤语|字幕|修复|未删减|高码|蓝光|原盘|WEB)[^\\]】\\)）]*[\\]】\\)）]", in: baseName, with: " ")
+        let stripped = stripTechnicalTags(cleanedTags).trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n-_.·"))
         if stripped.isEmpty { return nil }
         if let g = firstGroups("^0*(\\d{1,3})$", in: stripped), let n = Int(g[1]), n >= 1, n <= 999, !resolutionNums.contains(n) {
             return (n, "")
@@ -438,15 +517,22 @@ public enum MediaParser {
         var folderCand = ""
         var folderRaw = ""
         var folderScore = -999
+        var rootFallbackCand = ""
+        var rootFallbackRaw = ""
         if segs.count >= 2 {
             let lastDir = segs.count - 2
             let lowerBound = max(0, lastDir - 4)
             for i in stride(from: lastDir, through: lowerBound, by: -1) {
                 let seg = segs[i].trimmingCharacters(in: .whitespacesAndNewlines)
-                if i == 0 && segs.count >= 3 && !normRoot.isEmpty && normalizeKey(seg) == normRoot { continue }
                 if isTechnicalOrEditionOnly(seg) { continue }
                 let cleaned = cleanFolderCandidate(seg, isTv: isTv)
-                if cleaned.count < 2 || isTechnicalOrEditionOnly(cleaned) { continue }
+                let cleanedIsYearTitle = cleaned.count == 4 && cleaned.allSatisfy({ $0.isNumber }) && (cleaned.hasPrefix("19") || cleaned.hasPrefix("20"))
+                if cleaned.count < 2 || (!cleanedIsYearTitle && isTechnicalOrEditionOnly(cleaned)) { continue }
+                if i == 0 && segs.count >= 3 && !normRoot.isEmpty && normalizeKey(seg) == normRoot {
+                    rootFallbackCand = cleaned
+                    rootFallbackRaw = seg
+                    continue
+                }
                 let depthFromFile = lastDir - i
                 let sc = scoreTitleCandidate(cleaned, raw: seg) - depthFromFile * 4
                 if sc > folderScore {
@@ -456,11 +542,23 @@ public enum MediaParser {
                 }
             }
         }
+        if folderCand.isEmpty && !rootFallbackCand.isEmpty {
+            folderCand = rootFallbackCand
+            folderRaw = rootFallbackRaw
+            folderScore = scoreTitleCandidate(folderCand, raw: folderRaw)
+        }
 
         let fileScore = scoreTitleCandidate(fileCand, raw: baseName)
         let allDigits = !fileCand.isEmpty && fileCand.allSatisfy { $0.isNumber }
+        let isYearTitle = allDigits && fileCand.count == 4 && (fileCand.hasPrefix("19") || fileCand.hasPrefix("20"))
+        let isGenericOrEmptyFile = fileCand.count < 2
+            || (allDigits && !isYearTitle)
+            || matches(genericFileStemPattern, in: fileCand)
+            || isTechnicalOrEditionOnly(fileCand)
+        let isBareEpPrefixedTvFile = isTv && matches("^0*\\d{1,3}(?:[\\s._\\-]+|$)", in: baseName.trimmingCharacters(in: .whitespacesAndNewlines))
+
         let chosenRaw: String
-        if fileCand.count < 2 || allDigits {
+        if isGenericOrEmptyFile || (isBareEpPrefixedTvFile && !folderCand.isEmpty) {
             chosenRaw = folderCand.isEmpty ? fileCand : folderCand
         } else if isTv && !folderCand.isEmpty && folderScore >= fileScore + 15 {
             chosenRaw = folderCand
@@ -474,7 +572,7 @@ public enum MediaParser {
         if !hasCjk(primary) && hasCjk(folderCand) && !isObfuscatedText(folderRaw) && !matches(collectionBundlePattern, in: folderRaw) {
             let (fPrim, _) = splitBilingualTitle(folderCand)
             if fPrim.count >= 2 {
-                if enAlias.isEmpty { enAlias = primary }
+                if enAlias.isEmpty && !matches(genericFileStemPattern, in: primary) { enAlias = primary }
                 if (!isTv && !matches(sequelPartPattern, in: fPrim)) || isTv {
                     primary = fPrim
                 }
@@ -485,8 +583,10 @@ public enum MediaParser {
 
     private static func scoreTitleCandidate(_ cleaned: String, raw: String) -> Int {
         if cleaned.count < 2 { return -100 }
-        if cleaned.allSatisfy({ $0.isNumber }) { return -90 }
-        if isTechnicalOrEditionOnly(cleaned) { return -85 }
+        let allDigits = cleaned.allSatisfy({ $0.isNumber })
+        let isYearTitle = allDigits && cleaned.count == 4 && (cleaned.hasPrefix("19") || cleaned.hasPrefix("20"))
+        if allDigits && !isYearTitle { return -90 }
+        if !isYearTitle && (matches(genericFileStemPattern, in: cleaned) || isTechnicalOrEditionOnly(cleaned)) { return -85 }
         var sc = 20
         if isObfuscatedText(raw) { sc -= 60 }
         if matches(collectionBundlePattern, in: raw) { sc -= 55 }
@@ -528,7 +628,12 @@ public enum MediaParser {
             let s = extractSeasonFromPath(fullPath.isEmpty ? name : fullPath) ?? 1
             return (true, s, e)
         }
-        if let g = firstGroups("(?:^|[\\s._\\-\\[\\(])[Ee][Pp]?(\\d{1,3})(?:$|[\\s._\\-\\]\\)])", in: name),
+        if let g = firstGroups("(?:^|[\\s._\\-\\[\\(【（])0*(\\d{1,3})\\s*[集话話](?:$|[\\s._\\-\\]\\)】）])", in: name),
+           let e = Int(g[1]) {
+            let s = extractSeasonFromPath(fullPath.isEmpty ? name : fullPath) ?? 1
+            return (true, s, e)
+        }
+        if let g = firstGroups("(?:^|[\\s._\\-\\[\\(【（])[Ee][Pp]?0*(\\d{1,3})(?:$|[\\s._\\-\\]\\)】）\\u4e00-\\u9fa5])", in: name),
            let e = Int(g[1]) {
             let s = extractSeasonFromPath(fullPath.isEmpty ? name : fullPath) ?? 1
             return (true, s, e)
@@ -616,7 +721,9 @@ public enum MediaParser {
         s = replaceRegex("[\\(（]\\s*(19[4-9]\\d|20[0-3]\\d)(?:-\\d{1,2})?\\s*[\\)）].*$", in: s, with: "")
         s = replaceRegex("[Ss]\\d{1,2}\\s*[Ee][Pp]?\\d{1,4}.*$", in: s, with: "")
         s = replaceRegex("第\\s*\\d{1,3}\\s*[集话話].*$", in: s, with: "")
-        s = replaceRegex("(?<!\\d)(19[4-9]\\d|20[0-3]\\d)(?!\\d).*$", in: s, with: "")
+        s = replaceRegex("(?:^|[\\s._\\-])0*\\d{1,3}\\s*[集话話](?:$|[\\s._\\-].*$)", in: s, with: "")
+        s = replaceRegex("(?:^|[\\s._\\-])[Ee][Pp]?0*\\d{1,4}(?:$|[\\s._\\-\\u4e00-\\u9fa5].*$)", in: s, with: "")
+        s = replaceRegex("(?<=\\S)\\s*(?<!\\d)(19[4-9]\\d|20[0-3]\\d)(?!\\d).*$", in: s, with: "")
         s = stripTechnicalTags(s)
         s = replaceRegex("[._]+", in: s, with: " ")
         s = collapseSpacedCjk(s)
@@ -624,20 +731,35 @@ public enum MediaParser {
     }
 
     private static func cleanFolderCandidate(_ folderName: String, isTv: Bool) -> String {
-        var s = folderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTrim = folderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        var s = rawTrim
         s = replaceRegex("^[A-Za-z]\\s+(?=[\\u4e00-\\u9fa5《\\[【])", in: s, with: "", caseInsensitive: false)
         s = replaceRegex("《([^》]+)》", in: s, with: "$1 ")
         s = replaceRegex("\\[[^\\]]*\\]|【[^】]*】|「[^」]*」|『[^』]*』", in: s, with: " ")
         s = replaceRegex("[\\(（]\\s*(19[4-9]\\d|20[0-3]\\d)(?:-\\d{1,2})?\\s*[\\)）].*$", in: s, with: "")
         s = replaceRegex("[\\(（][^\\)）]*(已更新|全\\d+集|共\\d+集|全\\d+季|共\\d+季|全?\\d+-\\d+季|4k|1080|1020|hdr|未删减|修复|字幕|弹幕)[^\\)）]*[\\)）]", in: s, with: " ")
         s = stripTechnicalTags(s)
-        s = replaceRegex("(?<!\\d)(19[4-9]\\d|20[0-3]\\d)(?!\\d).*$", in: s, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        s = replaceRegex("(?<=\\S)\\s*(?<!\\d)(19[4-9]\\d|20[0-3]\\d)(?!\\d).*$", in: s, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
         if isTv {
             s = replaceRegex("[\\s·:：\\-]*(?:第\\s*(?:\\d{1,2}|[一二三四五六七八九十]+)\\s*季|Season\\s*\\d{1,2}|S0?\\d{1,2})\\s*$", in: s, with: "")
         }
         s = replaceRegex("[._]+", in: s, with: " ")
         s = collapseSpacedCjk(s)
-        return replaceRegex("\\s+", in: s, with: " ").trimmingCharacters(in: CharacterSet(charactersIn: " -_.：:·(（"))
+        let cleaned = replaceRegex("\\s+", in: s, with: " ").trimmingCharacters(in: CharacterSet(charactersIn: " -_.：:·(（"))
+        if cleaned.count < 2 || isTechnicalOrEditionOnly(cleaned) {
+            let fromBracket = extractTitleFromBrackets(rawTrim)
+            if fromBracket.count >= 2 {
+                var b = stripTechnicalTags(fromBracket)
+                b = replaceRegex("(?<=\\S)\\s*(?<!\\d)(19[4-9]\\d|20[0-3]\\d)(?!\\d).*$", in: b, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if isTv {
+                    b = replaceRegex("[\\s·:：\\-]*(?:第\\s*(?:\\d{1,2}|[一二三四五六七八九十]+)\\s*季|Season\\s*\\d{1,2}|S0?\\d{1,2})\\s*$", in: b, with: "")
+                }
+                b = collapseSpacedCjk(replaceRegex("[._]+", in: b, with: " "))
+                b = replaceRegex("\\s+", in: b, with: " ").trimmingCharacters(in: CharacterSet(charactersIn: " -_.：:·(（"))
+                if b.count >= 2 { return b }
+            }
+        }
+        return cleaned
     }
 
     public static func normalizeKey(_ s: String) -> String {

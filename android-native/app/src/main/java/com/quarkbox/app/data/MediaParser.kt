@@ -48,7 +48,15 @@ object MediaParser {
     private val courseEpisodeRegex = Regex("""第\s*\d{1,3}\s*[讲节课章]""")
 
     private val genericDirRegex = Regex(
-        """^(来自[：:]分享|我的网盘|全部文件|电影|电视剧|剧集|连续剧|美剧|韩剧|日剧|英剧|国剧|国产剧|港剧|台剧|动漫|动画|番剧|国漫|日漫|纪录片|综艺|合集|全集|系列|全系列|正片|视频|影视|资源|收藏|下载|未分类|新建文件夹|高分电影|蓝光|原盘|国语|粤语|英语|双语|中字|外挂字幕|内嵌字幕|内封字幕|字幕|未删减|修复版|高码率|剧场版|真人版|bdmv|stream|video_ts|extras?|bonus|specials?|sp|4k|2k|1080p|1020p|720p|hdr|sdr|uhd)$""",
+        """^(来自[：:]分享|我的网盘|全部文件|夸克全部文件|115\s*全部文件|115\s*根目录|夸克根目录|网盘根目录|我的资源|影视库|影视资源|电影合集|剧集合集|电视剧合集|动漫合集|综艺合集|纪录片合集|电影|电视剧|剧集|连续剧|美剧|韩剧|日剧|英剧|国剧|国产剧|港剧|台剧|动漫|动画|番剧|国漫|日漫|纪录片|综艺|合集|全集|系列|全系列|正片|视频|影视|资源|收藏|下载|未分类|新建文件夹|高分电影|蓝光|原盘|国语|粤语|英语|双语|中字|外挂字幕|内嵌字幕|内封字幕|字幕|未删减|修复版|高码率|剧场版|真人版|quarkbox|media|movies?|tv\s*shows?|series|anime|videos?|downloads?|bdmv|stream|video_ts|extras?|bonus|specials?|sp|4k|2k|1080p|1020p|720p|hdr|sdr|uhd)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val genericFileStemRegex = Regex(
+        """^(movie|video|film|main|feature|clip|media|play|stream|full|hd|uhd|bd|raw|正片|全集|主视频|视频|电影|完整版|未删减|高码率|蓝光|原盘|国语|粤语|英语|双语|中字)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val movieCollectionDirRegex = Regex(
+        """(电影|影史|豆瓣|top\s*\d+|排行榜|佳片|经典|片单|合集|全系列|系列|导演作品)""",
         RegexOption.IGNORE_CASE
     )
     private val seasonDirRegex = Regex(
@@ -121,15 +129,42 @@ object MediaParser {
         return t
     }
 
+    private fun extractTitleFromBrackets(raw: String): String {
+        if (raw.isEmpty()) return ""
+        val matches = Regex("""[\[【「『《]([^\]】」』》]+)[\]】」』》]""").findAll(raw)
+        var fallbackEn = ""
+        for (m in matches) {
+            val v = m.groupValues[1].trim()
+            if (v.length < 2) continue
+            if (v.all { it.isDigit() }) continue
+            if (seasonDirRegex.matches(v) || genericDirRegex.matches(v)) continue
+            var stripped = editionTokenRegex.replace(v, " ")
+            stripped = Regex("""[\s\p{P}\p{S}\d]+""").replace(stripped, "")
+            if (stripped.length < 2 || genericDirRegex.matches(stripped)) continue
+            if (Regex("""^(?:压制|字幕组|官译|国英|国粤|中英|双语|简英|繁英|内嵌|内封|外挂|特效|弹幕|高码|修复|未删减|蓝光|原盘|杜比|无水印)""", RegexOption.IGNORE_CASE).containsMatchIn(v)) {
+                continue
+            }
+            if (hasCjk(v)) return v
+            if (fallbackEn.isEmpty()) fallbackEn = v
+        }
+        return fallbackEn
+    }
+
     fun isTechnicalOrEditionOnly(folderName: String): Boolean {
         val s = folderName.trim()
         if (s.isEmpty()) return true
         if (genericDirRegex.matches(s) || seasonDirRegex.matches(s)) return true
+        if (Regex("""^(?:[Ee][Pp]?0*\d{1,4}|[Ss]0*\d{1,2}[Ee][Pp]?0*\d{1,4}|0*\d{1,3}\s*[集话話])$""").matches(s)) return true
         var stripped = Regex("""\[[^\]]*]|【[^】]*】|\([^)]*\)|（[^）]*）""").replace(s, " ")
         stripped = editionTokenRegex.replace(stripped, " ")
+        val keepDigits = Regex("""[\s\p{P}\p{S}]+""").replace(stripped, "")
+        if (Regex("""^(?:19|20)\d{2}$""").matches(keepDigits) &&
+            (Regex("""[\(（]\s*(?:19|20)\d{2}\s*[\)）]""").containsMatchIn(s) ||
+                Regex("""(?<!\d)(?:19|20)\d{2}(?!\d)""").findAll(s).count() >= 2)
+        ) return false
         stripped = Regex("""[\s\p{P}\p{S}\d]+""").replace(stripped, "")
-        if (stripped.length < 2) return true
-        return genericDirRegex.matches(stripped)
+        if (stripped.length >= 2 && !genericDirRegex.matches(stripped)) return false
+        return extractTitleFromBrackets(s).length < 2
     }
 
     fun parseQuality(name: String, parentFolder: String = ""): MediaQuality {
@@ -229,7 +264,8 @@ object MediaParser {
 
         for ((dirLower, dirFiles) in byDir) {
             if (dirFiles.size < 2) continue
-            val inferred = inferDirectoryEpisodeCluster(dirFiles)
+            val rawDir = parentDir(dirFiles.first().path)
+            val inferred = inferDirectoryEpisodeCluster(dirFiles, rawDir)
             if (inferred != null) {
                 tvClusterDirs[dirLower] = inferred
             }
@@ -261,9 +297,16 @@ object MediaParser {
 
             val explicitSe = parseExplicitSeasonEpisode(baseName, vf.path)
             val clusterEp = dirCluster?.get(vf.fid)
-            val isTv = explicitSe != null || clusterEp != null
-            val season = explicitSe?.first ?: if (isTv) (extractSeasonFromPath(vf.path) ?: 1) else null
-            val episode = explicitSe?.second ?: clusterEp
+            val singleLooseEp = if (explicitSe == null && clusterEp == null) {
+                val loose = parseLooseEpisodeNumber(baseName)
+                val pathSeason = extractSeasonFromPath(vf.path)
+                if (loose != null && loose.second.isEmpty() && (pathSeason != null || tvPathHintRegex.containsMatchIn(vf.path))) {
+                    (pathSeason ?: 1) to loose.first
+                } else null
+            } else null
+            val isTv = explicitSe != null || clusterEp != null || singleLooseEp != null
+            val season = explicitSe?.first ?: singleLooseEp?.first ?: if (isTv) (extractSeasonFromPath(vf.path) ?: 1) else null
+            val episode = explicitSe?.second ?: clusterEp ?: singleLooseEp?.second
 
             val year = parseBestYear(baseName, vf.path)
             val extracted = extractBestTitleAndAlias(baseName, vf.path, isTv, rootName)
@@ -349,6 +392,26 @@ object MediaParser {
 
     fun deduplicateTvEpisodes(files: List<MediaFile>): List<MediaFile> {
         if (files.size <= 1) return files
+        val bestByKey = LinkedHashMap<String, MediaFile>()
+        val noSe = ArrayList<MediaFile>()
+        for (f in files) {
+            val ep = f.episode
+            if (ep == null) {
+                noSe.add(f)
+                continue
+            }
+            val prov = f.provider.ifBlank { "quark" }.lowercase()
+            val k = "$prov:${f.season ?: 1}:$ep"
+            val cur = bestByKey[k]
+            if (cur == null || scoreTvEditionFile(f) > scoreTvEditionFile(cur)) {
+                bestByKey[k] = f
+            }
+        }
+        return bestByKey.values.toList() + noSe
+    }
+
+    fun collapseBestEpisodeAcrossProviders(files: List<MediaFile>): List<MediaFile> {
+        if (files.size <= 1) return files
         val bestBySe = LinkedHashMap<String, MediaFile>()
         val noSe = ArrayList<MediaFile>()
         for (f in files) {
@@ -363,10 +426,12 @@ object MediaParser {
                 bestBySe[k] = f
             }
         }
-        return bestBySe.values.toList() + noSe
+        return (bestBySe.values.toList() + noSe).sortedWith(
+            compareBy<MediaFile>({ it.season ?: 1 }, { it.episode ?: 0 }, { it.name.lowercase() })
+        )
     }
 
-    private fun scoreTvEditionFile(f: MediaFile): Int {
+    fun scoreTvEditionFile(f: MediaFile): Int {
         var sc = when (f.quality.resolution) {
             "4K" -> 45
             "2K" -> 32
@@ -401,7 +466,7 @@ object MediaParser {
         return false
     }
 
-    private fun inferDirectoryEpisodeCluster(dirFiles: List<QuarkFileEntry>): Map<String, Int>? {
+    private fun inferDirectoryEpisodeCluster(dirFiles: List<QuarkFileEntry>, dirPath: String): Map<String, Int>? {
         if (dirFiles.any { sequelPartRegex.containsMatchIn(it.name) }) return null
         val distinctYears = dirFiles.mapNotNull { parseYearFromSingle(baseNameOf(it.name)) }.distinct()
         if (distinctYears.size >= 2) return null
@@ -431,7 +496,7 @@ object MediaParser {
 
         if (extracted.size >= 2 && extracted.size >= (dirFiles.size * 0.7)) {
             val epNums = extracted.values.toSet()
-            if (epNums.size < extracted.size) return null
+            if (epNums.size < 2) return null
             val minEp = epNums.minOrNull() ?: return null
             val maxEp = epNums.maxOrNull() ?: return null
             if (minEp !in 0..500 || maxEp > 1500) return null
@@ -440,12 +505,26 @@ object MediaParser {
             if (nonEmpty.isEmpty()) return extracted
             val dominantCount = nonEmpty.groupingBy { it }.eachCount().values.maxOrNull() ?: 0
             if (dominantCount >= (nonEmpty.size * 0.65)) return extracted
+
+            // Support per-episode subtitle filenames (`01 漫长的秋天.mkv`, `02 响亮的名字.mkv`, ...) inside a specific show/season folder
+            val parentLeaf = dirPath.substringAfterLast('/')
+            val hasSeasonOrTvHint = extractSeasonFromPath(dirPath) != null || tvPathHintRegex.containsMatchIn(dirPath)
+            val isSpecificShowDir = parentLeaf.isNotBlank() &&
+                !isTechnicalOrEditionOnly(parentLeaf) &&
+                !collectionBundleRegex.containsMatchIn(parentLeaf) &&
+                !movieCollectionDirRegex.containsMatchIn(parentLeaf)
+            val isContiguousSeq = epNums.size >= 3 && minEp <= 2 && maxEp <= epNums.size + 4
+            if ((hasSeasonOrTvHint && minEp <= 5) || (isSpecificShowDir && isContiguousSeq)) {
+                return extracted
+            }
         }
         return null
     }
 
     private fun parseLooseEpisodeNumber(baseName: String): Pair<Int, String>? {
-        val stripped = stripTechnicalTags(baseName).trim()
+        val cleanedTags = Regex("""[\[【\(（][^\]】\)）]*(?:4k|2k|1080[pi]|720p|hdr|sdr|hevc|x265|x264|中字|双语|国语|粤语|字幕|修复|未删减|高码|蓝光|原盘|WEB)[^\]】\)）]*[\]】\)）]""", RegexOption.IGNORE_CASE)
+            .replace(baseName, " ")
+        val stripped = stripTechnicalTags(cleanedTags).trim(' ', '-', '_', '.', '·')
         if (stripped.isEmpty()) return null
         Regex("""^0*(\d{1,3})$""").matchEntire(stripped)?.let { m ->
             val n = m.groupValues[1].toIntOrNull() ?: return null
@@ -481,13 +560,21 @@ object MediaParser {
         var folderCand = ""
         var folderRaw = ""
         var folderScore = -999
+        var rootFallbackCand = ""
+        var rootFallbackRaw = ""
         for (i in segments.lastIndex downTo maxOf(0, segments.lastIndex - 4)) {
             val seg = segments[i].trim()
-            if (i == 0 && segments.size >= 2 && normRoot.isNotEmpty() && normalizeKey(seg) == normRoot) continue
             if (isTechnicalOrEditionOnly(seg)) continue
 
             val cleaned = cleanFolderCandidate(seg, isTv)
-            if (cleaned.length < 2 || isTechnicalOrEditionOnly(cleaned)) continue
+            val cleanedIsYearTitle = cleaned.length == 4 && cleaned.all { it.isDigit() } && (cleaned.startsWith("19") || cleaned.startsWith("20"))
+            if (cleaned.length < 2 || (!cleanedIsYearTitle && isTechnicalOrEditionOnly(cleaned))) continue
+
+            if (i == 0 && segments.size >= 2 && normRoot.isNotEmpty() && normalizeKey(seg) == normRoot) {
+                rootFallbackCand = cleaned
+                rootFallbackRaw = seg
+                continue
+            }
 
             val depthFromFile = segments.lastIndex - i
             val sc = scoreTitleCandidate(cleaned, seg) - depthFromFile * 4
@@ -497,10 +584,23 @@ object MediaParser {
                 folderRaw = seg
             }
         }
+        if (folderCand.isBlank() && rootFallbackCand.isNotBlank()) {
+            folderCand = rootFallbackCand
+            folderRaw = rootFallbackRaw
+            folderScore = scoreTitleCandidate(folderCand, folderRaw)
+        }
 
         val fileCleanScore = scoreTitleCandidate(fileCand, baseName)
+        val allDigits = fileCand.isNotEmpty() && fileCand.all { it.isDigit() }
+        val isYearTitle = allDigits && fileCand.length == 4 && (fileCand.startsWith("19") || fileCand.startsWith("20"))
+        val isGenericOrEmptyFile = fileCand.length < 2 ||
+            (allDigits && !isYearTitle) ||
+            genericFileStemRegex.matches(fileCand) ||
+            isTechnicalOrEditionOnly(fileCand)
+        val isBareEpPrefixedTvFile = isTv && Regex("""^0*\d{1,3}(?:[\s._\-]+|$)""").containsMatchIn(baseName.trim())
+
         val chosenRaw = when {
-            fileCand.length < 2 || fileCand.all { it.isDigit() } -> folderCand.ifBlank { fileCand }
+            isGenericOrEmptyFile || (isBareEpPrefixedTvFile && folderCand.isNotBlank()) -> folderCand.ifBlank { fileCand }
             isTv && folderCand.isNotBlank() && folderScore >= fileCleanScore + 15 -> folderCand
             folderCand.isNotBlank() && fileCleanScore < 10 && folderScore > fileCleanScore -> folderCand
             else -> fileCand
@@ -513,7 +613,7 @@ object MediaParser {
         if (!hasCjk(primary) && hasCjk(folderCand) && !isObfuscatedText(folderRaw) && !collectionBundleRegex.containsMatchIn(folderRaw)) {
             val folderCjk = splitBilingualTitle(folderCand).primary
             if (folderCjk.length >= 2) {
-                if (enAlias.isBlank()) enAlias = primary
+                if (enAlias.isBlank() && !genericFileStemRegex.matches(primary)) enAlias = primary
                 if ((!isTv && !sequelPartRegex.containsMatchIn(folderCjk)) || isTv) {
                     primary = folderCjk
                 }
@@ -525,8 +625,10 @@ object MediaParser {
 
     private fun scoreTitleCandidate(cleaned: String, raw: String): Int {
         if (cleaned.length < 2) return -100
-        if (cleaned.all { it.isDigit() }) return -90
-        if (isTechnicalOrEditionOnly(cleaned)) return -85
+        val allDigits = cleaned.all { it.isDigit() }
+        val isYearTitle = allDigits && cleaned.length == 4 && (cleaned.startsWith("19") || cleaned.startsWith("20"))
+        if (allDigits && !isYearTitle) return -90
+        if (!isYearTitle && (genericFileStemRegex.matches(cleaned) || isTechnicalOrEditionOnly(cleaned))) return -85
         var sc = 20
         if (isObfuscatedText(raw)) sc -= 60
         if (collectionBundleRegex.containsMatchIn(raw)) sc -= 55
@@ -588,7 +690,12 @@ object MediaParser {
             val s = extractSeasonFromPath(fullPath) ?: 1
             return s to e
         }
-        Regex("""(?:^|[\s._\-\[\(])[Ee][Pp]?(\d{1,3})(?:$|[\s._\-\]\)])""").find(name)?.let { m ->
+        Regex("""(?:^|[\s._\-\[\(【（])0*(\d{1,3})\s*[集话話](?:$|[\s._\-\]\)】）])""").find(name)?.let { m ->
+            val e = m.groupValues[1].toIntOrNull() ?: 1
+            val s = extractSeasonFromPath(fullPath) ?: 1
+            return s to e
+        }
+        Regex("""(?:^|[\s._\-\[\(【（])[Ee][Pp]?0*(\d{1,3})(?:$|[\s._\-\]\)】）\u4e00-\u9fa5])""").find(name)?.let { m ->
             val e = m.groupValues[1].toIntOrNull() ?: 1
             val s = extractSeasonFromPath(fullPath) ?: 1
             return s to e
@@ -676,7 +783,9 @@ object MediaParser {
         s = Regex("""[\(（]\s*(19[4-9]\d|20[0-3]\d)(?:-\d{1,2})?\s*[\)）].*$""").replace(s, "")
         s = Regex("""[Ss]\d{1,2}\s*[Ee][Pp]?\d{1,4}.*$""").replace(s, "")
         s = Regex("""第\s*\d{1,3}\s*[集话話].*$""").replace(s, "")
-        s = Regex("""(?<!\d)(19[4-9]\d|20[0-3]\d)(?!\d).*$""").replace(s, "")
+        s = Regex("""(?:^|[\s._\-])0*\d{1,3}\s*[集话話](?:$|[\s._\-].*$)""").replace(s, "")
+        s = Regex("""(?:^|[\s._\-])[Ee][Pp]?0*\d{1,4}(?:$|[\s._\-\u4e00-\u9fa5].*$)""").replace(s, "")
+        s = Regex("""(?<=\S)\s*(?<!\d)(19[4-9]\d|20[0-3]\d)(?!\d).*$""").replace(s, "")
         s = stripTechnicalTags(s)
         s = Regex("""[._]+""").replace(s, " ")
         s = collapseSpacedCjk(s)
@@ -684,20 +793,35 @@ object MediaParser {
     }
 
     private fun cleanFolderCandidate(folderName: String, isTv: Boolean): String {
-        var s = folderName.trim()
+        val rawTrim = folderName.trim()
+        var s = rawTrim
         s = Regex("""^[A-Za-z]\s+(?=[\u4e00-\u9fa5《\[【])""").replace(s, "")
         s = Regex("""《([^》]+)》""").replace(s, "$1 ")
         s = Regex("""\[[^\]]*]|【[^】]*】|「[^」]*」|『[^』]*』""").replace(s, " ")
         s = Regex("""[\(（]\s*(19[4-9]\d|20[0-3]\d)(?:-\d{1,2})?\s*[\)）].*$""").replace(s, "")
         s = Regex("""[\(（][^\)）]*(已更新|全\d+集|共\d+集|全\d+季|共\d+季|全?\d+-\d+季|4k|1080|1020|hdr|未删减|修复|字幕|弹幕)[^\)）]*[\)）]""", RegexOption.IGNORE_CASE).replace(s, " ")
         s = stripTechnicalTags(s)
-        s = Regex("""(?<!\d)(19[4-9]\d|20[0-3]\d)(?!\d).*$""").replace(s, "").trim()
+        s = Regex("""(?<=\S)\s*(?<!\d)(19[4-9]\d|20[0-3]\d)(?!\d).*$""").replace(s, "").trim()
         if (isTv) {
             s = Regex("""[\s·:：\-]*(?:第\s*(?:\d{1,2}|[一二三四五六七八九十]+)\s*季|Season\s*\d{1,2}|S0?\d{1,2})\s*$""", RegexOption.IGNORE_CASE).replace(s, "")
         }
         s = Regex("""[._]+""").replace(s, " ")
         s = collapseSpacedCjk(s)
-        return Regex("""\s{2,}""").replace(s, " ").trim(' ', '-', '_', '.', '：', ':', '(', '（')
+        val cleaned = Regex("""\s{2,}""").replace(s, " ").trim(' ', '-', '_', '.', '：', ':', '(', '（')
+        if (cleaned.length < 2 || isTechnicalOrEditionOnly(cleaned)) {
+            val fromBracket = extractTitleFromBrackets(rawTrim)
+            if (fromBracket.length >= 2) {
+                var b = stripTechnicalTags(fromBracket)
+                b = Regex("""(?<=\S)\s*(?<!\d)(19[4-9]\d|20[0-3]\d)(?!\d).*$""").replace(b, "").trim()
+                if (isTv) {
+                    b = Regex("""[\s·:：\-]*(?:第\s*(?:\d{1,2}|[一二三四五六七八九十]+)\s*季|Season\s*\d{1,2}|S0?\d{1,2})\s*$""", RegexOption.IGNORE_CASE).replace(b, "")
+                }
+                b = collapseSpacedCjk(Regex("""[._]+""").replace(b, " "))
+                b = Regex("""\s{2,}""").replace(b, " ").trim(' ', '-', '_', '.', '：', ':', '(', '（')
+                if (b.length >= 2) return b
+            }
+        }
+        return cleaned
     }
 
     fun hasCjk(s: String): Boolean = s.any { it in '\u4E00'..'\u9FFF' }

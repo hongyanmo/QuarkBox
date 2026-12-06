@@ -21,6 +21,8 @@ class QuarkClient(private val store: AppStore) {
     companion object {
         const val WEB_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        const val PC_CLIENT_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.12.1 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch"
         private const val PC_API = "https://drive-pc.quark.cn/1/clouddrive"
         private const val PAN_API = "https://pan.quark.cn"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
@@ -71,9 +73,11 @@ class QuarkClient(private val store: AppStore) {
         }
     }
 
-    fun playerHeaders(): Map<String, String> = buildMap {
-        put("User-Agent", WEB_UA)
-        put("Referer", "https://pan.quark.cn/")
+    fun playerHeaders(variant: VideoVariant? = null): Map<String, String> = buildMap {
+        val ua = variant?.userAgent?.takeIf { it.isNotBlank() } ?: WEB_UA
+        val ref = variant?.referer?.takeIf { it.isNotBlank() } ?: "https://pan.quark.cn/"
+        put("User-Agent", ua)
+        put("Referer", ref)
         put("Origin", "https://pan.quark.cn")
         if (cookie.isNotBlank()) put("Cookie", cookie)
     }
@@ -134,7 +138,8 @@ class QuarkClient(private val store: AppStore) {
         url: String,
         method: String = "GET",
         query: Map<String, String> = emptyMap(),
-        bodyJson: JSONObject? = null
+        bodyJson: JSONObject? = null,
+        userAgent: String = WEB_UA
     ): JSONObject = withContext(Dispatchers.IO) {
         val urlBuilder = url.toHttpUrl().newBuilder()
         val merged = linkedMapOf("pr" to "ucpro", "fr" to "pc", "uc_param_str" to "")
@@ -147,7 +152,7 @@ class QuarkClient(private val store: AppStore) {
             .header("Accept-Language", "zh-CN,zh;q=0.9")
             .header("Referer", "https://pan.quark.cn/")
             .header("Origin", "https://pan.quark.cn")
-            .header("User-Agent", WEB_UA)
+            .header("User-Agent", userAgent)
         if (cookie.isNotBlank()) reqBuilder.header("Cookie", cookie)
 
         if (method == "POST") {
@@ -326,14 +331,16 @@ class QuarkClient(private val store: AppStore) {
             }
         }
 
-        // 2. Also attempt direct download URL ("原画直链") as fallback or explicit original option
+        // 2. Also attempt direct download URL ("原画直链") using Quark PC Client UA (required for large video files)
         val directUrl = runCatching { getDownloadUrl(fid, forceRefresh) }.getOrNull()
         if (!directUrl.isNullOrBlank()) {
             variants.add(
                 VideoVariant(
                     resolution = "original",
                     url = directUrl,
-                    format = "direct"
+                    format = "direct",
+                    userAgent = PC_CLIENT_UA,
+                    referer = "https://pan.quark.cn/"
                 )
             )
         }
@@ -385,7 +392,8 @@ class QuarkClient(private val store: AppStore) {
         val body = JSONObject().apply {
             put("fids", JSONArray().apply { put(fid) })
         }
-        val json = requestJson("$PC_API/file/download", "POST", bodyJson = body)
+        // Quark rejects /file/download for large movies (code 23018: download file size limit) unless PC Client UA is used!
+        val json = requestJson("$PC_API/file/download", "POST", bodyJson = body, userAgent = PC_CLIENT_UA)
         val arr = json.optJSONArray("data")
         val url = if (arr != null && arr.length() > 0) {
             arr.optJSONObject(0)?.optString("download_url").orEmpty()
@@ -413,7 +421,7 @@ class QuarkClient(private val store: AppStore) {
         val url = getDownloadUrl(sub.fid, false)
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", WEB_UA)
+            .header("User-Agent", PC_CLIENT_UA)
             .header("Referer", "https://pan.quark.cn/")
             .apply { if (cookie.isNotBlank()) header("Cookie", cookie) }
             .get()

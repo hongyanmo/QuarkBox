@@ -102,6 +102,46 @@ namespace QuarkBoxNative
             return (ControlTemplate)XamlReader.Parse(xaml);
         }
 
+        public static ControlTemplate CinemaSliderTemplate()
+        {
+            const string xaml =
+                "<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' " +
+                "xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='Slider'>" +
+                "<Grid VerticalAlignment='Center' Height='22' SnapsToDevicePixels='True'>" +
+                "<Border Height='4' CornerRadius='2' Background='#38FFFFFF' VerticalAlignment='Center'/>" +
+                "<Border Width='2' Height='8' CornerRadius='1' Background='#55FFFFFF' HorizontalAlignment='Center' VerticalAlignment='Center' IsHitTestVisible='False'/>" +
+                "<Track x:Name='PART_Track' VerticalAlignment='Center'>" +
+                "<Track.DecreaseRepeatButton>" +
+                "<RepeatButton Command='Slider.DecreaseLarge' Focusable='False'>" +
+                "<RepeatButton.Template><ControlTemplate TargetType='RepeatButton'>" +
+                "<Border Height='4' CornerRadius='2,0,0,2' Background='#D8F5B547' VerticalAlignment='Center'/>" +
+                "</ControlTemplate></RepeatButton.Template>" +
+                "</RepeatButton>" +
+                "</Track.DecreaseRepeatButton>" +
+                "<Track.IncreaseRepeatButton>" +
+                "<RepeatButton Command='Slider.IncreaseLarge' Focusable='False'>" +
+                "<RepeatButton.Template><ControlTemplate TargetType='RepeatButton'>" +
+                "<Border Height='14' Background='Transparent'/>" +
+                "</ControlTemplate></RepeatButton.Template>" +
+                "</RepeatButton>" +
+                "</Track.IncreaseRepeatButton>" +
+                "<Track.Thumb>" +
+                "<Thumb Cursor='Hand' Focusable='False'>" +
+                "<Thumb.Template><ControlTemplate TargetType='Thumb'>" +
+                "<Border x:Name='th' Width='14' Height='14' CornerRadius='7' Background='#FFD27A' BorderBrush='#FF090A0F' BorderThickness='1.5'/>" +
+                "<ControlTemplate.Triggers>" +
+                "<Trigger Property='IsMouseOver' Value='True'><Setter TargetName='th' Property='Background' Value='#FFFFFFFF'/></Trigger>" +
+                "<Trigger Property='IsDragging' Value='True'><Setter TargetName='th' Property='Background' Value='#FFF5B547'/></Trigger>" +
+                "</ControlTemplate.Triggers>" +
+                "</ControlTemplate></Thumb.Template>" +
+                "</Thumb>" +
+                "</Track.Thumb>" +
+                "</Track>" +
+                "</Grid>" +
+                "</ControlTemplate>";
+            return (ControlTemplate)XamlReader.Parse(xaml);
+        }
+
         public static Button CreateIvoryButton(string text, string iconName = null, double height = 42, double fontSize = 14)
         {
             var sp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };

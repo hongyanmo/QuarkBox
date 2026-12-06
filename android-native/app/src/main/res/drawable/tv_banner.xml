@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <!-- Deep obsidian cinema background -->
+    <path
+        android:fillColor="#0B0D14"
+        android:pathData="M0,0h320v180h-320z" />
+    <!-- Subtle warm ambient corner glow -->
+    <path
+        android:fillColor="#1CE5A93C"
+        android:pathData="M0,0 L210,0 L140,180 L0,180 Z" />
+    <!-- Sleek amber top/bottom cinema accent line -->
+    <path
+        android:fillColor="#E5A93C"
+        android:pathData="M24,24h272v2h-272z" />
+    <path
+        android:fillColor="#33E5A93C"
+        android:pathData="M24,154h272v1.5h-272z" />
+    <!-- Center-left rounded amber emblem badge -->
+    <path
+        android:fillColor="#E5A93C"
+        android:pathData="M56,52 h56 a14,14 0 0 1 14,14 v48 a14,14 0 0 1 -14,14 h-56 a14,14 0 0 1 -14,-14 v-48 a14,14 0 0 1 14,-14 z" />
+    <!-- Play triangle inside emblem -->
+    <path
+        android:fillColor="#120E04"
+        android:pathData="M74,70 L102,90 L74,110 Z" />
+    <!-- Geometric "Q" / cinema bars motif on right -->
+    <path
+        android:fillColor="#F5F7FA"
+        android:pathData="M148,68 h118 v12 h-118 z" />
+    <path
+        android:fillColor="#F3BF5C"
+        android:pathData="M148,90 h86 v9 h-86 z" />
+    <path
+        android:fillColor="#8C96AA"
+        android:pathData="M148,108 h102 v6 h-102 z" />
+</vector>

@@ -21,7 +21,7 @@ const NATIVE_DIR = path.join(ROOT, 'native');
 const OUT_ROOT = path.join(ROOT, 'release');
 const STAGE = path.join(OUT_ROOT, 'QuarkBox-Native');
 const STAGE_NAME = 'QuarkBox-Native';
-const VERSION = '2.4.0';
+const VERSION = '2.0.0';
 
 const FW_DIR = path.join(
   process.env.SystemRoot || 'C:\\Windows',
@@ -122,21 +122,22 @@ function main() {
   log(`  libmpv-2.dll  ${(fs.statSync(destDll).size / 1024 / 1024).toFixed(1)} MB`);
 
   // 写入简洁说明
-  const readme = `QuarkBox ${VERSION} · 原生 Windows 私人影院
+  const readme = `QuarkBox ${VERSION} · 纯原生双网盘私人影院（Windows x64）
 
-架构特点
---------
-- 100% 原生 Windows 应用（WPF DirectX 界面 + libmpv 硬件解码引擎）
-- 彻底脱离浏览器、WebView 与 Node.js，启动更快、内存更低、无白屏兼容问题
-- 完整支持 4K / 超清 / 高清 / 标清 / 流畅无缝切换（切换时自动保持播放进度）
-- 原生 libass 字幕渲染引擎：自动加载夸克网盘外挂字幕（ASS / SSA / SRT / VTT），
-  支持内挂字幕切换、本地字幕拖拽加载、实时调整字号与时间同步
+架构与 v2.0.0 核心特性
+----------------------
+- 100% 原生 Windows 应用（WPF DirectX 界面 + libmpv 硬件解码引擎），零浏览器内核、零 Node.js
+- 夸克网盘 + 115 网盘双云深度联动，同片跨云自动合并去重，详情页一键切换片源
+- 内置 LocalStreamProxy 多线程有界分片加速引擎，攻克原画直链限速瓶颈，流畅直出 4K HDR / 杜比视界
+- 实时视频参数与码率监控 HUD（按 I 键开关）+ 亮度/对比度/饱和度/伽马与画面比例调节
+- 原生 libass + PGS/VobSub 全能字幕渲染（外挂自动防乱码 + MKV/MP4 内嵌无缝切换）
+- 支持文件夹名增强刮削 + 本地防和谐手动改名与永久锁定
 
 使用方式
 --------
 1. 解压压缩包到任意文件夹（例如 D:\\QuarkBox）
 2. 双击 QuarkBox.exe
-3. 手机夸克 App 扫一扫登录即可自动构建私人海报墙
+3. 手机夸克 / 115 App 扫码登录即可自动构建私人海报墙
 
 快捷键（播放时）
 ----------------
@@ -144,6 +145,7 @@ function main() {
   ← / →        后退 / 快进 10 秒
   ↑ / ↓ / 滚轮  调节音量
   M             静音
+  I             显示 / 隐藏视频参数与实时码率 HUD
   F / 双击画面  全屏 / 退出全屏
   Esc           关闭菜单 / 退出全屏 / 返回片库
 `;

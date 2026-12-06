@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -71,6 +72,8 @@ import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Hd
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Pause
@@ -81,6 +84,7 @@ import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -88,7 +92,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -115,6 +123,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -126,6 +135,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem as Media3Item
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
@@ -140,17 +150,23 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.quarkbox.app.QuarkBoxApp
+import com.quarkbox.app.data.ExternalPlayerLauncher
+import com.quarkbox.app.data.LocalStreamProxy
 import com.quarkbox.app.data.MediaFile
 import com.quarkbox.app.data.MediaItem
+import com.quarkbox.app.data.Netdisk115Client
 import com.quarkbox.app.data.PlayStreamInfo
+import com.quarkbox.app.data.QuarkClient
 import com.quarkbox.app.data.SubtitleCue
 import com.quarkbox.app.data.SubtitleDecoder
 import com.quarkbox.app.data.SubtitleTrack
 import com.quarkbox.app.data.VideoVariant
 import com.quarkbox.app.data.WatchProgress
 import com.quarkbox.app.data.formatDurationMs
+import com.quarkbox.app.data.formatFileSize
 import com.quarkbox.app.ui.theme.ObsidianColors
 import com.quarkbox.app.ui.theme.QuarkBoxTheme
+import com.quarkbox.app.ui.theme.isTelevisionDevice
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
@@ -159,7 +175,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private enum class DrawerType { NONE, QUALITY, SUBTITLE, AUDIO, SPEED, EPISODES }
+private enum class DrawerType { NONE, QUALITY, SUBTITLE, AUDIO, SPEED, SETTINGS, EPISODES }
 
 private enum class AspectScaleMode(val label: String, val resizeMode: Int) {
     FIT("自适应", AspectRatioFrameLayout.RESIZE_MODE_FIT),
@@ -182,6 +198,7 @@ class PlayerActivity : ComponentActivity() {
     private val isInPipState = mutableStateOf(false)
     private var activePlayerRef: ExoPlayer? = null
     private var saveProgressCallback: (() -> Unit)? = null
+    private var tvKeyHandler: ((KeyEvent) -> Boolean)? = null
 
     companion object {
         private const val EXTRA_ITEM_ID = "item_id"
@@ -218,9 +235,12 @@ class PlayerActivity : ComponentActivity() {
         applyImmersiveSystemBars()
 
         val app = QuarkBoxApp.instance
+        val isTv = isTelevisionDevice(this) || app.store.prefs.tvModeOverride
         val isTablet = resources.configuration.smallestScreenWidthDp >= 600
-        if (!isTablet && app.store.prefs.autoLandscapeOnPhone) {
+        if (!isTv && !isTablet && app.store.prefs.autoLandscapeOnPhone) {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else if (isTv) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         } else {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
         }
@@ -234,7 +254,7 @@ class PlayerActivity : ComponentActivity() {
         val mediaItem = if (itemId.isNotBlank()) app.store.findMediaItem(itemId) else null
 
         setContent {
-            QuarkBoxTheme {
+            QuarkBoxTheme(isTv = isTv) {
                 CinemaPlayerRoot(
                     activity = this,
                     mediaItem = mediaItem,
@@ -247,12 +267,18 @@ class PlayerActivity : ComponentActivity() {
                         activePlayerRef = player
                         saveProgressCallback = saver
                     },
+                    onBindKeyHandler = { handler -> tvKeyHandler = handler },
                     onEnterPip = { enterPipIfSupported() },
                     onToggleOrientation = { toggleScreenOrientation() },
                     onExit = { finish() }
                 )
             }
         }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (tvKeyHandler?.invoke(event) == true) return true
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -330,6 +356,7 @@ private fun CinemaPlayerRoot(
     directPickCode: String,
     isInPip: Boolean,
     onBindPlayer: (ExoPlayer, () -> Unit) -> Unit,
+    onBindKeyHandler: ((KeyEvent) -> Boolean) -> Unit,
     onEnterPip: () -> Unit,
     onToggleOrientation: () -> Unit,
     onExit: () -> Unit
@@ -342,7 +369,25 @@ private fun CinemaPlayerRoot(
     val config = LocalConfiguration.current
     val isTablet = config.smallestScreenWidthDp >= 600
 
-    val files = mediaItem?.files.orEmpty()
+    val files = remember(mediaItem, initialFid) {
+        if (mediaItem == null) emptyList()
+        else if (!mediaItem.isTv || !mediaItem.hasMultipleProviders) mediaItem.files
+        else {
+            val initFile = mediaItem.files.firstOrNull { it.fid == initialFid }
+            val prefProv = initFile?.provider?.ifBlank { "quark" }?.lowercase() ?: ""
+            val bestOrdered = mediaItem.displayFiles("all")
+            if (prefProv.isBlank()) bestOrdered
+            else bestOrdered.map { ep ->
+                if (ep.episode != null) {
+                    mediaItem.files.firstOrNull {
+                        it.provider.ifBlank { "quark" }.equals(prefProv, ignoreCase = true) &&
+                            (it.season ?: 1) == (ep.season ?: 1) &&
+                            it.episode == ep.episode
+                    } ?: ep
+                } else ep
+            }
+        }
+    }
     var currentFileIndex by remember {
         mutableIntStateOf(
             files.indexOfFirst { it.fid == initialFid }.takeIf { it >= 0 } ?: 0
@@ -383,6 +428,11 @@ private fun CinemaPlayerRoot(
     var aspectMode by remember { mutableStateOf(AspectScaleMode.FIT) }
     var playbackSpeed by remember { mutableFloatStateOf(store.prefs.defaultSpeed) }
     var hudAutoHideTrigger by remember { mutableIntStateOf(0) }
+    var showStatsOverlay by remember { mutableStateOf(false) }
+    var statsSummary by remember { mutableStateOf("正在读取媒体流参数…") }
+    var screenBrightness by remember { mutableFloatStateOf(activity.window.attributes.screenBrightness) }
+    var dimOverlayAlpha by remember { mutableFloatStateOf(0f) }
+    var autoPlayNext by remember { mutableStateOf(store.prefs.autoPlayNext) }
 
     // Resume prompt & Next episode countdown
     var resumeBannerText by remember { mutableStateOf("") }
@@ -421,8 +471,33 @@ private fun CinemaPlayerRoot(
         if (provider.equals("115", ignoreCase = true)) {
             activeStreamHeaders.set(net115.playerHeaders(variant))
         } else {
-            activeStreamHeaders.set(quark.playerHeaders())
+            activeStreamHeaders.set(quark.playerHeaders(variant))
         }
+    }
+
+    fun resolvePlayableUrl(variant: VideoVariant, provider: String, file: MediaFile?): String {
+        val isDirect = variant.resolution.equals("original", true) ||
+            variant.resolution.equals("raw", true) ||
+            variant.format.equals("direct", true)
+        if (!isDirect) return variant.url
+        val is115Prov = provider.equals("115", ignoreCase = true)
+        val ck = if (is115Prov) variant.cookie.ifBlank { net115.cookie } else quark.cookie
+        val ua = if (is115Prov) variant.userAgent.ifBlank { Netdisk115Client.UA_115_BROWSER } else variant.userAgent.ifBlank { QuarkClient.PC_CLIENT_UA }
+        val ref = if (is115Prov) variant.referer.ifBlank { Netdisk115Client.REFERER_115 } else variant.referer.ifBlank { "https://pan.quark.cn/" }
+        val orig = if (is115Prov) Netdisk115Client.ORIGIN_115 else "https://pan.quark.cn"
+        val sz = if (variant.size > 0L) variant.size else (file?.size ?: 0L)
+        val ext = file?.ext?.ifBlank { "mkv" } ?: "mkv"
+        return runCatching {
+            LocalStreamProxy.registerStream(
+                remoteUrl = variant.url,
+                cookie = ck,
+                userAgent = ua,
+                referer = ref,
+                origin = orig,
+                knownSize = sz,
+                ext = ext
+            )
+        }.getOrDefault(variant.url)
     }
 
     suspend fun fetchStreamForCurrent(prefer: String, forceRefresh: Boolean): PlayStreamInfo {
@@ -694,6 +769,136 @@ private fun CinemaPlayerRoot(
         }
     }
 
+    fun openCurrentInExternalPlayer() {
+        val v = activeVariant ?: return
+        val is115Prov = currentProvider.equals("115", ignoreCase = true)
+        val isDirect = v.resolution.equals("original", true) || v.resolution.equals("raw", true) || v.format.equals("direct", true)
+        val ck = if (is115Prov) v.cookie.ifBlank { net115.cookie } else quark.cookie
+        val ua = if (is115Prov) v.userAgent.ifBlank { Netdisk115Client.UA_115_BROWSER } else v.userAgent.ifBlank { QuarkClient.PC_CLIENT_UA }
+        val ref = if (is115Prov) v.referer.ifBlank { Netdisk115Client.REFERER_115 } else v.referer.ifBlank { "https://pan.quark.cn/" }
+        val orig = if (is115Prov) Netdisk115Client.ORIGIN_115 else "https://pan.quark.cn"
+        exoPlayer.pause()
+        ExternalPlayerLauncher.launch(
+            context = activity,
+            title = displayTitle,
+            remoteUrl = v.url,
+            cookie = ck,
+            userAgent = ua,
+            referer = ref,
+            origin = orig,
+            knownSize = if (v.size > 0L) v.size else (currentFile?.size ?: 0L),
+            ext = currentFile?.ext?.ifBlank { "mkv" } ?: "mkv",
+            isDirectRaw = isDirect
+        ).onFailure {
+            subStatusToast = "未找到外部播放器（推荐安装 Kodi / Nova / MX / VLC）"
+        }
+    }
+
+    // Bind Android TV / Projector Remote Control D-Pad & Media Keys
+    LaunchedEffect(exoPlayer) {
+        onBindKeyHandler { event ->
+            if (event.action != KeyEvent.ACTION_DOWN) return@onBindKeyHandler false
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                    if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                    controlsVisible = true
+                    hudAutoHideTrigger++
+                    true
+                }
+                KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                    exoPlayer.play()
+                    controlsVisible = true
+                    hudAutoHideTrigger++
+                    true
+                }
+                KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                    exoPlayer.pause()
+                    controlsVisible = true
+                    hudAutoHideTrigger++
+                    true
+                }
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                    val target = (exoPlayer.currentPosition + 15_000L).coerceAtMost(exoPlayer.duration.coerceAtLeast(0L))
+                    exoPlayer.seekTo(target)
+                    subStatusToast = "快进 15 秒 (${formatDurationMs(target)})"
+                    controlsVisible = true
+                    hudAutoHideTrigger++
+                    true
+                }
+                KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                    val target = (exoPlayer.currentPosition - 15_000L).coerceAtLeast(0L)
+                    exoPlayer.seekTo(target)
+                    subStatusToast = "快退 15 秒 (${formatDurationMs(target)})"
+                    controlsVisible = true
+                    hudAutoHideTrigger++
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                    if (!controlsVisible && activeDrawer == DrawerType.NONE) {
+                        if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                        controlsVisible = true
+                        hudAutoHideTrigger++
+                        true
+                    } else false
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (!controlsVisible && activeDrawer == DrawerType.NONE) {
+                        val target = (exoPlayer.currentPosition + 15_000L).coerceAtMost(exoPlayer.duration.coerceAtLeast(0L))
+                        exoPlayer.seekTo(target)
+                        subStatusToast = "快进 15 秒 (${formatDurationMs(target)})"
+                        hudAutoHideTrigger++
+                        true
+                    } else false
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (!controlsVisible && activeDrawer == DrawerType.NONE) {
+                        val target = (exoPlayer.currentPosition - 15_000L).coerceAtLeast(0L)
+                        exoPlayer.seekTo(target)
+                        subStatusToast = "快退 15 秒 (${formatDurationMs(target)})"
+                        hudAutoHideTrigger++
+                        true
+                    } else false
+                }
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    if (!controlsVisible && activeDrawer == DrawerType.NONE) {
+                        controlsVisible = true
+                        hudAutoHideTrigger++
+                        true
+                    } else false
+                }
+                KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_INFO -> {
+                    showStatsOverlay = !showStatsOverlay
+                    if (showStatsOverlay) {
+                        statsSummary = buildExoStatsSummary(
+                            exoPlayer = exoPlayer,
+                            variant = activeVariant,
+                            file = currentFile,
+                            is115 = is115,
+                            durationMs = durationMs,
+                            positionMs = positionMs,
+                            bufferedMs = bufferedMs
+                        )
+                    }
+                    hudAutoHideTrigger++
+                    true
+                }
+                KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                    if (currentFileIndex + 1 < files.size) {
+                        currentFileIndex += 1
+                        true
+                    } else false
+                }
+                KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                    if (currentFileIndex > 0) {
+                        currentFileIndex -= 1
+                        true
+                    } else false
+                }
+                else -> false
+            }
+        }
+    }
+
     // Load stream + auto-match cloud subtitle whenever currentFid or retryToken changes
     LaunchedEffect(currentFid, retryToken) {
         if (currentFid.isBlank()) {
@@ -729,7 +934,7 @@ private fun CinemaPlayerRoot(
                 .setSelectUndeterminedTextLanguage(true)
                 .clearOverridesOfType(C.TRACK_TYPE_TEXT)
                 .build()
-            exoPlayer.setMediaItem(Media3Item.fromUri(info.selected.url))
+            exoPlayer.setMediaItem(Media3Item.fromUri(resolvePlayableUrl(info.selected, currentProvider, currentFile)))
             exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
             exoPlayer.prepare()
 
@@ -782,6 +987,17 @@ private fun CinemaPlayerRoot(
             durationMs = exoPlayer.duration.coerceAtLeast(0L)
             bufferedMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
             tick++
+            if (showStatsOverlay && tick % 3 == 0) {
+                statsSummary = buildExoStatsSummary(
+                    exoPlayer = exoPlayer,
+                    variant = activeVariant,
+                    file = currentFile,
+                    is115 = is115,
+                    durationMs = durationMs,
+                    positionMs = positionMs,
+                    bufferedMs = bufferedMs
+                )
+            }
             if (tick % 20 == 0 && exoPlayer.isPlaying) {
                 persistProgressNow()
             }
@@ -888,7 +1104,7 @@ private fun CinemaPlayerRoot(
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                     .build()
             }
-            exoPlayer.setMediaItem(Media3Item.fromUri(targetVariant.url))
+            exoPlayer.setMediaItem(Media3Item.fromUri(resolvePlayableUrl(targetVariant, currentProvider, currentFile)))
             exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
             exoPlayer.prepare()
             if (savedPos > 1000L) exoPlayer.seekTo(savedPos)
@@ -998,6 +1214,15 @@ private fun CinemaPlayerRoot(
                 }
             }
         )
+
+        // Optional night-mode soft dimming overlay over video surface
+        if (dimOverlayAlpha > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = dimOverlayAlpha.coerceIn(0f, 0.72f)))
+            )
+        }
 
         // 2. Cinema Gesture Layer (Tap / Double-Tap / Long-Press 2x / Horizontal Seek / Brightness / Volume)
         if (!isInPip) {
@@ -1129,6 +1354,7 @@ private fun CinemaPlayerRoot(
                                     2 -> {
                                         change.consume()
                                         curBrightness = (curBrightness - delta.y / (height * 0.72f)).coerceIn(0.02f, 1f)
+                                        screenBrightness = curBrightness
                                         val lp = activity.window.attributes
                                         lp.screenBrightness = curBrightness
                                         activity.window.attributes = lp
@@ -1364,6 +1590,50 @@ private fun CinemaPlayerRoot(
         }
 
         // 8. Screen Lock Floating Button (Left Edge)
+        if (!isInPip && showStatsOverlay) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = Color(0xDC0E1018),
+                border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .displayCutoutPadding()
+                    .padding(
+                        start = 16.dp,
+                        top = if (controlsVisible && !isLocked && activeDrawer == DrawerType.NONE) 66.dp else 14.dp
+                    )
+                    .width(if (isTablet) 360.dp else 300.dp)
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "视频参数与实时码率",
+                            color = ObsidianColors.AmberBright,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "关闭信息面板",
+                            tint = ObsidianColors.TextSecondary,
+                            modifier = Modifier
+                                .size(18.dp)
+                                .clickable { showStatsOverlay = false }
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = statsSummary,
+                        color = ObsidianColors.TextPrimary,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+        }
+
         if (!isInPip) {
             AnimatedVisibility(
                 visible = controlsVisible && activeDrawer == DrawerType.NONE,
@@ -1428,6 +1698,37 @@ private fun CinemaPlayerRoot(
                         activeVariant?.techSpec?.takeIf { it.isNotBlank() }?.let { spec ->
                             Text(spec, color = ObsidianColors.AmberBright.copy(alpha = 0.85f), style = MaterialTheme.typography.labelSmall)
                         }
+                    }
+
+                    // External TV/Android Player Handoff (Kodi / Nova / MX / VLC via LocalStreamProxy)
+                    IconButton(onClick = {
+                        openCurrentInExternalPlayer()
+                        hudAutoHideTrigger++
+                    }) {
+                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, "外部播放器", tint = ObsidianColors.AmberBright)
+                    }
+
+                    // Live Video Info / Bitrate HUD toggle
+                    IconButton(onClick = {
+                        showStatsOverlay = !showStatsOverlay
+                        if (showStatsOverlay) {
+                            statsSummary = buildExoStatsSummary(
+                                exoPlayer = exoPlayer,
+                                variant = activeVariant,
+                                file = currentFile,
+                                is115 = is115,
+                                durationMs = durationMs,
+                                positionMs = positionMs,
+                                bufferedMs = bufferedMs
+                            )
+                        }
+                        hudAutoHideTrigger++
+                    }) {
+                        Icon(
+                            Icons.Rounded.Info,
+                            "视频信息与码率",
+                            tint = if (showStatsOverlay) ObsidianColors.AmberBright else Color.White
+                        )
                     }
 
                     // Aspect ratio cycle
@@ -1571,6 +1872,12 @@ private fun CinemaPlayerRoot(
                                 highlight = activeVariant?.resolution.equals("4k", true),
                                 onClick = { activeDrawer = DrawerType.QUALITY }
                             )
+                            PlayerControlPill(
+                                label = "设置",
+                                icon = Icons.Rounded.Tune,
+                                highlight = showStatsOverlay || dimOverlayAlpha > 0.01f,
+                                onClick = { activeDrawer = DrawerType.SETTINGS }
+                            )
                         }
                     }
                 }
@@ -1600,6 +1907,7 @@ private fun CinemaPlayerRoot(
                             DrawerType.SUBTITLE -> "字幕设置"
                             DrawerType.AUDIO -> "音轨选择"
                             DrawerType.SPEED -> "播放倍速"
+                            DrawerType.SETTINGS -> "播放与画面设置"
                             DrawerType.EPISODES -> "选集 (${files.size})"
                             DrawerType.NONE -> ""
                         }
@@ -1819,6 +2127,163 @@ private fun CinemaPlayerRoot(
                                             activeDrawer = DrawerType.NONE
                                         }
                                     )
+                                }
+                            }
+                        }
+
+                        DrawerType.SETTINGS -> {
+                            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                item {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = ObsidianColors.Card,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Icon(Icons.Rounded.Brightness6, null, tint = ObsidianColors.Amber, modifier = Modifier.size(18.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("屏幕亮度", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                                                Text(
+                                                    text = if (screenBrightness < 0f) "跟随系统" else "${(screenBrightness * 100).roundToInt()}%",
+                                                    color = ObsidianColors.AmberBright,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                                Spacer(Modifier.width(8.dp))
+                                                SmallOffsetChip("系统") {
+                                                    screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                                                    val lp = activity.window.attributes
+                                                    lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                                                    activity.window.attributes = lp
+                                                }
+                                            }
+                                            Slider(
+                                                value = if (screenBrightness < 0f) 0.5f else screenBrightness.coerceIn(0.02f, 1f),
+                                                onValueChange = { v ->
+                                                    val clamped = v.coerceIn(0.02f, 1f)
+                                                    screenBrightness = clamped
+                                                    val lp = activity.window.attributes
+                                                    lp.screenBrightness = clamped
+                                                    activity.window.attributes = lp
+                                                },
+                                                valueRange = 0.02f..1f,
+                                                colors = SliderDefaults.colors(
+                                                    thumbColor = ObsidianColors.Amber,
+                                                    activeTrackColor = ObsidianColors.Amber
+                                                )
+                                            )
+
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Text("暗光降亮遮罩", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
+                                                Text(
+                                                    text = "${(dimOverlayAlpha * 100).roundToInt()}%",
+                                                    color = ObsidianColors.AmberBright,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                                Spacer(Modifier.width(8.dp))
+                                                SmallOffsetChip("归零") { dimOverlayAlpha = 0f }
+                                            }
+                                            Slider(
+                                                value = dimOverlayAlpha,
+                                                onValueChange = { dimOverlayAlpha = it.coerceIn(0f, 0.65f) },
+                                                valueRange = 0f..0.65f,
+                                                colors = SliderDefaults.colors(
+                                                    thumbColor = ObsidianColors.Amber,
+                                                    activeTrackColor = ObsidianColors.Amber
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+
+                                item {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = ObsidianColors.Card,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Text("画面比例", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelLarge)
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                                AspectScaleMode.entries.forEach { m ->
+                                                    val sel = m == aspectMode
+                                                    Surface(
+                                                        onClick = {
+                                                            aspectMode = m
+                                                            subStatusToast = "画面比例：${m.label}"
+                                                        },
+                                                        shape = RoundedCornerShape(8.dp),
+                                                        color = if (sel) ObsidianColors.Amber else ObsidianColors.SurfaceElevated,
+                                                        modifier = Modifier.weight(1f)
+                                                    ) {
+                                                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 8.dp)) {
+                                                            Text(
+                                                                text = m.label,
+                                                                color = if (sel) ObsidianColors.OnAmber else ObsidianColors.TextPrimary,
+                                                                fontSize = 12.sp,
+                                                                fontWeight = FontWeight.Bold
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                item {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = ObsidianColors.Card,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text("显示视频信息与码率", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.titleMedium)
+                                                    Text("分辨率 / 编码 / HDR / 实时码率 / 缓冲", color = ObsidianColors.TextMuted, style = MaterialTheme.typography.labelSmall)
+                                                }
+                                                Switch(
+                                                    checked = showStatsOverlay,
+                                                    onCheckedChange = { checked ->
+                                                        showStatsOverlay = checked
+                                                        if (checked) {
+                                                            statsSummary = buildExoStatsSummary(
+                                                                exoPlayer = exoPlayer,
+                                                                variant = activeVariant,
+                                                                file = currentFile,
+                                                                is115 = is115,
+                                                                durationMs = durationMs,
+                                                                positionMs = positionMs,
+                                                                bufferedMs = bufferedMs
+                                                            )
+                                                        }
+                                                    },
+                                                    colors = SwitchDefaults.colors(checkedThumbColor = ObsidianColors.OnAmber, checkedTrackColor = ObsidianColors.Amber)
+                                                )
+                                            }
+                                            Spacer(Modifier.height(6.dp))
+                                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text("剧集播完自动连播下一集", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.titleMedium)
+                                                    Text("结束时 5 秒倒计时自动续播", color = ObsidianColors.TextMuted, style = MaterialTheme.typography.labelSmall)
+                                                }
+                                                Switch(
+                                                    checked = autoPlayNext,
+                                                    onCheckedChange = { checked ->
+                                                        autoPlayNext = checked
+                                                        store.updatePrefs { it.copy(autoPlayNext = checked) }
+                                                    },
+                                                    colors = SwitchDefaults.colors(checkedThumbColor = ObsidianColors.OnAmber, checkedTrackColor = ObsidianColors.Amber)
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2060,3 +2525,107 @@ private fun pickBestSubtitleForFile(subs: List<SubtitleTrack>, file: MediaFile?)
     subs.firstOrNull { it.name.lowercase().startsWith(base.take(18)) }?.let { return it }
     return subs.firstOrNull { it.isDefault } ?: subs.first()
 }
+
+@OptIn(UnstableApi::class)
+private fun buildExoStatsSummary(
+    exoPlayer: ExoPlayer,
+    variant: VideoVariant?,
+    file: MediaFile?,
+    is115: Boolean,
+    durationMs: Long,
+    positionMs: Long,
+    bufferedMs: Long
+): String {
+    val vf = exoPlayer.videoFormat
+    val af = exoPlayer.audioFormat
+    val vs = exoPlayer.videoSize
+    val w = if (vs.width > 0) vs.width else (vf?.width?.takeIf { it > 0 } ?: variant?.width ?: 0)
+    val h = if (vs.height > 0) vs.height else (vf?.height?.takeIf { it > 0 } ?: variant?.height ?: 0)
+    val fps = vf?.frameRate?.takeIf { it > 0f }
+    val fpsStr = if (fps != null) String.format("%.2f fps", fps) else "—"
+
+    val mime = vf?.sampleMimeType.orEmpty()
+    val vCodecName = when {
+        mime.contains("dolby-vision", true) -> "Dolby Vision"
+        mime.contains("hevc", true) -> "H.265 / HEVC"
+        mime.contains("avc", true) -> "H.264 / AVC"
+        mime.contains("av01", true) -> "AV1"
+        mime.contains("vp9", true) -> "VP9"
+        mime.isNotBlank() -> mime.substringAfter('/').uppercase()
+        else -> variant?.codec?.uppercase().orEmpty().ifBlank { "读取中…" }
+    }
+    val vProfile = vf?.codecs?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+
+    val transfer = vf?.colorInfo?.colorTransfer ?: Format.NO_VALUE
+    val hdrTag = when {
+        mime.contains("dolby-vision", true) -> "Dolby Vision"
+        transfer == C.COLOR_TRANSFER_ST2084 -> "HDR10 / PQ"
+        transfer == C.COLOR_TRANSFER_HLG -> "HDR HLG"
+        else -> "SDR"
+    }
+
+    val isRaw = variant == null || variant.resolution.equals("raw", ignoreCase = true) || variant.resolution.equals("original", ignoreCase = true) || variant.format.equals("direct", ignoreCase = true)
+    val varBytes = variant?.size?.takeIf { it > 0L } ?: 0L
+    val origBytes = file?.size?.takeIf { it > 0L } ?: 0L
+    val durSec = durationMs / 1000.0
+    val rawApiBps = variant?.bitrate?.takeIf { it > 0L }?.let { if (it < 100_000L) it * 1000L else it } ?: 0L
+    val fmtVBps = vf?.bitrate?.takeIf { it > 0 }?.toLong() ?: 0L
+    val vBitrateStr = when {
+        fmtVBps > 1000L -> "${formatBitrateBps(fmtVBps.toDouble())}（码流）"
+        rawApiBps > 1000L -> "${formatBitrateBps(rawApiBps.toDouble())}${if (isRaw) "（原片码率）" else "（转码档位码率）"}"
+        isRaw && (varBytes > 0L || origBytes > 0L) && durSec > 1.0 ->
+            "~${formatBitrateBps(((if (varBytes > 0L) varBytes else origBytes) * 8.0) / durSec)}（原片平均总码率）"
+        !isRaw && varBytes > 0L && durSec > 1.0 ->
+            "~${formatBitrateBps((varBytes * 8.0) / durSec)}（转码流平均码率）"
+        !isRaw && origBytes > 0L && durSec > 1.0 ->
+            "原片均码 ~${formatBitrateBps((origBytes * 8.0) / durSec)}（当前转码流受限）"
+        else -> "读取中…"
+    }
+
+    val aMime = af?.sampleMimeType.orEmpty().substringAfter('/').uppercase()
+    val aCh = when (val ch = af?.channelCount ?: 0) {
+        8 -> "7.1"
+        6 -> "5.1"
+        2 -> "立体声"
+        1 -> "单声道"
+        else -> if (ch > 0) "${ch}ch" else ""
+    }
+    val aRate = af?.sampleRate?.takeIf { it > 0 }?.let { String.format("%.1f kHz", it / 1000.0) }.orEmpty()
+    val aBps = af?.bitrate?.takeIf { it > 0 }?.let { formatBitrateBps(it.toDouble()) }.orEmpty()
+    val audioLine = listOf(aMime, aCh, aRate, aBps).filter { it.isNotBlank() }.joinToString(" · ").ifBlank { "—" }
+
+    val drops = exoPlayer.videoDecoderCounters?.droppedBufferCount ?: 0
+    val bufAheadSec = ((bufferedMs - positionMs).coerceAtLeast(0L)) / 1000.0
+    val provLabel = if (is115) "115网盘" else "夸克网盘"
+    val varLabel = variant?.label ?: "默认流"
+    val streamTag = if (isRaw) "$varLabel（多线程加速）" else "$varLabel（云端转码）"
+    val sizeStr = if (isRaw) {
+        val sz = if (varBytes > 0L) varBytes else origBytes
+        if (sz > 0L) " · ${formatFileSize(sz)}" else ""
+    } else {
+        buildString {
+            if (varBytes > 0L) append(" · 转码 ${formatFileSize(varBytes)}")
+            if (origBytes > 0L) append(" · 原片 ${formatFileSize(origBytes)}")
+        }
+    }
+
+    return buildString {
+        appendLine("片源通道：$provLabel · $streamTag$sizeStr")
+        appendLine("画面规格：${if (w > 0 && h > 0) "${w}×${h}" else "—"} · $fpsStr")
+        appendLine("视频编码：$vCodecName$vProfile")
+        appendLine("色彩动态：$hdrTag")
+        appendLine("视频码率：$vBitrateStr")
+        appendLine("音频参数：$audioLine")
+        val proxySpeed = if (isRaw) LocalStreamProxy.currentSpeedBytesPerSec else 0.0
+        val speedPart = if (proxySpeed > 1024.0) " · 加速拉流 ${formatFileSize(proxySpeed.toLong())}/s" else ""
+        append("硬解丢帧：$drops  ·  前方缓冲：${String.format("%.1fs", bufAheadSec)}$speedPart")
+        if (!isRaw) {
+            appendLine()
+            append("提示：云端转码会压低码率并转为 SDR/立体声，切「清晰度 → 原画直链」可享原片高码率")
+        }
+    }
+}
+
+private fun formatBitrateBps(bps: Double): String =
+    if (bps >= 1_000_000.0) String.format("%.2f Mbps", bps / 1_000_000.0)
+    else "${(bps / 1000.0).roundToInt()} Kbps"

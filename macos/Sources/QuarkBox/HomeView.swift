@@ -132,10 +132,13 @@ struct HomeView: View {
                         if let yr = item.displayYear {
                             chip("\(yr)")
                         }
+                        if item.hasMultipleProviders {
+                            chip("夸克 · 115 双源", highlight: true)
+                        }
                         if !item.primaryQuality.label.isEmpty {
                             chip(item.primaryQuality.label, highlight: true)
                         }
-                        chip(item.kind == "tv" ? "剧集 · \(item.files.count)集" : "电影")
+                        chip(item.kind == "tv" ? "剧集 · \(item.distinctEpisodeCount)集" : "电影")
                     }
 
                     Text(item.displayTitle)
@@ -190,6 +193,9 @@ struct HomeView: View {
             .padding(.horizontal, 36)
             .padding(.bottom, 34)
             .padding(.top, 92)
+            .id("hero-\(item.id)")
+            .transition(.opacity.combined(with: .offset(y: 12)))
+            .animation(.easeOut(duration: 0.42), value: item.id)
 
             // Slide dots
             if heroSlides.count > 1 {
@@ -340,8 +346,35 @@ struct PosterCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ZStack {
-                PosterImageView(item: item, store: store, cornerRadius: 12)
+                PosterImageView(item: item, store: store, cornerRadius: 0)
                     .frame(width: 158, height: 234)
+                    .scaleEffect(hovering ? 1.08 : 1.0)
+                    .animation(.easeOut(duration: 0.32), value: hovering)
+
+                // Soft cinema bottom vignette
+                VStack {
+                    Spacer()
+                    LinearGradient(
+                        colors: [Color.clear, Color.black.opacity(0.75)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 68)
+                }
+                .allowsHitTesting(false)
+
+                // Diagonal specular light sweep on hover
+                LinearGradient(
+                    colors: [Color.clear, Color.white.opacity(0.22), Color.clear],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: 68, height: 340)
+                .rotationEffect(.degrees(22))
+                .offset(x: hovering ? 190 : -190)
+                .opacity(hovering ? 1.0 : 0.0)
+                .animation(.easeOut(duration: 0.55), value: hovering)
+                .allowsHitTesting(false)
 
                 // Top badges
                 VStack {
@@ -368,48 +401,93 @@ struct PosterCard: View {
                     }
                     .padding(8)
                     Spacer()
+                    if !item.providerBadgeLabel.isEmpty && !hovering {
+                        HStack {
+                            Spacer()
+                            Text(item.providerBadgeLabel)
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundColor(item.hasMultipleProviders ? CinemaTheme.amber : Color(hex: 0x93C5FD))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.black.opacity(0.76))
+                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .stroke(item.hasMultipleProviders ? CinemaTheme.amber.opacity(0.5) : Color(hex: 0x6382F6).opacity(0.5), lineWidth: 0.8)
+                                )
+                        }
+                        .padding(8)
+                        .transition(.opacity)
+                    }
                 }
 
-                // Hover play button
-                if hovering {
-                    Color.black.opacity(0.35)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                // Hover dim scrim + Spring Play FAB + Quick preview bar
+                ZStack {
+                    Color.black.opacity(hovering ? 0.36 : 0.0)
                     Button(action: onPlay) {
                         Image(systemName: "play.fill")
                             .font(.system(size: 20, weight: .bold))
                             .foregroundColor(Color(hex: 0x090A0F))
-                            .frame(width: 48, height: 48)
+                            .frame(width: 50, height: 50)
                             .background(CinemaTheme.amber)
                             .clipShape(Circle())
-                            .shadow(color: CinemaTheme.amber.opacity(0.45), radius: 12)
+                            .shadow(color: CinemaTheme.amber.opacity(0.55), radius: 14)
                     }
                     .buttonStyle(.plain)
+                    .scaleEffect(hovering ? 1.0 : 0.72)
+                    .opacity(hovering ? 1.0 : 0.0)
+
+                    VStack {
+                        Spacer()
+                        Text(item.hasMultipleProviders ? "夸克 + 115 双源可选" : (item.kind == "tv" ? "全 \(item.distinctEpisodeCount) 集 · 选集" : "点击查看详情"))
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(CinemaTheme.amber)
+                            .lineLimit(1)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .frame(maxWidth: .infinity)
+                            .background(CinemaTheme.surface.opacity(0.88))
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(CinemaTheme.lineStrong, lineWidth: 0.8))
+                            .padding(8)
+                            .offset(y: hovering ? 0 : 14)
+                            .opacity(hovering ? 1.0 : 0.0)
+                    }
+                    .allowsHitTesting(false)
                 }
+                .allowsHitTesting(hovering)
+                .animation(.spring(response: 0.28, dampingFraction: 0.76), value: hovering)
             }
             .frame(width: 158, height: 234)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(hovering ? CinemaTheme.amber.opacity(0.85) : CinemaTheme.line, lineWidth: hovering ? 1.5 : 1)
+                    .stroke(hovering ? CinemaTheme.amber.opacity(0.9) : CinemaTheme.line, lineWidth: hovering ? 1.5 : 1)
             )
-            .shadow(color: hovering ? CinemaTheme.amber.opacity(0.18) : Color.black.opacity(0.35), radius: hovering ? 16 : 8, y: hovering ? 8 : 4)
-            .offset(y: hovering ? -5 : 0)
-            .scaleEffect(hovering ? 1.025 : 1.0)
-            .animation(.easeOut(duration: 0.2), value: hovering)
+            .shadow(color: hovering ? CinemaTheme.amber.opacity(0.28) : Color.black.opacity(0.35), radius: hovering ? 20 : 8, y: hovering ? 10 : 4)
+            .offset(y: hovering ? -7 : 0)
+            .scaleEffect(hovering ? 1.035 : 1.0)
+            .animation(.spring(response: 0.28, dampingFraction: 0.76), value: hovering)
 
             Text(item.displayTitle)
                 .font(.system(size: 13.5, weight: .semibold))
-                .foregroundColor(CinemaTheme.ivory)
+                .foregroundColor(hovering ? CinemaTheme.amber : CinemaTheme.ivory)
                 .lineLimit(1)
                 .frame(width: 158, alignment: .leading)
+                .animation(.easeOut(duration: 0.18), value: hovering)
 
             HStack(spacing: 6) {
                 if let yr = item.displayYear {
                     Text("\(yr)")
                 }
                 if item.kind == "tv" {
-                    Text("· \(item.files.count)集")
+                    Text("· \(item.distinctEpisodeCount)集")
                 } else if !item.subtitles.isEmpty {
                     Text("· 外挂字幕")
+                }
+                if item.hasMultipleProviders {
+                    Text("· 双源")
+                        .foregroundColor(CinemaTheme.amber)
                 }
             }
             .font(.system(size: 11.5))
@@ -438,15 +516,16 @@ struct ContinueCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ZStack(alignment: .bottomLeading) {
-                PosterImageView(item: item, store: store, cornerRadius: 12)
+                PosterImageView(item: item, store: store, cornerRadius: 0)
                     .frame(width: 264, height: 148)
+                    .scaleEffect(hovering ? 1.07 : 1.0)
+                    .animation(.easeOut(duration: 0.3), value: hovering)
 
                 LinearGradient(
-                    colors: [Color.clear, Color.black.opacity(0.8)],
+                    colors: [Color.clear, Color.black.opacity(0.84)],
                     startPoint: .center,
                     endPoint: .bottom
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
@@ -455,8 +534,9 @@ struct ContinueCard: View {
                             .foregroundColor(CinemaTheme.text)
                         Spacer()
                         Image(systemName: "play.circle.fill")
-                            .font(.system(size: 24))
+                            .font(.system(size: 26))
                             .foregroundColor(CinemaTheme.amber)
+                            .scaleEffect(hovering ? 1.12 : 1.0)
                     }
 
                     GeometryReader { geo in
@@ -471,18 +551,22 @@ struct ContinueCard: View {
                 .padding(12)
             }
             .frame(width: 264, height: 148)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(hovering ? CinemaTheme.amber.opacity(0.8) : CinemaTheme.line, lineWidth: 1)
+                    .stroke(hovering ? CinemaTheme.amber.opacity(0.85) : CinemaTheme.line, lineWidth: hovering ? 1.4 : 1)
             )
-            .scaleEffect(hovering ? 1.02 : 1.0)
-            .animation(.easeOut(duration: 0.15), value: hovering)
+            .shadow(color: hovering ? CinemaTheme.amber.opacity(0.22) : Color.black.opacity(0.3), radius: hovering ? 16 : 8, y: hovering ? 6 : 3)
+            .offset(y: hovering ? -4 : 0)
+            .scaleEffect(hovering ? 1.025 : 1.0)
+            .animation(.spring(response: 0.26, dampingFraction: 0.78), value: hovering)
 
             Text(item.displayTitle)
                 .font(.system(size: 13.5, weight: .semibold))
-                .foregroundColor(CinemaTheme.ivory)
+                .foregroundColor(hovering ? CinemaTheme.amber : CinemaTheme.ivory)
                 .lineLimit(1)
                 .frame(width: 264, alignment: .leading)
+                .animation(.easeOut(duration: 0.18), value: hovering)
         }
         .contentShape(Rectangle())
         .onHover { hovering = $0 }

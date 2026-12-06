@@ -44,6 +44,14 @@ namespace QuarkBoxNative
         private double _speed = 1.0;
         private double _volume = 100.0;
         private bool _muted = false;
+        private double _vidBrightness = 0.0;
+        private double _vidContrast = 0.0;
+        private double _vidSaturation = 0.0;
+        private double _vidGamma = 0.0;
+        private string _aspectMode = "auto";
+        private bool _hwdecEnabled = true;
+        private bool _statsVisible = false;
+        private int _statsPollCounter = 0;
         private bool _reattachSubPending = false;
         private int _loadGeneration = 0;
 
@@ -52,13 +60,16 @@ namespace QuarkBoxNative
         private readonly Border _topBar;
         private readonly TranslateTransform _topBarTx;
         private readonly Grid _bottomArea;
-        private readonly Border _bottomBar;
+        private readonly Grid _bottomBar;
         private readonly TranslateTransform _bottomBarTx;
         private readonly TextBlock _titleText;
         private readonly TextBlock _epText;
         private readonly TextBlock _resBadge;
         private readonly TextBlock _clockText;
+        private readonly Button _infoToggleBtn;
         private readonly Button _epToggleBtn;
+        private readonly Grid _statsCard;
+        private readonly TextBlock _statsBodyText;
         private readonly Border _toastPill;
         private readonly TranslateTransform _toastTx;
         private readonly TextBlock _toastText;
@@ -95,14 +106,15 @@ namespace QuarkBoxNative
         private readonly Button _audioBtn;
         private readonly Button _subBtn;
         private readonly Button _qualityBtn;
+        private readonly Button _settingsBtn;
         private readonly Button _fsBtn;
 
         private readonly Border _popupBackdrop;
-        private readonly Border _popupContainer;
+        private readonly Grid _popupContainer;
         private readonly TranslateTransform _popupTx;
         private readonly ScaleTransform _popupScale;
         private readonly StackPanel _popupContent;
-        private readonly Border _episodeDrawer;
+        private readonly Grid _episodeDrawer;
         private readonly TranslateTransform _drawerTx;
         private readonly StackPanel _seasonBar;
         private readonly WrapPanel _episodeGrid;
@@ -152,10 +164,20 @@ namespace QuarkBoxNative
             ResizeMode = ResizeMode.NoResize;
             AllowDrop = true;
             FontFamily = CinemaTheme.UiFont;
+            UseLayoutRounding = true;
+            SnapsToDevicePixels = true;
+            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
+            TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
 
             _volume = _store.GetPrefDouble("volume", 100.0);
             _speed = _store.GetPrefDouble("speed", 1.0);
             _subScale = _store.GetPrefDouble("subScale", 1.0);
+            _vidBrightness = _store.GetPrefDouble("videoBrightness", 0.0);
+            _vidContrast = _store.GetPrefDouble("videoContrast", 0.0);
+            _vidSaturation = _store.GetPrefDouble("videoSaturation", 0.0);
+            _vidGamma = _store.GetPrefDouble("videoGamma", 0.0);
+            _aspectMode = _store.GetPrefStr("aspectMode", "auto");
+            _hwdecEnabled = _store.GetPrefDouble("hwdecEnabled", 1.0) >= 0.5;
 
             // Root with 1/255 alpha catches mouse movement, clicks, wheel, and drag-drop everywhere over the video!
             _root = new Grid
@@ -235,6 +257,13 @@ namespace QuarkBoxNative
                 Text = "准备中"
             };
             resBadgeBorder.Child = _resBadge;
+            resBadgeBorder.Cursor = Cursors.Hand;
+            resBadgeBorder.ToolTip = "点击查看实时视频信息与码率 (快捷键 I)";
+            resBadgeBorder.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                ToggleStatsOverlay();
+            };
             topRight.Children.Add(resBadgeBorder);
 
             // Subtle cinema wall clock
@@ -258,6 +287,12 @@ namespace QuarkBoxNative
             clockBorder.Child = _clockText;
             topRight.Children.Add(clockBorder);
 
+            _infoToggleBtn = CinemaTheme.CreateGlassButton("信息", "info", 34, 12.5);
+            _infoToggleBtn.Margin = new Thickness(0, 0, 8, 0);
+            _infoToggleBtn.ToolTip = "视频信息与实时码率 (I)";
+            _infoToggleBtn.Click += delegate { ToggleStatsOverlay(); };
+            topRight.Children.Add(_infoToggleBtn);
+
             _epToggleBtn = CinemaTheme.CreateGlassButton("选集", "list", 34, 13);
             _epToggleBtn.Visibility = Visibility.Collapsed;
             _epToggleBtn.Click += delegate { ToggleEpisodeDrawer(); };
@@ -268,18 +303,62 @@ namespace QuarkBoxNative
             _topBar.Child = topGrid;
             _root.Children.Add(_topBar);
 
+            /* ---------------- LIVE VIDEO STATS / BITRATE HUD ---------------- */
+            var statsSurface = new Border
+            {
+                CornerRadius = new CornerRadius(14),
+                Background = new SolidColorBrush(Color.FromArgb(232, 10, 12, 20)),
+                BorderBrush = CinemaTheme.AccentBorderBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(16, 12, 16, 12)
+            };
+            var statsStack = new StackPanel();
+            var statsHead = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            statsHead.Children.Add(new TextBlock
+            {
+                Text = "视频参数与实时码率  (按 I 切换)",
+                FontSize = 12,
+                FontWeight = FontWeights.Bold,
+                Foreground = CinemaTheme.Accent2Brush,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            var statsClose = CinemaTheme.CreateIconButton("close", 24, 12);
+            statsClose.HorizontalAlignment = HorizontalAlignment.Right;
+            statsClose.Click += delegate { SetStatsVisible(false); };
+            statsHead.Children.Add(statsClose);
+            statsStack.Children.Add(statsHead);
+            statsStack.Children.Add(new Border { Height = 1, Background = CinemaTheme.LineBrush, Margin = new Thickness(0, 0, 0, 8) });
+            _statsBodyText = new TextBlock
+            {
+                FontFamily = new FontFamily("Consolas, Microsoft YaHei UI"),
+                FontSize = 12,
+                LineHeight = 20,
+                Foreground = CinemaTheme.TextBrush,
+                TextWrapping = TextWrapping.Wrap,
+                Text = "正在读取媒体流参数…"
+            };
+            statsStack.Children.Add(_statsBodyText);
+            statsSurface.Child = statsStack;
+            _statsCard = WrapCrispShadowCard(statsSurface, 22, 6, 0.62);
+            _statsCard.HorizontalAlignment = HorizontalAlignment.Left;
+            _statsCard.VerticalAlignment = VerticalAlignment.Top;
+            _statsCard.Margin = new Thickness(26, 78, 0, 0);
+            _statsCard.MinWidth = 330;
+            _statsCard.MaxWidth = 450;
+            _statsCard.Visibility = Visibility.Collapsed;
+            _root.Children.Add(_statsCard);
+
             /* ---------------- LOADING & ERROR OVERLAYS ---------------- */
             _loadingOverlay = new Border
             {
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 CornerRadius = new CornerRadius(20),
-                Background = new SolidColorBrush(Color.FromArgb(228, 13, 16, 26)),
+                Background = new SolidColorBrush(Color.FromArgb(236, 13, 16, 26)),
                 BorderBrush = CinemaTheme.AccentBorderBrush,
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(24, 16, 26, 16),
-                Visibility = Visibility.Collapsed,
-                Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 28, ShadowDepth = 6, Opacity = 0.65 }
+                Visibility = Visibility.Collapsed
             };
             var loadStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             // 3 pulsing amber wave dots
@@ -319,15 +398,14 @@ namespace QuarkBoxNative
                 MinWidth = 86,
                 Height = 86,
                 CornerRadius = new CornerRadius(43),
-                Background = new SolidColorBrush(Color.FromArgb(205, 13, 16, 26)),
+                Background = new SolidColorBrush(Color.FromArgb(220, 13, 16, 26)),
                 BorderBrush = CinemaTheme.AccentBorderBrush,
                 BorderThickness = new Thickness(1.2),
                 Padding = new Thickness(20, 0, 20, 0),
                 Opacity = 0,
                 IsHitTestVisible = false,
                 RenderTransformOrigin = new Point(0.5, 0.5),
-                RenderTransform = _centerBadgeScale,
-                Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 26, ShadowDepth = 4, Opacity = 0.6 }
+                RenderTransform = _centerBadgeScale
             };
             _centerBadgeContent = new StackPanel
             {
@@ -345,13 +423,12 @@ namespace QuarkBoxNative
                 VerticalAlignment = VerticalAlignment.Top,
                 Margin = new Thickness(0, 76, 0, 0),
                 CornerRadius = new CornerRadius(999),
-                Background = new SolidColorBrush(Color.FromArgb(225, 13, 16, 26)),
+                Background = new SolidColorBrush(Color.FromArgb(236, 13, 16, 26)),
                 BorderBrush = CinemaTheme.LineStrongBrush,
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(16, 9, 16, 9),
                 Opacity = 0,
-                IsHitTestVisible = false,
-                Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 18, ShadowDepth = 4, Opacity = 0.5 }
+                IsHitTestVisible = false
             };
             var volHudRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             var volHudIcon = CinemaTheme.MakeIcon("volume", 16, CinemaTheme.AccentBrush);
@@ -444,14 +521,13 @@ namespace QuarkBoxNative
                 VerticalAlignment = VerticalAlignment.Bottom,
                 Margin = new Thickness(34, 0, 0, 134),
                 CornerRadius = new CornerRadius(999),
-                Background = new SolidColorBrush(Color.FromArgb(232, 14, 17, 27)),
+                Background = new SolidColorBrush(Color.FromArgb(240, 14, 17, 27)),
                 BorderBrush = CinemaTheme.AccentBorderBrush,
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(15, 8, 15, 8),
                 Opacity = 0,
                 RenderTransform = _toastTx,
-                IsHitTestVisible = false,
-                Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 18, ShadowDepth = 4, Opacity = 0.5 }
+                IsHitTestVisible = false
             };
             _toastText = new TextBlock { FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = CinemaTheme.Accent2Brush };
             _toastPill.Child = _toastText;
@@ -476,16 +552,13 @@ namespace QuarkBoxNative
                     90)
             });
 
-            _bottomBar = new Border
+            var bottomBarSurface = new Border
             {
-                VerticalAlignment = VerticalAlignment.Bottom,
-                Margin = new Thickness(26, 0, 26, 20),
                 CornerRadius = new CornerRadius(20),
                 Padding = new Thickness(22, 12, 22, 14),
-                Background = new SolidColorBrush(Color.FromArgb(218, 13, 16, 26)),
+                Background = new SolidColorBrush(Color.FromArgb(228, 13, 16, 26)),
                 BorderBrush = new SolidColorBrush(Color.FromArgb(46, 255, 255, 255)),
-                BorderThickness = new Thickness(1),
-                Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 32, ShadowDepth = 8, Opacity = 0.68 }
+                BorderThickness = new Thickness(1)
             };
             var botStack = new StackPanel();
 
@@ -685,6 +758,11 @@ namespace QuarkBoxNative
             _qualityBtn.Click += delegate { TogglePopup("quality"); };
             rightCtrl.Children.Add(_qualityBtn);
 
+            _settingsBtn = MakePlayerPillBtn("画面", "settings");
+            _settingsBtn.ToolTip = "播放与画面调节（亮度 / 对比度 / 饱和度 / 比例 / 信息）";
+            _settingsBtn.Click += delegate { TogglePopup("settings"); };
+            rightCtrl.Children.Add(_settingsBtn);
+
             _fsBtn = CinemaTheme.CreateIconButton("maximize", 38, 18);
             _fsBtn.Margin = new Thickness(4, 0, 0, 0);
             _fsBtn.ToolTip = "全屏 (F)";
@@ -698,7 +776,10 @@ namespace QuarkBoxNative
             Grid.SetColumn(rightCtrl, 1);
             ctrlGrid.Children.Add(rightCtrl);
             botStack.Children.Add(ctrlGrid);
-            _bottomBar.Child = botStack;
+            bottomBarSurface.Child = botStack;
+            _bottomBar = WrapCrispShadowCard(bottomBarSurface, 28, 8, 0.62);
+            _bottomBar.VerticalAlignment = VerticalAlignment.Bottom;
+            _bottomBar.Margin = new Thickness(26, 0, 26, 20);
             _bottomArea.Children.Add(_bottomBar);
             _root.Children.Add(_bottomArea);
 
@@ -715,29 +796,19 @@ namespace QuarkBoxNative
             };
             _root.Children.Add(_popupBackdrop);
 
-            _popupTx = new TranslateTransform(0, 14);
-            _popupScale = new ScaleTransform(0.95, 0.95);
+            _popupTx = new TranslateTransform(0, 12);
+            _popupScale = new ScaleTransform(0.97, 0.97);
             var popGroup = new TransformGroup();
             popGroup.Children.Add(_popupScale);
             popGroup.Children.Add(_popupTx);
-            _popupContainer = new Border
+
+            var popupSurface = new Border
             {
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Bottom,
-                Margin = new Thickness(0, 0, 32, 118),
-                MinWidth = 240,
-                MaxWidth = 340,
-                MaxHeight = 440,
                 CornerRadius = new CornerRadius(16),
-                Background = new SolidColorBrush(Color.FromArgb(244, 15, 18, 29)),
+                Background = new SolidColorBrush(Color.FromArgb(248, 15, 18, 29)),
                 BorderBrush = CinemaTheme.LineStrongBrush,
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(10),
-                Opacity = 0,
-                RenderTransformOrigin = new Point(0.85, 1.0),
-                RenderTransform = popGroup,
-                Visibility = Visibility.Collapsed,
-                Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 28, ShadowDepth = 8, Opacity = 0.65 }
+                Padding = new Thickness(10)
             };
             var popScroll = new ScrollViewer
             {
@@ -746,23 +817,30 @@ namespace QuarkBoxNative
             };
             _popupContent = new StackPanel();
             popScroll.Content = _popupContent;
-            _popupContainer.Child = popScroll;
+            popupSurface.Child = popScroll;
+
+            // Keep DropShadowEffect on a dedicated sibling backing border so WPF never rasterizes popup text blurry!
+            _popupContainer = WrapCrispShadowCard(popupSurface, 26, 8, 0.64);
+            _popupContainer.HorizontalAlignment = HorizontalAlignment.Right;
+            _popupContainer.VerticalAlignment = VerticalAlignment.Bottom;
+            _popupContainer.Margin = new Thickness(0, 0, 32, 118);
+            _popupContainer.MinWidth = 250;
+            _popupContainer.MaxWidth = 350;
+            _popupContainer.MaxHeight = 460;
+            _popupContainer.Opacity = 0;
+            _popupContainer.RenderTransformOrigin = new Point(1.0, 1.0);
+            _popupContainer.RenderTransform = popGroup;
+            _popupContainer.Visibility = Visibility.Collapsed;
             _root.Children.Add(_popupContainer);
 
             /* ---------------- ANIMATED EPISODE DRAWER ---------------- */
             _drawerTx = new TranslateTransform(350, 0);
-            _episodeDrawer = new Border
+            var drawerSurface = new Border
             {
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Stretch,
-                Width = 346,
-                Background = new SolidColorBrush(Color.FromArgb(244, 12, 14, 22)),
+                Background = new SolidColorBrush(Color.FromArgb(248, 12, 14, 22)),
                 BorderBrush = CinemaTheme.LineStrongBrush,
                 BorderThickness = new Thickness(1, 0, 0, 0),
-                Padding = new Thickness(20),
-                RenderTransform = _drawerTx,
-                Visibility = Visibility.Collapsed,
-                Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 32, ShadowDepth = 0, Opacity = 0.7 }
+                Padding = new Thickness(20)
             };
             var epDock = new DockPanel();
             var epHead = new Grid { Margin = new Thickness(0, 0, 0, 14) };
@@ -789,7 +867,13 @@ namespace QuarkBoxNative
             _episodeGrid = new WrapPanel();
             epScroll.Content = _episodeGrid;
             epDock.Children.Add(epScroll);
-            _episodeDrawer.Child = epDock;
+            drawerSurface.Child = epDock;
+            _episodeDrawer = WrapCrispShadowCard(drawerSurface, 28, 0, 0.66);
+            _episodeDrawer.HorizontalAlignment = HorizontalAlignment.Right;
+            _episodeDrawer.VerticalAlignment = VerticalAlignment.Stretch;
+            _episodeDrawer.Width = 346;
+            _episodeDrawer.RenderTransform = _drawerTx;
+            _episodeDrawer.Visibility = Visibility.Collapsed;
             _root.Children.Add(_episodeDrawer);
 
             /* ---------------- INTERACTIONS ---------------- */
@@ -825,6 +909,28 @@ namespace QuarkBoxNative
                 _volHudTimer.Stop();
                 _volHud.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(240)) { EasingFunction = _easeIn });
             };
+        }
+
+        private static Grid WrapCrispShadowCard(Border contentSurface, double blurRadius, double shadowDepth, double opacity)
+        {
+            var host = new Grid { UseLayoutRounding = true, SnapsToDevicePixels = true };
+            var shadow = new Border
+            {
+                CornerRadius = contentSurface.CornerRadius,
+                Background = new SolidColorBrush(Color.FromArgb(220, 8, 10, 16)),
+                IsHitTestVisible = false,
+                Effect = new DropShadowEffect
+                {
+                    Color = Colors.Black,
+                    BlurRadius = blurRadius,
+                    ShadowDepth = shadowDepth,
+                    Opacity = opacity
+                }
+            };
+            contentSurface.Effect = null;
+            host.Children.Add(shadow);
+            host.Children.Add(contentSurface);
+            return host;
         }
 
         private Button MakeCompactSeekBtn(string label, double deltaSec)
@@ -1029,12 +1135,51 @@ namespace QuarkBoxNative
 
         private bool Is115Current()
         {
-            return (_file != null && _file.Provider == "115") || (_item != null && _item.Provider == "115");
+            if (_file != null && !string.IsNullOrEmpty(_file.Provider))
+                return string.Equals(_file.Provider, "115", StringComparison.OrdinalIgnoreCase);
+            return _item != null && string.Equals(_item.Provider, "115", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private string ResolvePlayableUrl(VideoVariant variant)
+        {
+            if (variant == null || string.IsNullOrEmpty(variant.Url)) return "";
+            bool isRaw = string.Equals(variant.Resolution, "raw", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(variant.Resolution, "original", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(variant.Format, "direct", StringComparison.OrdinalIgnoreCase);
+            if (!isRaw) return variant.Url;
+
+            // Route raw cloud direct links through built-in multi-connection bounded-Range accelerator
+            // (eliminates single-connection ~100 KB/s throttling on Quark non-SVIP & speeds up 4K HDR/Remux seeking!)
+            string ck, ua, rf, orig;
+            if (Is115Current())
+            {
+                ck = !string.IsNullOrEmpty(variant.Cookie) ? variant.Cookie : (_net115 != null ? _net115.Cookie : "");
+                ua = !string.IsNullOrEmpty(variant.UserAgent) ? variant.UserAgent : Netdisk115Client.UA_115_BROWSER;
+                rf = !string.IsNullOrEmpty(variant.Referer) ? variant.Referer : Netdisk115Client.REFERER_115;
+                orig = Netdisk115Client.ORIGIN_115;
+            }
+            else
+            {
+                ck = _quark != null ? _quark.Cookie : "";
+                ua = !string.IsNullOrEmpty(variant.UserAgent) ? variant.UserAgent : QuarkClient.PC_CLIENT_UA;
+                rf = !string.IsNullOrEmpty(variant.Referer) ? variant.Referer : "https://pan.quark.cn/";
+                orig = "https://pan.quark.cn";
+            }
+            long knownSize = variant.Size > 0 ? variant.Size : (_file != null ? _file.Size : 0);
+            string ext = (_file != null && !string.IsNullOrEmpty(_file.Ext)) ? _file.Ext : "mkv";
+            try
+            {
+                return LocalStreamProxy.Instance.RegisterStream(variant.Url, ck, ua, rf, orig, knownSize, ext);
+            }
+            catch
+            {
+                return variant.Url;
+            }
         }
 
         private void ApplyHeadersForCurrentVariant()
         {
-            if (Is115Current() || (_currentVariant != null && !string.IsNullOrEmpty(_currentVariant.UserAgent)))
+            if (Is115Current())
             {
                 string ck = (_currentVariant != null && !string.IsNullOrEmpty(_currentVariant.Cookie))
                     ? _currentVariant.Cookie : (_net115 != null ? _net115.Cookie : "");
@@ -1046,7 +1191,11 @@ namespace QuarkBoxNative
             }
             else
             {
-                _mpv.SetCookieHeaders(_quark.Cookie);
+                string ua = (_currentVariant != null && !string.IsNullOrEmpty(_currentVariant.UserAgent))
+                    ? _currentVariant.UserAgent : QuarkClient.WEB_UA;
+                string rf = (_currentVariant != null && !string.IsNullOrEmpty(_currentVariant.Referer))
+                    ? _currentVariant.Referer : "https://pan.quark.cn/";
+                _mpv.SetCookieHeaders(_quark.Cookie, rf, "https://pan.quark.cn", ua);
             }
         }
 
@@ -1105,7 +1254,14 @@ namespace QuarkBoxNative
                     {
                         string dlUrl = await _quark.GetDownloadUrlAsync(_file.Fid, forceRefresh);
                         if (gen != _loadGeneration) return;
-                        var directVar = new VideoVariant { Resolution = "raw", Url = dlUrl, Format = "direct" };
+                        var directVar = new VideoVariant
+                        {
+                            Resolution = "raw",
+                            Url = dlUrl,
+                            Format = "direct",
+                            UserAgent = QuarkClient.PC_CLIENT_UA,
+                            Referer = "https://pan.quark.cn/"
+                        };
                         _streamInfo = new PlayStreamInfo
                         {
                             Fid = _file.Fid,
@@ -1133,10 +1289,17 @@ namespace QuarkBoxNative
                 _mpv.SetSpeed(_speed);
                 _mpv.SetSubScale(_subScale);
                 _mpv.SetSubDelay(_subDelay);
+                _mpv.SetBrightness(_vidBrightness);
+                _mpv.SetContrast(_vidContrast);
+                _mpv.SetSaturation(_vidSaturation);
+                _mpv.SetGamma(_vidGamma);
+                _mpv.SetAspectMode(_aspectMode);
+                _mpv.SetHwdec(_hwdecEnabled);
                 SetPillBtnText(_speedBtn, _speed.ToString("0.##", CultureInfo.InvariantCulture) + "×");
+                UpdateSettingsBtnState();
                 UpdateVolumeIcon();
 
-                _mpv.LoadMedia(_currentVariant.Url, startSec);
+                _mpv.LoadMedia(ResolvePlayableUrl(_currentVariant), startSec);
 
                 // Auto-download & load best-matched cloud subtitle, OR auto-pick best embedded subtitle!
                 if (_cloudSubs.Count > 0)
@@ -1255,11 +1418,12 @@ namespace QuarkBoxNative
 
                 ApplyHeadersForCurrentVariant();
                 _reattachSubPending = !string.IsNullOrEmpty(_activeExternalSubPath);
-                _mpv.LoadMedia(_currentVariant.Url, keepTime);
+                string playUrl = ResolvePlayableUrl(_currentVariant);
+                _mpv.LoadMedia(playUrl, keepTime);
                 if (wasPaused) _mpv.SetPaused(true);
 
                 // Wait for new stream URL to load, then restore subtitle state (including OFF!), audio track & speed
-                string targetUrl = _currentVariant.Url;
+                string targetUrl = playUrl;
                 for (int i = 0; i < 40; i++)
                 {
                     if (gen != _loadGeneration) return;
@@ -1353,6 +1517,16 @@ namespace QuarkBoxNative
                 _resBadge.Text = (tag.Length > 0 ? tag + " · " : "") + vw + "×" + vh;
             }
 
+            if (_statsVisible)
+            {
+                _statsPollCounter++;
+                if (_statsPollCounter >= 3)
+                {
+                    _statsPollCounter = 0;
+                    RefreshStatsCard();
+                }
+            }
+
             // Show audio button if >1 audio track
             var tracks = _mpv.GetTracks();
             int audioCount = tracks.Count(delegate(MpvTrackInfo t) { return t.Type == "audio"; });
@@ -1441,6 +1615,7 @@ namespace QuarkBoxNative
 
         private void OpenPopup(string kind)
         {
+            bool alreadySameOpen = (_openPopup == kind && _popupContainer.Visibility == Visibility.Visible);
             if (_episodeDrawerOpen)
             {
                 _episodeDrawerOpen = false;
@@ -1453,13 +1628,44 @@ namespace QuarkBoxNative
             else if (kind == "sub") BuildSubtitlePopup();
             else if (kind == "speed") BuildSpeedPopup();
             else if (kind == "audio") BuildAudioPopup();
+            else if (kind == "settings") BuildSettingsPopup();
 
             _popupBackdrop.Visibility = Visibility.Visible;
             _popupContainer.Visibility = Visibility.Visible;
-            _popupContainer.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = _easeOut });
-            _popupTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(14.0, 0.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = _easeOut });
-            _popupScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.95, 1.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = _easeOut });
-            _popupScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.95, 1.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = _easeOut });
+            if (!alreadySameOpen)
+            {
+                var fadeIn = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(190)) { EasingFunction = _easeOut };
+                var slideUp = new DoubleAnimation(10.0, 0.0, TimeSpan.FromMilliseconds(210)) { EasingFunction = _easeOut };
+                var scaleIn = new DoubleAnimation(0.97, 1.0, TimeSpan.FromMilliseconds(210)) { EasingFunction = _easeOut };
+                scaleIn.Completed += delegate
+                {
+                    // Release animation clock so final matrix is exact 1:1 pixel-aligned (prevents WPF subpixel text blur)
+                    if (_openPopup == kind)
+                    {
+                        _popupScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                        _popupScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                        _popupTx.BeginAnimation(TranslateTransform.YProperty, null);
+                        _popupScale.ScaleX = 1.0;
+                        _popupScale.ScaleY = 1.0;
+                        _popupTx.Y = 0.0;
+                    }
+                };
+                _popupContainer.BeginAnimation(UIElement.OpacityProperty, fadeIn);
+                _popupTx.BeginAnimation(TranslateTransform.YProperty, slideUp);
+                _popupScale.BeginAnimation(ScaleTransform.ScaleXProperty, scaleIn);
+                _popupScale.BeginAnimation(ScaleTransform.ScaleYProperty, scaleIn.Clone());
+            }
+            else
+            {
+                _popupContainer.BeginAnimation(UIElement.OpacityProperty, null);
+                _popupContainer.Opacity = 1.0;
+                _popupScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                _popupScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                _popupTx.BeginAnimation(TranslateTransform.YProperty, null);
+                _popupScale.ScaleX = 1.0;
+                _popupScale.ScaleY = 1.0;
+                _popupTx.Y = 0.0;
+            }
             SetUiVisible(true);
             _hideTimer.Stop();
         }
@@ -1611,9 +1817,18 @@ namespace QuarkBoxNative
             {
                 var localV = v;
                 bool isCur = _currentVariant != null && string.Equals(_currentVariant.Resolution, localV.Resolution, StringComparison.OrdinalIgnoreCase);
-                string dim = localV.Resolution == "raw"
-                    ? "含内嵌字幕/多音轨/杜比视界"
-                    : (localV.Height > 0 ? (localV.Width + "×" + localV.Height) : "");
+                string dim;
+                if (string.Equals(localV.Resolution, "raw", StringComparison.OrdinalIgnoreCase))
+                {
+                    dim = "原片真码率 / HDR / 内嵌字幕";
+                }
+                else
+                {
+                    dim = localV.Height > 0 ? (localV.Width + "×" + localV.Height) : "";
+                    double normBr = NormalizeBitrateBps(localV.Bitrate);
+                    if (normBr > 1000) dim += (dim.Length > 0 ? " · " : "") + FormatBitrate(normBr);
+                    dim += (dim.Length > 0 ? " · " : "") + "云端转码";
+                }
                 AddPopupItem(localV.DisplayLabel, dim, isCur, delegate { SwitchResolution(localV); });
             }
         }
@@ -1652,6 +1867,344 @@ namespace QuarkBoxNative
                     ClosePopups();
                 });
             }
+        }
+
+        private void ToggleStatsOverlay()
+        {
+            SetStatsVisible(!_statsVisible);
+        }
+
+        private void SetStatsVisible(bool visible)
+        {
+            _statsVisible = visible;
+            _statsCard.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+            _infoToggleBtn.BorderBrush = visible ? CinemaTheme.AccentBorderBrush : CinemaTheme.LineStrongBrush;
+            if (visible)
+            {
+                _statsPollCounter = 0;
+                RefreshStatsCard();
+            }
+        }
+
+        private void UpdateSettingsBtnState()
+        {
+            bool custom = Math.Abs(_vidBrightness) >= 0.5 || Math.Abs(_vidContrast) >= 0.5
+                || Math.Abs(_vidSaturation) >= 0.5 || Math.Abs(_vidGamma) >= 0.5
+                || _aspectMode != "auto" || !_hwdecEnabled;
+            SetPillBtnText(_settingsBtn, "画面", "settings", custom);
+        }
+
+        private static string FormatCleanVideoCodec(string rawCodec, string rawFmt)
+        {
+            string s = (rawCodec ?? "").Trim();
+            string lo = (s + " " + (rawFmt ?? "")).ToLowerInvariant();
+            if (lo.Contains("hevc") || lo.Contains("h265") || lo.Contains("h.265")) return "H.265 (HEVC)";
+            if (lo.Contains("h264") || lo.Contains("h.264") || lo.Contains("avc")) return "H.264 (AVC)";
+            if (lo.Contains("av01") || lo.Contains("av1")) return "AV1";
+            if (lo.Contains("vp9")) return "VP9";
+            if (lo.Contains("mpeg2")) return "MPEG-2";
+            if (lo.Contains("mpeg4")) return "MPEG-4";
+            if (!string.IsNullOrEmpty(s)) return s.Length > 26 ? s.Substring(0, 26) + "…" : s;
+            return !string.IsNullOrEmpty(rawFmt) ? rawFmt.ToUpperInvariant() : "读取中…";
+        }
+
+        private static string FormatBitDepthAndPixFmt(string pixFmt, string hwPixFmt)
+        {
+            string p = (pixFmt ?? "").Trim();
+            string hw = (hwPixFmt ?? "").Trim();
+            string eff = (!string.IsNullOrEmpty(hw) && (p.Equals("d3d11", StringComparison.OrdinalIgnoreCase)
+                || p.Equals("dxva2_vld", StringComparison.OrdinalIgnoreCase)
+                || p.Equals("cuda", StringComparison.OrdinalIgnoreCase)
+                || p.Equals("vulkan", StringComparison.OrdinalIgnoreCase)
+                || p.Equals("videotoolbox", StringComparison.OrdinalIgnoreCase))) ? hw : p;
+            if (string.IsNullOrEmpty(eff)) return "";
+            string lo = eff.ToLowerInvariant();
+            if (lo.Contains("p010") || lo.Contains("10le") || lo.Contains("10be") || lo.Contains("p10")) return "10-bit (" + eff + ")";
+            if (lo.Contains("p016") || lo.Contains("12le") || lo.Contains("12be")) return "12-bit (" + eff + ")";
+            if (lo.Contains("nv12") || lo.Contains("yuv420p") || lo.Contains("yuvj420p")) return "8-bit (" + eff + ")";
+            return eff;
+        }
+
+        private static double NormalizeBitrateBps(long rawBitrate)
+        {
+            if (rawBitrate <= 0) return 0;
+            // Quark / 115 APIs occasionally report bitrate in kbps (e.g. 4500) instead of bps (4500000)
+            return rawBitrate < 100000L ? rawBitrate * 1000.0 : (double)rawBitrate;
+        }
+
+        private void RefreshStatsCard()
+        {
+            if (!_mpv.IsReady) return;
+            long vw = _mpv.GetInt64("video-params/w", 0);
+            long vh = _mpv.GetInt64("video-params/h", 0);
+            double fps = _mpv.GetDouble("container-fps", 0);
+            double vfFps = _mpv.GetDouble("estimated-vf-fps", 0);
+            string vCodec = FormatCleanVideoCodec(_mpv.GetString("video-codec"), _mpv.GetString("video-format"));
+            string pixTag = FormatBitDepthAndPixFmt(_mpv.GetString("video-params/pixelformat"), _mpv.GetString("video-params/hw-pixelformat"));
+            string prim = _mpv.GetString("video-params/primaries") ?? "";
+            string gamma = _mpv.GetString("video-params/gamma") ?? "";
+            double vBps = _mpv.GetDouble("video-bitrate", 0);
+            double hlsBps = _mpv.GetDouble("hls-bitrate", 0);
+            double aBps = _mpv.GetDouble("audio-bitrate", 0);
+            long mpvFileBytes = _mpv.GetInt64("file-size", 0);
+            long origFileBytes = (_file != null && _file.Size > 0) ? _file.Size : 0;
+            long varBytes = (_currentVariant != null && _currentVariant.Size > 0) ? _currentVariant.Size : 0;
+            bool isRaw = _currentVariant == null
+                || string.Equals(_currentVariant.Resolution, "raw", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(_currentVariant.Format, "direct", StringComparison.OrdinalIgnoreCase);
+
+            double dur = _mpv.GetDuration();
+            if (dur <= 0) dur = _lastDuration;
+            string aCodec = _mpv.GetString("audio-codec-name") ?? "";
+            string aCh = _mpv.GetString("audio-params/channels") ?? "";
+            long aRate = _mpv.GetInt64("audio-params/samplerate", 0);
+            string hwdec = _mpv.GetString("hwdec-current") ?? "no";
+            string curVo = _mpv.GetString("current-vo") ?? "";
+            long drops = _mpv.GetInt64("frame-drop-count", 0) + _mpv.GetInt64("decoder-frame-drop-count", 0);
+            double cacheSpeed = _mpv.GetDouble("cache-speed", 0);
+            double cacheDur = _mpv.GetDouble("demuxer-cache-duration", 0);
+
+            string provLabel = Is115Current() ? "115网盘" : "夸克网盘";
+            string varLabel = _currentVariant != null ? _currentVariant.DisplayLabel : "默认流";
+            string streamTag = isRaw ? (varLabel + "（多线程加速）") : (varLabel + "（云端转码）");
+            string sizeStr = "";
+            if (isRaw)
+            {
+                long sz = mpvFileBytes > 0 ? mpvFileBytes : origFileBytes;
+                if (sz > 0) sizeStr = " · " + FormatBytes(sz);
+            }
+            else
+            {
+                if (varBytes > 0) sizeStr = " · 转码 " + FormatBytes(varBytes);
+                if (origFileBytes > 0) sizeStr += " · 原片 " + FormatBytes(origFileBytes);
+            }
+
+            string colorTag = "SDR";
+            if (gamma.Equals("pq", StringComparison.OrdinalIgnoreCase)) colorTag = "HDR10 / PQ";
+            else if (gamma.Equals("hlg", StringComparison.OrdinalIgnoreCase)) colorTag = "HDR HLG";
+            else if (gamma.IndexOf("dovi", StringComparison.OrdinalIgnoreCase) >= 0) colorTag = "Dolby Vision";
+            if (!string.IsNullOrEmpty(prim)) colorTag += " · " + prim.ToUpperInvariant();
+
+            double apiBps = _currentVariant != null ? NormalizeBitrateBps(_currentVariant.Bitrate) : 0;
+            string vBitrateStr;
+            if (vBps > 1000)
+                vBitrateStr = FormatBitrate(vBps) + "（实时视频码率）";
+            else if (hlsBps > 1000)
+                vBitrateStr = FormatBitrate(hlsBps) + "（HLS 流码率）";
+            else if (apiBps > 1000)
+                vBitrateStr = FormatBitrate(apiBps) + (isRaw ? "（原片码率）" : "（转码档位码率）");
+            else if (isRaw && (mpvFileBytes > 0 || origFileBytes > 0) && dur > 1)
+                vBitrateStr = "~" + FormatBitrate(((mpvFileBytes > 0 ? mpvFileBytes : origFileBytes) * 8.0) / dur) + "（原片平均总码率）";
+            else if (!isRaw && varBytes > 0 && dur > 1)
+                vBitrateStr = "~" + FormatBitrate((varBytes * 8.0) / dur) + "（转码流平均码率）";
+            else if (!isRaw && origFileBytes > 0 && dur > 1)
+                vBitrateStr = "原片均码 ~" + FormatBitrate((origFileBytes * 8.0) / dur) + "（当前转码流受限）";
+            else
+                vBitrateStr = "读取中…";
+
+            string fpsStr = fps > 0
+                ? (fps.ToString("0.##", CultureInfo.InvariantCulture) + " fps" + (vfFps > 0 ? "（实测 " + vfFps.ToString("0.#", CultureInfo.InvariantCulture) + "）" : ""))
+                : (vfFps > 0 ? vfFps.ToString("0.##", CultureInfo.InvariantCulture) + " fps" : "—");
+            string audioLine = string.IsNullOrEmpty(aCodec)
+                ? "无音轨"
+                : (aCodec.ToUpperInvariant()
+                    + (string.IsNullOrEmpty(aCh) ? "" : " · " + aCh)
+                    + (aRate > 0 ? " · " + (aRate / 1000.0).ToString("0.#", CultureInfo.InvariantCulture) + " kHz" : "")
+                    + (aBps > 1000 ? " · " + FormatBitrate(aBps) : ""));
+            string hwLine = (string.IsNullOrEmpty(hwdec) || hwdec == "no") ? "软件解码" : ("硬解 " + hwdec.ToUpperInvariant());
+            if (!string.IsNullOrEmpty(curVo)) hwLine += " · " + curVo;
+            double proxySpeed = isRaw ? LocalStreamProxy.Instance.CurrentSpeedBytesPerSec : 0;
+            double effectiveSpeed = Math.Max(cacheSpeed, proxySpeed);
+            string speedStr = effectiveSpeed > 1024 ? FormatBytes((long)effectiveSpeed) + "/s" : "空闲";
+
+            string body =
+                "片源通道：" + provLabel + " · " + streamTag + sizeStr + "\n" +
+                "画面规格：" + (vw > 0 ? (vw + "×" + vh) : "—") + " · " + fpsStr + "\n" +
+                "视频编码：" + vCodec + (string.IsNullOrEmpty(pixTag) ? "" : " · " + pixTag) + "\n" +
+                "色彩动态：" + colorTag + "\n" +
+                "视频码率：" + vBitrateStr + "\n" +
+                "音频参数：" + audioLine + "\n" +
+                "解码渲染：" + hwLine + " · 丢帧 " + drops + "\n" +
+                "网络缓冲：" + cacheDur.ToString("0.0", CultureInfo.InvariantCulture) + "s · " + speedStr;
+            if (!isRaw)
+                body += "\n提示：云端转码会压低码率并转为 SDR/立体声，切换「清晰度 → 原画直链」可享原片高码率";
+            _statsBodyText.Text = body;
+        }
+
+        private static string FormatBitrate(double bps)
+        {
+            if (bps >= 1000000.0) return (bps / 1000000.0).ToString("0.00", CultureInfo.InvariantCulture) + " Mbps";
+            return Math.Round(bps / 1000.0).ToString("0", CultureInfo.InvariantCulture) + " Kbps";
+        }
+
+        private static string FormatBytes(long bytes)
+        {
+            if (bytes >= 1073741824L) return (bytes / 1073741824.0).ToString("0.00", CultureInfo.InvariantCulture) + " GB";
+            if (bytes >= 1048576L) return (bytes / 1048576.0).ToString("0.0", CultureInfo.InvariantCulture) + " MB";
+            return (bytes / 1024.0).ToString("0", CultureInfo.InvariantCulture) + " KB";
+        }
+
+        private void BuildSettingsPopup()
+        {
+            AddPopupHeader("播放与画面调节");
+
+            _popupContent.Children.Add(BuildEqSliderRow("亮度", _vidBrightness, delegate(double v)
+            {
+                _vidBrightness = v;
+                _mpv.SetBrightness(v);
+                _store.SavePref("videoBrightness", v);
+                UpdateSettingsBtnState();
+            }));
+            _popupContent.Children.Add(BuildEqSliderRow("对比度", _vidContrast, delegate(double v)
+            {
+                _vidContrast = v;
+                _mpv.SetContrast(v);
+                _store.SavePref("videoContrast", v);
+                UpdateSettingsBtnState();
+            }));
+            _popupContent.Children.Add(BuildEqSliderRow("饱和度", _vidSaturation, delegate(double v)
+            {
+                _vidSaturation = v;
+                _mpv.SetSaturation(v);
+                _store.SavePref("videoSaturation", v);
+                UpdateSettingsBtnState();
+            }));
+            _popupContent.Children.Add(BuildEqSliderRow("伽马", _vidGamma, delegate(double v)
+            {
+                _vidGamma = v;
+                _mpv.SetGamma(v);
+                _store.SavePref("videoGamma", v);
+                UpdateSettingsBtnState();
+            }));
+
+            var resetBtn = CinemaTheme.CreateGlassButton("重置画面参数为默认 (0)", null, 30, 12);
+            resetBtn.Margin = new Thickness(8, 6, 8, 6);
+            resetBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
+            resetBtn.Click += delegate
+            {
+                _vidBrightness = 0; _vidContrast = 0; _vidSaturation = 0; _vidGamma = 0;
+                _mpv.SetBrightness(0); _mpv.SetContrast(0); _mpv.SetSaturation(0); _mpv.SetGamma(0);
+                _store.SavePref("videoBrightness", 0);
+                _store.SavePref("videoContrast", 0);
+                _store.SavePref("videoSaturation", 0);
+                _store.SavePref("videoGamma", 0);
+                UpdateSettingsBtnState();
+                ShowToast("画面参数已恢复默认");
+                OpenPopup("settings");
+            };
+            _popupContent.Children.Add(resetBtn);
+
+            _popupContent.Children.Add(new Border { Height = 1, Background = CinemaTheme.LineBrush, Margin = new Thickness(4, 6, 4, 8) });
+            _popupContent.Children.Add(new TextBlock
+            {
+                Text = "画面比例",
+                FontSize = 11.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = CinemaTheme.Muted2Brush,
+                Margin = new Thickness(10, 0, 10, 6)
+            });
+
+            var aspectWrap = new WrapPanel { Margin = new Thickness(8, 0, 8, 6) };
+            var aspects = new[]
+            {
+                Tuple.Create("auto", "自动"),
+                Tuple.Create("fill", "铺满"),
+                Tuple.Create("16:9", "16:9"),
+                Tuple.Create("21:9", "21:9"),
+                Tuple.Create("4:3", "4:3")
+            };
+            foreach (var a in aspects)
+            {
+                var la = a;
+                bool active = string.Equals(_aspectMode, la.Item1, StringComparison.OrdinalIgnoreCase);
+                var ab = active
+                    ? CinemaTheme.CreateIvoryButton(la.Item2, null, 28, 11.5)
+                    : CinemaTheme.CreateGlassButton(la.Item2, null, 28, 11.5);
+                ab.Margin = new Thickness(0, 0, 6, 6);
+                ab.Padding = new Thickness(10, 0, 10, 0);
+                ab.Click += delegate
+                {
+                    _aspectMode = la.Item1;
+                    _mpv.SetAspectMode(_aspectMode);
+                    _store.SavePref("aspectMode", _aspectMode);
+                    UpdateSettingsBtnState();
+                    ShowToast("画面比例：" + la.Item2);
+                    OpenPopup("settings");
+                };
+                aspectWrap.Children.Add(ab);
+            }
+            _popupContent.Children.Add(aspectWrap);
+
+            _popupContent.Children.Add(new Border { Height = 1, Background = CinemaTheme.LineBrush, Margin = new Thickness(4, 4, 4, 6) });
+
+            AddPopupItem("硬件解码加速", _hwdecEnabled ? "已开启" : "软件解码", _hwdecEnabled, delegate
+            {
+                _hwdecEnabled = !_hwdecEnabled;
+                _mpv.SetHwdec(_hwdecEnabled);
+                _store.SavePref("hwdecEnabled", _hwdecEnabled ? 1.0 : 0.0);
+                UpdateSettingsBtnState();
+                ShowToast(_hwdecEnabled ? "已开启 GPU 硬件解码" : "已切换为 CPU 软件解码");
+                OpenPopup("settings");
+            });
+
+            AddPopupItem("显示视频信息与码率", _statsVisible ? "显示中 (I)" : "隐藏 (I)", _statsVisible, delegate
+            {
+                ToggleStatsOverlay();
+                OpenPopup("settings");
+            });
+        }
+
+        private UIElement BuildEqSliderRow(string label, double initialVal, Action<double> onChanged)
+        {
+            var g = new Grid { Margin = new Thickness(10, 4, 10, 4) };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(48) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
+
+            var lbl = new TextBlock
+            {
+                Text = label,
+                FontSize = 12.5,
+                Foreground = CinemaTheme.MutedBrush,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(lbl, 0);
+            g.Children.Add(lbl);
+
+            var valTb = new TextBlock
+            {
+                Text = (initialVal > 0 ? "+" : "") + Math.Round(initialVal).ToString("0", CultureInfo.InvariantCulture),
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = Math.Abs(initialVal) >= 0.5 ? CinemaTheme.Accent2Brush : CinemaTheme.Muted2Brush,
+                TextAlignment = TextAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(valTb, 2);
+            g.Children.Add(valTb);
+
+            var sl = new Slider
+            {
+                Minimum = -50,
+                Maximum = 50,
+                Value = Math.Max(-50, Math.Min(50, initialVal)),
+                TickFrequency = 1,
+                IsSnapToTickEnabled = true,
+                IsMoveToPointEnabled = true,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(6, 0, 6, 0),
+                Template = CinemaTheme.CinemaSliderTemplate()
+            };
+            sl.ValueChanged += delegate
+            {
+                double v = Math.Round(sl.Value);
+                valTb.Text = (v > 0 ? "+" : "") + v.ToString("0", CultureInfo.InvariantCulture);
+                valTb.Foreground = Math.Abs(v) >= 0.5 ? CinemaTheme.Accent2Brush : CinemaTheme.Muted2Brush;
+                onChanged(v);
+            };
+            Grid.SetColumn(sl, 1);
+            g.Children.Add(sl);
+            return g;
         }
 
         private void BuildSubtitlePopup()
@@ -1894,7 +2447,7 @@ namespace QuarkBoxNative
                 }
             }
 
-            var eps = _item.Files
+            var eps = _item.GetDisplayFiles("all")
                 .Where(delegate(MediaFile f) { return (f.Season ?? _item.Season ?? 1) == _activeSeason; })
                 .OrderBy(delegate(MediaFile f) { return f.Episode ?? 0; })
                 .ToList();
@@ -1902,7 +2455,9 @@ namespace QuarkBoxNative
             foreach (var ep in eps)
             {
                 var lep = ep;
-                bool isCur = _file != null && lep.Fid == _file.Fid;
+                bool isCur = _file != null && (lep.Fid == _file.Fid ||
+                    (lep.Episode.HasValue && _file.Episode.HasValue &&
+                     (lep.Season ?? 1) == (_file.Season ?? 1) && lep.Episode.Value == _file.Episode.Value));
                 string num = lep.Episode.HasValue ? lep.Episode.Value.ToString("00") : "—";
                 var btn = new Button
                 {
@@ -1982,8 +2537,8 @@ namespace QuarkBoxNative
 
         private void OnRootMouseDown(object sender, MouseButtonEventArgs e)
         {
-            // Ignore clicks inside bars or popups
-            if (_topBar.IsMouseOver || _bottomBar.IsMouseOver || _popupContainer.IsMouseOver || _episodeDrawer.IsMouseOver || _errorOverlay.IsMouseOver)
+            // Ignore clicks inside bars, stats card, or popups
+            if (_topBar.IsMouseOver || _bottomBar.IsMouseOver || _popupContainer.IsMouseOver || _episodeDrawer.IsMouseOver || _errorOverlay.IsMouseOver || _statsCard.IsMouseOver)
                 return;
 
             var now = DateTime.UtcNow;
@@ -2054,16 +2609,40 @@ namespace QuarkBoxNative
                     ShowVolumeHud();
                     WakeUi();
                     break;
+                case Key.I:
+                case Key.Tab:
+                    e.Handled = true;
+                    ToggleStatsOverlay();
+                    break;
             }
         }
 
         private MediaFile GetAdjacentEpisode(int delta)
         {
             if (_item == null || _file == null || _item.Kind != "tv") return null;
-            int idx = _item.Files.FindIndex(delegate(MediaFile f) { return f.Fid == _file.Fid; });
+            string curProv = string.IsNullOrEmpty(_file.Provider) ? "quark" : _file.Provider.ToLowerInvariant();
+            // Advance by distinct episodes (preferring current cloud provider if available, else best available cloud!)
+            var ordered = _item.GetDisplayFiles("all");
+            int idx = ordered.FindIndex(delegate(MediaFile f)
+            {
+                if (f.Fid == _file.Fid) return true;
+                return f.Episode.HasValue && _file.Episode.HasValue &&
+                       (f.Season ?? 1) == (_file.Season ?? 1) && f.Episode.Value == _file.Episode.Value;
+            });
             if (idx < 0) return null;
             int nextIdx = idx + delta;
-            return (nextIdx >= 0 && nextIdx < _item.Files.Count) ? _item.Files[nextIdx] : null;
+            if (nextIdx < 0 || nextIdx >= ordered.Count) return null;
+            var target = ordered[nextIdx];
+            if (target.Episode.HasValue)
+            {
+                var sameProv = _item.Files.Find(delegate(MediaFile f)
+                {
+                    string fp = string.IsNullOrEmpty(f.Provider) ? "quark" : f.Provider.ToLowerInvariant();
+                    return fp == curProv && (f.Season ?? 1) == (target.Season ?? 1) && f.Episode == target.Episode;
+                });
+                if (sameProv != null) return sameProv;
+            }
+            return target;
         }
 
         private void PlayAdjacentEpisode(int delta)

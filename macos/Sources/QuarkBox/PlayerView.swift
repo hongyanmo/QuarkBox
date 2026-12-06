@@ -36,7 +36,7 @@ struct PlayerView: View {
     let session: PlaybackSession
 
     enum ActivePopup: Equatable {
-        case none, quality, subtitle, speed, audio, episodes
+        case none, quality, subtitle, speed, audio, settings, episodes
     }
 
     @StateObject private var engine = MpvPlayerEngine()
@@ -60,6 +60,15 @@ struct PlayerView: View {
     @State private var volume: Double = 100
     @State private var isMuted: Bool = false
     @State private var speed: Double = 1.0
+    @State private var vidBrightness: Double = 0
+    @State private var vidContrast: Double = 0
+    @State private var vidSaturation: Double = 0
+    @State private var vidGamma: Double = 0
+    @State private var aspectMode: String = "auto"
+    @State private var hwdecEnabled: Bool = true
+    @State private var statsVisible: Bool = false
+    @State private var statsText: String = "正在读取媒体流参数…"
+    @State private var statsPollCount: Int = 0
     @State private var tracks: [MpvTrackInfo] = []
     @State private var clockText: String = PlayerView.currentClock()
 
@@ -276,6 +285,49 @@ struct PlayerView: View {
                     .animation(.easeOut(duration: 0.28), value: showControls)
             }
 
+            // Live Video Info & Bitrate HUD Card (Top-Left)
+            if statsVisible {
+                VStack {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("视频参数与实时码率  (按 I 切换)")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundColor(CinemaTheme.amber)
+                                Spacer()
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.16)) { statsVisible = false }
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundColor(CinemaTheme.muted)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            Divider().background(CinemaTheme.line)
+                            Text(statsText)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundColor(CinemaTheme.ivory)
+                                .lineSpacing(5)
+                        }
+                        .padding(14)
+                        .frame(minWidth: 310, maxWidth: 410, alignment: .leading)
+                        .background(CinemaTheme.surface.opacity(0.88))
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(CinemaTheme.amber.opacity(0.42), lineWidth: 1)
+                        )
+                        .shadow(color: Color.black.opacity(0.65), radius: 22, y: 8)
+                        .padding(.leading, 26)
+                        .padding(.top, 88)
+                        Spacer()
+                    }
+                    Spacer()
+                }
+                .transition(.opacity.combined(with: .offset(y: -8)))
+            }
+
             // Floating Animated Popups (bottom-right)
             if activePopup != .none && activePopup != .episodes {
                 VStack {
@@ -320,6 +372,12 @@ struct PlayerView: View {
             volume = app.store.getPrefDouble("volume", fallback: 100)
             speed = app.store.getPrefDouble("speed", fallback: 1.0)
             subScale = app.store.getPrefDouble("subScale", fallback: 1.0)
+            vidBrightness = app.store.getPrefDouble("videoBrightness", fallback: 0)
+            vidContrast = app.store.getPrefDouble("videoContrast", fallback: 0)
+            vidSaturation = app.store.getPrefDouble("videoSaturation", fallback: 0)
+            vidGamma = app.store.getPrefDouble("videoGamma", fallback: 0)
+            aspectMode = app.store.getPrefStr("aspectMode", fallback: "auto")
+            hwdecEnabled = app.store.getPrefDouble("hwdecEnabled", fallback: 1.0) >= 0.5
             installKeyMonitor()
             if engine.isReady {
                 openMedia(item: currentItem, file: currentFile)
@@ -382,14 +440,24 @@ struct PlayerView: View {
 
             if let v = currentVariant {
                 let text = (v.width > 0 && v.height > 0) ? "\(v.shortLabel) · \(v.width)×\(v.height)" : v.displayLabel
-                Text(text)
-                    .font(.system(size: 11.5, weight: .bold))
-                    .foregroundColor(CinemaTheme.amber)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 5)
-                    .background(CinemaTheme.surface.opacity(0.75))
-                    .clipShape(Capsule())
-                    .overlay(Capsule().stroke(CinemaTheme.amber.opacity(0.55), lineWidth: 1))
+                Button {
+                    toggleStatsOverlay()
+                } label: {
+                    Text(text)
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundColor(CinemaTheme.amber)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(CinemaTheme.surface.opacity(0.75))
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(CinemaTheme.amber.opacity(0.55), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .help("点击查看视频信息与实时码率 (I)")
+            }
+
+            hudPill("信息", icon: "info.circle", active: statsVisible) {
+                toggleStatsOverlay()
             }
 
             Text(clockText)
@@ -531,6 +599,13 @@ struct PlayerView: View {
                         togglePopup(.quality)
                     }
 
+                    let pictureCustom = abs(vidBrightness) >= 0.5 || abs(vidContrast) >= 0.5
+                        || abs(vidSaturation) >= 0.5 || abs(vidGamma) >= 0.5
+                        || aspectMode != "auto" || !hwdecEnabled
+                    hudPill("画面", icon: "slider.horizontal.3", active: activePopup == .settings || pictureCustom) {
+                        togglePopup(.settings)
+                    }
+
                     Button {
                         toggleFullscreen()
                     } label: {
@@ -666,11 +741,12 @@ struct PlayerView: View {
             case .subtitle: subtitlePopupContent
             case .speed: speedPopupContent
             case .audio: audioPopupContent
+            case .settings: settingsPopupContent
             default: EmptyView()
             }
         }
         .padding(14)
-        .frame(width: activePopup == .subtitle ? 290 : 230)
+        .frame(width: (activePopup == .subtitle || activePopup == .settings) ? 300 : 230)
         .background(CinemaTheme.surface.opacity(0.96))
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
@@ -822,6 +898,265 @@ struct PlayerView: View {
         }
     }
 
+    @ViewBuilder
+    private var settingsPopupContent: some View {
+        popupHeader("播放与画面调节")
+
+        eqSliderRow(label: "亮度", value: $vidBrightness) { v in
+            engine.setBrightness(v)
+            app.store.savePref("videoBrightness", v)
+        }
+        eqSliderRow(label: "对比度", value: $vidContrast) { v in
+            engine.setContrast(v)
+            app.store.savePref("videoContrast", v)
+        }
+        eqSliderRow(label: "饱和度", value: $vidSaturation) { v in
+            engine.setSaturation(v)
+            app.store.savePref("videoSaturation", v)
+        }
+        eqSliderRow(label: "伽马", value: $vidGamma) { v in
+            engine.setGamma(v)
+            app.store.savePref("videoGamma", v)
+        }
+
+        Button {
+            vidBrightness = 0; vidContrast = 0; vidSaturation = 0; vidGamma = 0
+            engine.setBrightness(0); engine.setContrast(0); engine.setSaturation(0); engine.setGamma(0)
+            app.store.savePref("videoBrightness", 0)
+            app.store.savePref("videoContrast", 0)
+            app.store.savePref("videoSaturation", 0)
+            app.store.savePref("videoGamma", 0)
+            showPlayerToast("画面参数已恢复默认")
+        } label: {
+            Text("重置画面参数为默认 (0)")
+                .font(.system(size: 12, weight: .semibold))
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(GlassPillButtonStyle(compact: true))
+        .padding(.vertical, 4)
+
+        Divider().background(CinemaTheme.line).padding(.vertical, 2)
+
+        Text("画面比例")
+            .font(.system(size: 11.5, weight: .bold))
+            .foregroundColor(CinemaTheme.muted2)
+            .padding(.horizontal, 6)
+
+        HStack(spacing: 6) {
+            ForEach([("auto", "自动"), ("fill", "铺满"), ("16:9", "16:9"), ("21:9", "21:9"), ("4:3", "4:3")], id: \.0) { code, label in
+                let active = aspectMode == code
+                Button(label) {
+                    aspectMode = code
+                    engine.setAspectMode(code)
+                    app.store.savePref("aspectMode", code)
+                    showPlayerToast("画面比例：\(label)")
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: active ? .bold : .medium))
+                .foregroundColor(active ? CinemaTheme.bg : CinemaTheme.ivory)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(active ? CinemaTheme.amber : Color.white.opacity(0.08))
+                .clipShape(Capsule())
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.bottom, 4)
+
+        Divider().background(CinemaTheme.line).padding(.vertical, 2)
+
+        popupItem(title: "VideoToolbox 硬件解码", badge: hwdecEnabled ? "已开启" : "软件解码", active: hwdecEnabled) {
+            hwdecEnabled.toggle()
+            engine.setHwdec(hwdecEnabled)
+            app.store.savePref("hwdecEnabled", hwdecEnabled ? 1.0 : 0.0)
+            showPlayerToast(hwdecEnabled ? "已开启 VideoToolbox 硬件解码" : "已切换为软件解码")
+        }
+
+        popupItem(title: "显示视频信息与码率", badge: statsVisible ? "显示中 (I)" : "隐藏 (I)", active: statsVisible) {
+            toggleStatsOverlay()
+        }
+    }
+
+    private func eqSliderRow(label: String, value: Binding<Double>, onChange: @escaping (Double) -> Void) -> some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(.system(size: 12.5))
+                .foregroundColor(CinemaTheme.muted)
+                .frame(width: 42, alignment: .leading)
+            Slider(value: Binding(
+                get: { value.wrappedValue },
+                set: { v in
+                    let rounded = v.rounded()
+                    value.wrappedValue = rounded
+                    onChange(rounded)
+                }
+            ), in: -50...50, step: 1)
+            .tint(CinemaTheme.amber)
+            Text(String(format: "%@%d", value.wrappedValue > 0 ? "+" : "", Int(value.wrappedValue.rounded())))
+                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                .foregroundColor(abs(value.wrappedValue) >= 0.5 ? CinemaTheme.amber : CinemaTheme.muted2)
+                .frame(width: 34, alignment: .trailing)
+        }
+        .padding(.horizontal, 4)
+    }
+
+    @MainActor
+    private func toggleStatsOverlay() {
+        withAnimation(.easeOut(duration: 0.18)) {
+            statsVisible.toggle()
+        }
+        if statsVisible {
+            statsPollCount = 0
+            refreshStatsText()
+        }
+    }
+
+    private static func cleanVideoCodec(_ rawCodec: String, _ rawFmt: String) -> String {
+        let lo = (rawCodec + " " + rawFmt).lowercased()
+        if lo.contains("hevc") || lo.contains("h265") || lo.contains("h.265") { return "H.265 (HEVC)" }
+        if lo.contains("h264") || lo.contains("h.264") || lo.contains("avc") { return "H.264 (AVC)" }
+        if lo.contains("av01") || lo.contains("av1") { return "AV1" }
+        if lo.contains("vp9") { return "VP9" }
+        if !rawCodec.isEmpty { return rawCodec.count > 26 ? String(rawCodec.prefix(26)) + "…" : rawCodec }
+        return rawFmt.isEmpty ? "读取中…" : rawFmt.uppercased()
+    }
+
+    private static func formatBitDepth(_ pixFmt: String, _ hwPixFmt: String) -> String {
+        let p = pixFmt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hw = hwPixFmt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let loP = p.lowercased()
+        let eff = (!hw.isEmpty && (loP == "videotoolbox" || loP == "d3d11" || loP == "cuda" || loP == "vulkan")) ? hw : p
+        if eff.isEmpty { return "" }
+        let lo = eff.lowercased()
+        if lo.contains("p010") || lo.contains("10le") || lo.contains("10be") || lo.contains("p10") { return "10-bit (\(eff))" }
+        if lo.contains("p016") || lo.contains("12le") || lo.contains("12be") { return "12-bit (\(eff))" }
+        if lo.contains("nv12") || lo.contains("yuv420p") { return "8-bit (\(eff))" }
+        return eff
+    }
+
+    private static func normalizeBitrateBps(_ rawBitrate: Int64) -> Double {
+        guard rawBitrate > 0 else { return 0 }
+        return rawBitrate < 100_000 ? Double(rawBitrate) * 1000.0 : Double(rawBitrate)
+    }
+
+    @MainActor
+    private func refreshStatsText() {
+        guard engine.isReady else { return }
+        let vw = engine.getInt64("video-params/w")
+        let vh = engine.getInt64("video-params/h")
+        let fps = engine.getDouble("container-fps")
+        let vfFps = engine.getDouble("estimated-vf-fps")
+        let vCodec = Self.cleanVideoCodec(engine.getString("video-codec"), engine.getString("video-format"))
+        let pixTag = Self.formatBitDepth(engine.getString("video-params/pixelformat"), engine.getString("video-params/hw-pixelformat"))
+        let prim = engine.getString("video-params/primaries")
+        let gamma = engine.getString("video-params/gamma")
+        let vBps = engine.getDouble("video-bitrate")
+        let hlsBps = engine.getDouble("hls-bitrate")
+        let aBps = engine.getDouble("audio-bitrate")
+        let mpvFileBytes = engine.getInt64("file-size")
+        let origFileBytes = currentFile.size > 0 ? currentFile.size : 0
+        let varBytes = (currentVariant?.size ?? 0) > 0 ? (currentVariant?.size ?? 0) : 0
+        let isRaw = currentVariant == nil
+            || currentVariant?.resolution.lowercased() == "raw"
+            || currentVariant?.format.lowercased() == "direct"
+        let dur = max(engine.getDuration(), duration)
+        let aCodec = engine.getString("audio-codec-name")
+        let aCh = engine.getString("audio-params/channels")
+        let aRate = engine.getInt64("audio-params/samplerate")
+        let hwdec = engine.getString("hwdec-current")
+        let drops = engine.getInt64("frame-drop-count") + engine.getInt64("decoder-frame-drop-count")
+        let cacheSpeed = engine.getDouble("cache-speed")
+        let cacheDur = engine.getDouble("demuxer-cache-duration")
+
+        let fileProv = currentFile.provider.isEmpty ? (currentItem.provider.isEmpty ? "quark" : currentItem.provider) : currentFile.provider
+        let provLabel = fileProv.lowercased() == "115" ? "115网盘" : "夸克网盘"
+        let varLabel = currentVariant?.displayLabel ?? "默认流"
+        let streamTag = isRaw ? "\(varLabel)（多线程加速）" : "\(varLabel)（云端转码）"
+        var sizeStr = ""
+        if isRaw {
+            let sz = mpvFileBytes > 0 ? mpvFileBytes : origFileBytes
+            if sz > 0 { sizeStr = " · \(Self.formatBytes(sz))" }
+        } else {
+            if varBytes > 0 { sizeStr = " · 转码 \(Self.formatBytes(varBytes))" }
+            if origFileBytes > 0 { sizeStr += " · 原片 \(Self.formatBytes(origFileBytes))" }
+        }
+
+        var colorTag = "SDR"
+        if gamma.lowercased() == "pq" { colorTag = "HDR10 / PQ" }
+        else if gamma.lowercased() == "hlg" { colorTag = "HDR HLG" }
+        else if gamma.lowercased().contains("dovi") { colorTag = "Dolby Vision" }
+        if !prim.isEmpty { colorTag += " · \(prim.uppercased())" }
+
+        let apiBps = Self.normalizeBitrateBps(currentVariant?.bitrate ?? 0)
+        let vBitrateStr: String
+        if vBps > 1000 {
+            vBitrateStr = "\(Self.formatBitrate(vBps))（实时视频码率）"
+        } else if hlsBps > 1000 {
+            vBitrateStr = "\(Self.formatBitrate(hlsBps))（HLS 流码率）"
+        } else if apiBps > 1000 {
+            vBitrateStr = "\(Self.formatBitrate(apiBps))\(isRaw ? "（原片码率）" : "（转码档位码率）")"
+        } else if isRaw && (mpvFileBytes > 0 || origFileBytes > 0) && dur > 1 {
+            let sz = mpvFileBytes > 0 ? mpvFileBytes : origFileBytes
+            vBitrateStr = "~\(Self.formatBitrate(Double(sz) * 8.0 / dur))（原片平均总码率）"
+        } else if !isRaw && varBytes > 0 && dur > 1 {
+            vBitrateStr = "~\(Self.formatBitrate(Double(varBytes) * 8.0 / dur))（转码流平均码率）"
+        } else if !isRaw && origFileBytes > 0 && dur > 1 {
+            vBitrateStr = "原片均码 ~\(Self.formatBitrate(Double(origFileBytes) * 8.0 / dur))（当前转码流受限）"
+        } else {
+            vBitrateStr = "读取中…"
+        }
+
+        let fpsStr: String
+        if fps > 0 {
+            fpsStr = String(format: "%.2f fps", fps) + (vfFps > 0 ? String(format: "（实测 %.1f）", vfFps) : "")
+        } else if vfFps > 0 {
+            fpsStr = String(format: "%.2f fps", vfFps)
+        } else {
+            fpsStr = "—"
+        }
+
+        let audioLine: String
+        if aCodec.isEmpty {
+            audioLine = "无音轨"
+        } else {
+            var parts = [aCodec.uppercased()]
+            if !aCh.isEmpty { parts.append(aCh) }
+            if aRate > 0 { parts.append(String(format: "%.1f kHz", Double(aRate) / 1000.0)) }
+            if aBps > 1000 { parts.append(Self.formatBitrate(aBps)) }
+            audioLine = parts.joined(separator: " · ")
+        }
+        let hwLine = (hwdec.isEmpty || hwdec == "no") ? "软件解码" : "硬解 \(hwdec.uppercased())"
+        let proxySpeed = isRaw ? LocalStreamProxy.shared.currentSpeedBytesPerSec : 0
+        let effSpeed = max(cacheSpeed, proxySpeed)
+        let speedStr = effSpeed > 1024 ? "\(Self.formatBytes(Int64(effSpeed)))/s" : "空闲"
+
+        var lines = [
+            "片源通道：\(provLabel) · \(streamTag)\(sizeStr)",
+            "画面规格：\(vw > 0 ? "\(vw)×\(vh)" : "—") · \(fpsStr)",
+            "视频编码：\(vCodec)\(pixTag.isEmpty ? "" : " · \(pixTag)")",
+            "色彩动态：\(colorTag)",
+            "视频码率：\(vBitrateStr)",
+            "音频参数：\(audioLine)",
+            "解码渲染：\(hwLine) · 丢帧 \(drops)",
+            String(format: "网络缓冲：%.1fs · %@", cacheDur, speedStr)
+        ]
+        if !isRaw {
+            lines.append("提示：云端转码会压低码率并转为 SDR/立体声，切换「清晰度 → 原画直链」可享原片高码率")
+        }
+        statsText = lines.joined(separator: "\n")
+    }
+
+    private static func formatBitrate(_ bps: Double) -> String {
+        if bps >= 1_000_000 { return String(format: "%.2f Mbps", bps / 1_000_000.0) }
+        return "\(Int((bps / 1000.0).rounded())) Kbps"
+    }
+
+    private static func formatBytes(_ bytes: Int64) -> String {
+        if bytes >= 1_073_741_824 { return String(format: "%.2f GB", Double(bytes) / 1_073_741_824.0) }
+        if bytes >= 1_048_576 { return String(format: "%.1f MB", Double(bytes) / 1_048_576.0) }
+        return "\(bytes / 1024) KB"
+    }
+
     private var episodeDrawer: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -837,8 +1172,9 @@ struct PlayerView: View {
             Divider().background(CinemaTheme.line)
             ScrollView {
                 LazyVStack(spacing: 8) {
-                    ForEach(currentItem.files) { f in
-                        let playing = f.fid == currentFile.fid
+                    let eps = currentItem.displayFiles(providerFilter: "all")
+                    ForEach(eps) { f in
+                        let playing = f.fid == currentFile.fid || (f.episode != nil && f.episode == currentFile.episode && (f.season ?? 1) == (currentFile.season ?? 1))
                         Button {
                             activePopup = .none
                             openMedia(item: currentItem, file: f)
@@ -1008,7 +1344,7 @@ struct PlayerView: View {
                 if !is115 && (info == nil || info?.selected == nil) {
                     let dlUrl = try await app.quark.getDownloadUrl(fid: file.fid)
                     guard gen == loadGeneration else { return }
-                    let direct = VideoVariant(resolution: "raw", url: dlUrl, format: file.ext)
+                    let direct = VideoVariant(resolution: "raw", url: dlUrl, format: file.ext, userAgent: QuarkClient.pcClientUA, referer: "https://pan.quark.cn/")
                     info = PlayStreamInfo(fid: file.fid, selected: direct, all: [direct])
                 }
 
@@ -1035,7 +1371,13 @@ struct PlayerView: View {
                 engine.setSpeed(speed)
                 engine.setSubScale(subScale)
                 engine.setSubDelay(subDelay)
-                engine.loadMedia(url: picked.url, startSeconds: startSec)
+                engine.setBrightness(vidBrightness)
+                engine.setContrast(vidContrast)
+                engine.setSaturation(vidSaturation)
+                engine.setGamma(vidGamma)
+                engine.setAspectMode(aspectMode)
+                engine.setHwdec(hwdecEnabled)
+                engine.loadMedia(url: resolvePlayableUrl(for: picked, is115: is115), startSeconds: startSec)
 
                 if let defSub = pickBestSubtitle(for: file) {
                     await attachCloudSubtitle(defSub, generation: gen, silent: true)
@@ -1050,6 +1392,29 @@ struct PlayerView: View {
         }
     }
 
+    private func resolvePlayableUrl(for variant: VideoVariant, is115: Bool) -> String {
+        let isRaw = variant.isOriginal || variant.format.lowercased() == "direct"
+        guard isRaw else { return variant.url }
+        let ck = is115 ? (variant.cookie.isEmpty ? app.net115.cookie : variant.cookie) : app.quark.cookie
+        let ua = is115
+            ? (variant.userAgent.isEmpty ? Netdisk115Client.ua115Browser : variant.userAgent)
+            : (variant.userAgent.isEmpty ? QuarkClient.pcClientUA : variant.userAgent)
+        let ref = is115
+            ? (variant.referer.isEmpty ? Netdisk115Client.referer115 : variant.referer)
+            : (variant.referer.isEmpty ? "https://pan.quark.cn/" : variant.referer)
+        let orig = is115 ? Netdisk115Client.origin115 : "https://pan.quark.cn"
+        let sz = variant.size > 0 ? variant.size : currentFile.size
+        return LocalStreamProxy.shared.registerStream(
+            remoteUrl: variant.url,
+            cookie: ck,
+            userAgent: ua,
+            referer: ref,
+            origin: orig,
+            knownSize: sz,
+            ext: currentFile.ext.isEmpty ? "mkv" : currentFile.ext
+        ) ?? variant.url
+    }
+
     private func applyHeaders(for variant: VideoVariant, is115: Bool) {
         if is115 {
             engine.setCookieHeaders(
@@ -1059,7 +1424,12 @@ struct PlayerView: View {
                 userAgent: variant.userAgent.isEmpty ? Netdisk115Client.ua115Browser : variant.userAgent
             )
         } else {
-            engine.setCookieHeaders(app.quark.cookie)
+            engine.setCookieHeaders(
+                app.quark.cookie,
+                referer: variant.referer.isEmpty ? "https://pan.quark.cn/" : variant.referer,
+                origin: "https://pan.quark.cn",
+                userAgent: variant.userAgent.isEmpty ? QuarkClient.webUA : variant.userAgent
+            )
         }
     }
 
@@ -1202,10 +1572,10 @@ struct PlayerView: View {
 
                 guard let activeVar = currentVariant else { return }
                 applyHeaders(for: activeVar, is115: is115)
-                engine.loadMedia(url: activeVar.url, startSeconds: keepTime)
+                let targetUrl = resolvePlayableUrl(for: activeVar, is115: is115)
+                engine.loadMedia(url: targetUrl, startSeconds: keepTime)
                 if wasPaused { engine.setPaused(true) }
 
-                let targetUrl = activeVar.url
                 for _ in 0..<40 {
                     guard gen == loadGeneration else { return }
                     try? await Task.sleep(nanoseconds: 250_000_000)
@@ -1322,6 +1692,13 @@ struct PlayerView: View {
         isBuffering = buf
         tracks = engine.getTracks()
         clockText = Self.currentClock()
+        if statsVisible {
+            statsPollCount += 1
+            if statsPollCount >= 3 {
+                statsPollCount = 0
+                refreshStatsText()
+            }
+        }
 
         if dur > 0 && (!buf || paused) && !loadingText.isEmpty {
             loadingText = ""
@@ -1348,10 +1725,21 @@ struct PlayerView: View {
     }
 
     private func nextEpisode() -> MediaFile? {
-        guard currentItem.kind == "tv",
-              let idx = currentItem.files.firstIndex(where: { $0.fid == currentFile.fid }),
-              idx + 1 < currentItem.files.count else { return nil }
-        return currentItem.files[idx + 1]
+        guard currentItem.kind == "tv" else { return nil }
+        let ordered = currentItem.displayFiles(providerFilter: "all")
+        guard let idx = ordered.firstIndex(where: {
+            $0.fid == currentFile.fid || ($0.episode != nil && $0.episode == currentFile.episode && ($0.season ?? 1) == (currentFile.season ?? 1))
+        }), idx + 1 < ordered.count else { return nil }
+        let target = ordered[idx + 1]
+        let curProv = currentFile.provider.isEmpty ? "quark" : currentFile.provider.lowercased()
+        if let ep = target.episode,
+           let sameProv = currentItem.files.first(where: {
+               ($0.provider.isEmpty ? "quark" : $0.provider.lowercased()) == curProv &&
+               ($0.season ?? 1) == (target.season ?? 1) && $0.episode == ep
+           }) {
+            return sameProv
+        }
+        return target
     }
 
     @MainActor
@@ -1472,6 +1860,9 @@ struct PlayerView: View {
                         engine.setMute(isMuted)
                         triggerVolumeHud()
                     }
+                    return nil
+                } else if ch == "i" {
+                    Task { @MainActor in toggleStatsOverlay() }
                     return nil
                 }
             }

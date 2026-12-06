@@ -7,12 +7,24 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -63,11 +75,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.quarkbox.app.data.AppUpdateInfo
+import com.quarkbox.app.data.ExternalPlayerLauncher
+import com.quarkbox.app.data.MediaFile
+import com.quarkbox.app.data.MediaItem
+import com.quarkbox.app.data.Netdisk115Client
+import com.quarkbox.app.data.QuarkClient
 import com.quarkbox.app.data.UpdateDownloadProgress
 import com.quarkbox.app.data.UpdateService
 import com.quarkbox.app.player.PlayerActivity
@@ -82,6 +100,7 @@ import com.quarkbox.app.ui.theme.AdaptiveLayout
 import com.quarkbox.app.ui.theme.ObsidianColors
 import com.quarkbox.app.ui.theme.QuarkBoxTheme
 import com.quarkbox.app.ui.theme.computeAdaptiveLayout
+import com.quarkbox.app.ui.theme.isTelevisionDevice
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.io.File
@@ -208,16 +227,59 @@ private fun QuarkBoxRootApp() {
         context.startActivity(PlayerActivity.createIntent(context, itemId, fid))
     }
 
+    fun launchExternalPlayback(item: MediaItem, file: MediaFile) {
+        scope.launch {
+            snackbarHostState.showSnackbar("正在解析原画直链并调起外部播放器…")
+            try {
+                val is115 = file.provider.equals("115", ignoreCase = true)
+                val info = if (is115) {
+                    val pc = file.pickCode.ifBlank { file.fid }
+                    net115.getPlayStream(pc, prefer = "original")
+                } else {
+                    quark.getPlayStream(file.fid, prefer = "original")
+                }
+                val target = info.all.firstOrNull {
+                    it.resolution.equals("original", true) || it.resolution.equals("raw", true) || it.format.equals("direct", true)
+                } ?: info.selected
+                val isDirect = target.resolution.equals("original", true) || target.resolution.equals("raw", true) || target.format.equals("direct", true)
+                val ck = if (is115) target.cookie.ifBlank { net115.cookie } else quark.cookie
+                val ua = if (is115) target.userAgent.ifBlank { Netdisk115Client.UA_115_BROWSER } else target.userAgent.ifBlank { QuarkClient.PC_CLIENT_UA }
+                val ref = if (is115) target.referer.ifBlank { Netdisk115Client.REFERER_115 } else target.referer.ifBlank { "https://pan.quark.cn/" }
+                val orig = if (is115) Netdisk115Client.ORIGIN_115 else "https://pan.quark.cn"
+                val title = if (item.isTv && file.episode != null) "${item.title} · 第${file.episode}集" else item.title
+                ExternalPlayerLauncher.launch(
+                    context = context,
+                    title = title,
+                    remoteUrl = target.url,
+                    cookie = ck,
+                    userAgent = ua,
+                    referer = ref,
+                    origin = orig,
+                    knownSize = if (target.size > 0L) target.size else file.size,
+                    ext = file.ext.ifBlank { "mkv" },
+                    isDirectRaw = isDirect
+                ).onFailure { err ->
+                    snackbarHostState.showSnackbar("调起外部播放器失败：${err.message ?: "请先安装 Kodi / Nova / MX / VLC"}")
+                }
+            } catch (e: Exception) {
+                snackbarHostState.showSnackbar("获取片源失败：${e.message ?: "请稍后重试"}")
+            }
+        }
+    }
+
     fun launchDirectPlayback(fid: String, title: String, provider: String = "quark", pickCode: String = "") {
         context.startActivity(PlayerActivity.createDirectIntent(context, fid, title, provider, pickCode))
     }
 
+    val isTvMode = remember(prefs.tvModeOverride) { isTelevisionDevice(context) || prefs.tvModeOverride }
+
+    QuarkBoxTheme(isTv = isTvMode) {
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(ObsidianColors.Bg)
     ) {
-        val adaptive = computeAdaptiveLayout(maxWidth, maxHeight)
+        val adaptive = computeAdaptiveLayout(maxWidth, maxHeight, isTv = isTvMode)
         val detailItem = remember(selectedDetailId, library) {
             selectedDetailId?.let { id -> library.firstOrNull { it.id == id } }
         }
@@ -277,7 +339,33 @@ private fun QuarkBoxRootApp() {
                 Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
                     AnimatedContent(
                         targetState = detailItem?.id to currentTab,
-                        transitionSpec = { fadeIn() togetherWith fadeOut() },
+                        transitionSpec = {
+                            val enteringDetail = initialState.first == null && targetState.first != null
+                            val leavingDetail = initialState.first != null && targetState.first == null
+                            when {
+                                enteringDetail -> {
+                                    (fadeIn(tween(280, easing = FastOutSlowInEasing)) +
+                                        scaleIn(initialScale = 0.94f, animationSpec = tween(300, easing = FastOutSlowInEasing)) +
+                                        slideInVertically(tween(300, easing = FastOutSlowInEasing)) { it / 16 }) togetherWith
+                                        (fadeOut(tween(180)) +
+                                            scaleOut(targetScale = 0.98f, animationSpec = tween(200)))
+                                }
+                                leavingDetail -> {
+                                    (fadeIn(tween(240, easing = FastOutSlowInEasing)) +
+                                        scaleIn(initialScale = 0.97f, animationSpec = tween(260, easing = FastOutSlowInEasing))) togetherWith
+                                        (fadeOut(tween(190)) +
+                                            scaleOut(targetScale = 0.95f, animationSpec = tween(210)) +
+                                            slideOutVertically(tween(210)) { it / 18 })
+                                }
+                                else -> {
+                                    val dir = if (targetState.second.ordinal >= initialState.second.ordinal) 1 else -1
+                                    (fadeIn(tween(230, easing = FastOutSlowInEasing)) +
+                                        slideInHorizontally(tween(250, easing = FastOutSlowInEasing)) { dir * it / 18 }) togetherWith
+                                        (fadeOut(tween(150)) +
+                                            slideOutHorizontally(tween(180)) { -dir * it / 24 })
+                                }
+                            }
+                        },
                         label = "rootNav"
                     ) { (detailId, tab) ->
                         val activeDetail = detailId?.let { id -> library.firstOrNull { it.id == id } }
@@ -290,6 +378,7 @@ private fun QuarkBoxRootApp() {
                                 adaptive = adaptive,
                                 onBack = { selectedDetailId = null },
                                 onPlay = { it, file -> launchPlayback(it.id, file.fid) },
+                                onPlayExternal = { it, file -> launchExternalPlayback(it, file) },
                                 onItemUpdated = { updated -> store.updateMediaItem(updated) }
                             )
                         } else {
@@ -465,6 +554,7 @@ private fun QuarkBoxRootApp() {
             )
         }
     }
+    }
 }
 
 @Composable
@@ -499,7 +589,11 @@ private fun TabletNavigationChrome(
                 Spacer(Modifier.width(10.dp))
                 Column {
                     Text("QuarkBox", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.ExtraBold)
-                    Text("私人影院", color = ObsidianColors.TextMuted, style = MaterialTheme.typography.labelSmall)
+                    Text(
+                        if (adaptive.isTv) "TV 大屏影院" else "私人影院",
+                        color = if (adaptive.isTv) ObsidianColors.AmberBright else ObsidianColors.TextMuted,
+                        style = MaterialTheme.typography.labelSmall
+                    )
                 }
             }
 
@@ -507,14 +601,53 @@ private fun TabletNavigationChrome(
 
             AppTab.entries.forEach { tab ->
                 val selected = currentTab == tab
+                val tabInteraction = remember { MutableInteractionSource() }
+                val tabFocused by tabInteraction.collectIsFocusedAsState()
+                val tabHovered by tabInteraction.collectIsHoveredAsState()
+                val tabHighlight = tabFocused || tabHovered
+                val bgColor by animateColorAsState(
+                    targetValue = when {
+                        tabFocused -> ObsidianColors.Amber.copy(alpha = 0.28f)
+                        selected -> ObsidianColors.AmberDim
+                        tabHovered -> ObsidianColors.CardHover
+                        else -> Color.Transparent
+                    },
+                    animationSpec = tween(180),
+                    label = "tabBg"
+                )
+                val borderColor by animateColorAsState(
+                    targetValue = when {
+                        tabFocused -> ObsidianColors.AmberBright
+                        selected -> ObsidianColors.Amber.copy(alpha = 0.45f)
+                        else -> Color.Transparent
+                    },
+                    animationSpec = tween(180),
+                    label = "tabBorder"
+                )
+                val iconTint by animateColorAsState(
+                    targetValue = if (selected || tabHighlight) ObsidianColors.AmberBright else ObsidianColors.TextSecondary,
+                    animationSpec = tween(180),
+                    label = "tabIcon"
+                )
+                val textTint by animateColorAsState(
+                    targetValue = if (selected || tabHighlight) ObsidianColors.AmberBright else ObsidianColors.TextPrimary,
+                    animationSpec = tween(180),
+                    label = "tabText"
+                )
                 Surface(
                     onClick = { onSelectTab(tab) },
+                    interactionSource = tabInteraction,
                     shape = RoundedCornerShape(12.dp),
-                    color = if (selected) ObsidianColors.AmberDim else Color.Transparent,
-                    border = if (selected) BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.45f)) else null,
+                    color = bgColor,
+                    border = if (selected || tabFocused) BorderStroke(if (tabFocused) 2.dp else 1.dp, borderColor) else null,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 3.dp)
+                        .padding(vertical = 4.dp)
+                        .graphicsLayer {
+                            val sc = if (tabFocused) 1.04f else 1f
+                            scaleX = sc
+                            scaleY = sc
+                        }
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -523,13 +656,13 @@ private fun TabletNavigationChrome(
                         Icon(
                             imageVector = tab.icon,
                             contentDescription = tab.label,
-                            tint = if (selected) ObsidianColors.AmberBright else ObsidianColors.TextSecondary,
+                            tint = iconTint,
                             modifier = Modifier.size(22.dp)
                         )
                         Spacer(Modifier.width(12.dp))
                         Text(
                             text = tab.label,
-                            color = if (selected) ObsidianColors.AmberBright else ObsidianColors.TextPrimary,
+                            color = textTint,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                             style = MaterialTheme.typography.titleMedium
                         )

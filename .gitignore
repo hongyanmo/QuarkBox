@@ -32,13 +32,19 @@ local.properties
 .DS_Store
 Thumbs.db
 
-# === macOS SwiftPM build artifacts ===
+# === macOS & iOS build artifacts ===
 macos/.build/
 macos/dist/
 macos/.swiftpm/
+ios/build/
+ios/dist/
+ios/DerivedData/
+ios/*.xcodeproj/
+ios/*.xcworkspace/
 
 # === Android Gradle & IDE artifacts ===
 android-native/.gradle/
+android-native/.kotlin/
 android-native/build/
 android-native/app/build/
 android-native/.idea/
@@ -61,4 +67,5 @@ android-native/.cxx/
 /scripts/*
 !/scripts/build-native.cjs
 !/scripts/pack-mac-native-src.cjs
+!/scripts/pack-ios-native-src.cjs
 !/scripts/mac-zip.cjs

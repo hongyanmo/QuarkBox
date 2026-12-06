@@ -95,7 +95,8 @@ fun QuarkLoginDialog(
     onLoginSuccess: (String) -> Unit
 ) {
     var provider by remember(initialProvider) { mutableStateOf(if (initialProvider.equals("115", true)) "115" else "quark") }
-    val defaultTab = if (adaptive.sizeClass == ScreenSizeClass.COMPACT) 0 else 1
+    // On TV / Projector / Tablet default straight to QR Scan login so no TV remote typing is needed!
+    val defaultTab = if (adaptive.isTv || adaptive.sizeClass != ScreenSizeClass.COMPACT) 1 else 0
     var selectedTab by remember { mutableIntStateOf(defaultTab) }
 
     Dialog(
@@ -127,8 +128,9 @@ fun QuarkLoginDialog(
                             style = MaterialTheme.typography.titleLarge
                         )
                         Text(
-                            text = "仅用于读取个人网盘影视目录与播放流，凭据仅存于本机",
-                            color = ObsidianColors.TextMuted,
+                            text = if (adaptive.isTv) "遥控器切换「夸克 / 115」，直接用手机扫码即可一键登录大屏"
+                            else "仅用于读取个人网盘影视目录与播放流，凭据仅存于本机",
+                            color = if (adaptive.isTv) ObsidianColors.AmberBright.copy(alpha = 0.85f) else ObsidianColors.TextMuted,
                             style = MaterialTheme.typography.labelMedium
                         )
                     }

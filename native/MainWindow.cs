@@ -6,6 +6,8 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Effects;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 
@@ -23,12 +25,18 @@ namespace QuarkBoxNative
         private readonly Grid _appLayer;
         private readonly ScrollViewer _pageScroll;
         private readonly ContentControl _pageHost;
+        private readonly TranslateTransform _pageTx;
+        private readonly ScaleTransform _pageScale;
         private readonly Border _topBar;
         private readonly StackPanel _navPanel;
         private readonly TextBox _searchBox;
         private readonly Button _syncBtn;
         private readonly Button _avatarBtn;
         private readonly Border _avatarMenu;
+        private readonly TranslateTransform _avatarMenuTx;
+        private readonly TranslateTransform _toastBannerTx;
+        private readonly CubicEase _easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
+        private readonly QuinticEase _quintOut = new QuinticEase { EasingMode = EasingMode.EaseOut };
 
         private readonly Grid _loginLayer;
         private LoginView _loginView;
@@ -82,6 +90,10 @@ namespace QuarkBoxNative
             Background = CinemaTheme.BgBrush;
             Foreground = CinemaTheme.TextBrush;
             FontFamily = CinemaTheme.UiFont;
+            UseLayoutRounding = true;
+            SnapsToDevicePixels = true;
+            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
+            TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
 
             SourceInitialized += delegate { CinemaTheme.ApplyDarkTitleBar(this); };
 
@@ -97,7 +109,16 @@ namespace QuarkBoxNative
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
                 CanContentScroll = false
             };
-            _pageHost = new ContentControl();
+            _pageTx = new TranslateTransform(0, 0);
+            _pageScale = new ScaleTransform(1.0, 1.0);
+            var pageTransform = new TransformGroup();
+            pageTransform.Children.Add(_pageScale);
+            pageTransform.Children.Add(_pageTx);
+            _pageHost = new ContentControl
+            {
+                RenderTransformOrigin = new Point(0.5, 0.08),
+                RenderTransform = pageTransform
+            };
             _pageScroll.Content = _pageHost;
             _appLayer.Children.Add(_pageScroll);
 
@@ -253,7 +274,7 @@ namespace QuarkBoxNative
             };
             _avatarBtn.Click += delegate
             {
-                _avatarMenu.Visibility = _avatarMenu.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+                ToggleAvatarMenu(_avatarMenu.Visibility != Visibility.Visible);
             };
             rightBar.Children.Add(_avatarBtn);
 
@@ -262,7 +283,8 @@ namespace QuarkBoxNative
             _topBar.Child = tbInner;
             _appLayer.Children.Add(_topBar);
 
-            // Avatar dropdown menu
+            // Avatar dropdown menu with smooth spring fade-slide (no DropShadowEffect on text container so text stays crisp)
+            _avatarMenuTx = new TranslateTransform(0, -8);
             _avatarMenu = new Border
             {
                 HorizontalAlignment = HorizontalAlignment.Right,
@@ -270,10 +292,12 @@ namespace QuarkBoxNative
                 Margin = new Thickness(0, 72, 44, 0),
                 Width = 210,
                 CornerRadius = new CornerRadius(14),
-                Background = new SolidColorBrush(Color.FromArgb(245, 16, 19, 30)),
+                Background = new SolidColorBrush(Color.FromArgb(248, 16, 19, 30)),
                 BorderBrush = CinemaTheme.LineStrongBrush,
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(8),
+                RenderTransform = _avatarMenuTx,
+                Opacity = 0,
                 Visibility = Visibility.Collapsed
             };
             _appLayer.Children.Add(_avatarMenu);
@@ -281,7 +305,7 @@ namespace QuarkBoxNative
             _appLayer.PreviewMouseDown += delegate(object s, MouseButtonEventArgs e)
             {
                 if (_avatarMenu.Visibility == Visibility.Visible && !_avatarMenu.IsMouseOver && !_avatarBtn.IsMouseOver)
-                    _avatarMenu.Visibility = Visibility.Collapsed;
+                    ToggleAvatarMenu(false);
             };
 
             // Floating Scan Status Card
@@ -336,16 +360,19 @@ namespace QuarkBoxNative
             _root.Children.Add(_playerLayer);
 
             /* ==================== GLOBAL TOAST ==================== */
+            _toastBannerTx = new TranslateTransform(0, -14);
             _toastBanner = new Border
             {
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Top,
                 Margin = new Thickness(0, 78, 0, 0),
                 CornerRadius = new CornerRadius(999),
-                Background = new SolidColorBrush(Color.FromArgb(240, 18, 22, 34)),
-                BorderBrush = CinemaTheme.LineStrongBrush,
+                Background = new SolidColorBrush(Color.FromArgb(246, 18, 22, 34)),
+                BorderBrush = CinemaTheme.AccentBorderBrush,
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(18, 9, 18, 9),
+                RenderTransform = _toastBannerTx,
+                Opacity = 0,
                 Visibility = Visibility.Collapsed,
                 IsHitTestVisible = false
             };
@@ -354,7 +381,14 @@ namespace QuarkBoxNative
             _root.Children.Add(_toastBanner);
 
             _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3.0) };
-            _toastTimer.Tick += delegate { _toastTimer.Stop(); _toastBanner.Visibility = Visibility.Collapsed; };
+            _toastTimer.Tick += delegate
+            {
+                _toastTimer.Stop();
+                var fadeOut = new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = _easeOut };
+                fadeOut.Completed += delegate { if (!_toastTimer.IsEnabled) _toastBanner.Visibility = Visibility.Collapsed; };
+                _toastBanner.BeginAnimation(UIElement.OpacityProperty, fadeOut);
+                _toastBannerTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-12.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = _easeOut });
+            };
 
             /* ==================== EVENTS ==================== */
             _scanner.ProgressChanged += OnScanProgress;
@@ -649,7 +683,7 @@ namespace QuarkBoxNative
             if (route != "detail") _prevRoute = _route;
             _route = route;
             BuildNavBar();
-            RenderCurrentView();
+            RenderCurrentView(true);
             ResetPageScroll();
         }
 
@@ -660,7 +694,7 @@ namespace QuarkBoxNative
             _detailItemId = item.Id;
             _route = "detail";
             BuildNavBar();
-            RenderCurrentView();
+            RenderCurrentView(true);
             ResetPageScroll();
         }
 
@@ -668,10 +702,38 @@ namespace QuarkBoxNative
         {
             if (!_authed || _playerOpen) return;
             BuildNavBar();
-            RenderCurrentView();
+            RenderCurrentView(false);
         }
 
-        private void RenderCurrentView()
+        private void ToggleAvatarMenu(bool open)
+        {
+            if (open)
+            {
+                _avatarMenu.Visibility = Visibility.Visible;
+                _avatarMenu.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = _easeOut });
+                _avatarMenuTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-8.0, 0.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = _easeOut });
+            }
+            else if (_avatarMenu.Visibility == Visibility.Visible)
+            {
+                var fo = new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(140)) { EasingFunction = _easeOut };
+                fo.Completed += delegate { _avatarMenu.Visibility = Visibility.Collapsed; };
+                _avatarMenu.BeginAnimation(UIElement.OpacityProperty, fo);
+                _avatarMenuTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-6.0, TimeSpan.FromMilliseconds(140)) { EasingFunction = _easeOut });
+            }
+        }
+
+        private void AnimatePageEntrance(bool isDetail)
+        {
+            double startY = isDetail ? 22.0 : 14.0;
+            double startScale = isDetail ? 0.985 : 0.992;
+            var dur = TimeSpan.FromMilliseconds(isDetail ? 300 : 230);
+            _pageHost.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.0, 1.0, dur) { EasingFunction = _quintOut });
+            _pageTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(startY, 0.0, dur) { EasingFunction = _quintOut });
+            _pageScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(startScale, 1.0, dur) { EasingFunction = _quintOut });
+            _pageScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(startScale, 1.0, dur) { EasingFunction = _quintOut });
+        }
+
+        private void RenderCurrentView(bool animate = false)
         {
             if (!_authed) return;
             if (_route == "home")
@@ -707,6 +769,7 @@ namespace QuarkBoxNative
                     DoEnrichMissing, DoClearLibrary, delegate { DoCheckUpdateAsync(); },
                     DoConnect115, DoDisconnect115, AddScanRoot115, TogglePreferOriginalStream, DoConnectQuark);
             }
+            if (animate) AnimatePageEntrance(_route == "detail");
         }
 
         /* ==================== ACTIONS ==================== */
@@ -1059,9 +1122,11 @@ namespace QuarkBoxNative
             if (_isFullscreen) ExitFullscreen();
             _playerOpen = false;
             _playerLayer.Visibility = Visibility.Collapsed;
+            _appLayer.Opacity = 0;
             _appLayer.Visibility = Visibility.Visible;
+            _appLayer.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = _easeOut });
             Activate();
-            RenderCurrentView(); // Refresh continue watching & episode progress bars!
+            RenderCurrentView(false); // Refresh continue watching & episode progress bars!
         }
 
         private void SyncOverlay()
@@ -1131,6 +1196,8 @@ namespace QuarkBoxNative
             _toastText.Foreground = error ? CinemaTheme.DangerBrush : CinemaTheme.TextBrush;
             _toastBanner.BorderBrush = error ? CinemaTheme.DangerBrush : CinemaTheme.AccentBorderBrush;
             _toastBanner.Visibility = Visibility.Visible;
+            _toastBanner.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = _easeOut });
+            _toastBannerTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-14.0, 0.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = _quintOut });
             _toastTimer.Stop();
             _toastTimer.Start();
         }

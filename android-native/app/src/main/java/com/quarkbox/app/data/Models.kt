@@ -308,6 +308,40 @@ data class MediaItem(
     val bestQuality: MediaQuality get() = files.firstOrNull()?.quality ?: MediaQuality()
     val has4K: Boolean get() = files.any { it.quality.resolution == "4K" }
     val hasHdr: Boolean get() = files.any { it.quality.hdr }
+    val hasQuark: Boolean
+        get() = if (files.isNotEmpty()) files.any { !it.provider.equals("115", ignoreCase = true) }
+        else !provider.equals("115", ignoreCase = true)
+    val has115: Boolean
+        get() = if (files.isNotEmpty()) files.any { it.provider.equals("115", ignoreCase = true) }
+        else provider.equals("115", ignoreCase = true)
+    val hasMultipleProviders: Boolean get() = hasQuark && has115
+    val providerBadgeLabel: String
+        get() = when {
+            hasQuark && has115 -> "夸克 · 115"
+            has115 -> "115"
+            else -> ""
+        }
+    val distinctEpisodeCount: Int
+        get() {
+            if (!isTv || files.isEmpty()) return files.size
+            val distinct = HashSet<String>()
+            var unnumbered = 0
+            for (f in files) {
+                if (f.episode != null) distinct.add("${f.season ?: 1}:${f.episode}")
+                else unnumbered++
+            }
+            return distinct.size + unnumbered
+        }
+
+    fun displayFiles(providerFilter: String = "all"): List<MediaFile> {
+        val pool = when (providerFilter.lowercase()) {
+            "115" -> files.filter { it.provider.equals("115", ignoreCase = true) }
+            "quark" -> files.filter { !it.provider.equals("115", ignoreCase = true) }
+            else -> files
+        }
+        if (!isTv || !providerFilter.equals("all", ignoreCase = true)) return pool
+        return MediaParser.collapseBestEpisodeAcrossProviders(pool)
+    }
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -421,7 +455,8 @@ data class PlayerPrefs(
     val subtitleBgOpacity: Float = 0.55f,
     val autoPlayNext: Boolean = true,
     val defaultSpeed: Float = 1.0f,
-    val autoLandscapeOnPhone: Boolean = true
+    val autoLandscapeOnPhone: Boolean = true,
+    val tvModeOverride: Boolean = false
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("preferredResolution", preferredResolution)
@@ -430,6 +465,7 @@ data class PlayerPrefs(
         put("autoPlayNext", autoPlayNext)
         put("defaultSpeed", defaultSpeed.toDouble())
         put("autoLandscapeOnPhone", autoLandscapeOnPhone)
+        put("tvModeOverride", tvModeOverride)
     }
 
     companion object {
@@ -441,7 +477,8 @@ data class PlayerPrefs(
                 subtitleBgOpacity = o.optDouble("subtitleBgOpacity", 0.55).toFloat(),
                 autoPlayNext = o.optBoolean("autoPlayNext", true),
                 defaultSpeed = o.optDouble("defaultSpeed", 1.0).toFloat(),
-                autoLandscapeOnPhone = o.optBoolean("autoLandscapeOnPhone", true)
+                autoLandscapeOnPhone = o.optBoolean("autoLandscapeOnPhone", true),
+                tvModeOverride = o.optBoolean("tvModeOverride", false)
             )
         }
     }

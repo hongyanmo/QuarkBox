@@ -28,6 +28,7 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
 
 public final class QuarkClient {
     public static let webUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    public static let pcClientUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.12.1 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch"
     private static let pcAPI = "https://drive-pc.quark.cn/1/clouddrive"
     private static let panAPI = "https://pan.quark.cn"
 
@@ -146,7 +147,8 @@ public final class QuarkClient {
         urlString: String,
         method: String = "GET",
         query: [String: String]? = nil,
-        bodyObj: Any? = nil
+        bodyObj: Any? = nil,
+        userAgentOverride: String? = nil
     ) async throws -> [String: Any] {
         var comps = URLComponents(string: urlString)!
         var items = comps.queryItems ?? []
@@ -166,7 +168,7 @@ public final class QuarkClient {
         req.setValue("zh-CN,zh;q=0.9", forHTTPHeaderField: "Accept-Language")
         req.setValue("https://pan.quark.cn/", forHTTPHeaderField: "Referer")
         req.setValue("https://pan.quark.cn", forHTTPHeaderField: "Origin")
-        req.setValue(Self.webUA, forHTTPHeaderField: "User-Agent")
+        req.setValue(userAgentOverride ?? Self.webUA, forHTTPHeaderField: "User-Agent")
         if !cookie.isEmpty {
             req.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
@@ -343,12 +345,14 @@ public final class QuarkClient {
             }
         }
 
-        // Also fetch Original Direct URL ("原画直链") so users can play MKV embedded subtitles / multi-audio / DV!
+        // Also fetch Original Direct URL ("原画直链") using Quark PC Client UA (required for large video files)
         if let rawUrl = try? await getDownloadUrl(fid: fid, force: forceRefresh), !rawUrl.isEmpty {
             videos.append(VideoVariant(
                 resolution: "raw",
                 url: rawUrl,
-                format: "direct"
+                format: "direct",
+                userAgent: Self.pcClientUA,
+                referer: "https://pan.quark.cn/"
             ))
         }
 
@@ -392,10 +396,12 @@ public final class QuarkClient {
         }
         cacheLock.unlock()
 
+        // Quark rejects /file/download for large movies (code 23018: download file size limit) unless PC Client UA is used!
         let json = try await requestJson(
             urlString: "\(Self.pcAPI)/file/download",
             method: "POST",
-            bodyObj: ["fids": [fid]]
+            bodyObj: ["fids": [fid]],
+            userAgentOverride: Self.pcClientUA
         )
         let list = JsonHelper.list(json, "data")
         let url = (list.first as? [String: Any]).map { JsonHelper.str($0, "download_url") } ?? ""
@@ -414,7 +420,7 @@ public final class QuarkClient {
         let urlStr = try await getDownloadUrl(fid: sub.fid)
         guard let url = URL(string: urlStr) else { throw QuarkError.network("字幕链接无效") }
         var req = URLRequest(url: url)
-        req.setValue(Self.webUA, forHTTPHeaderField: "User-Agent")
+        req.setValue(Self.pcClientUA, forHTTPHeaderField: "User-Agent")
         req.setValue("https://pan.quark.cn/", forHTTPHeaderField: "Referer")
         if !cookie.isEmpty { req.setValue(cookie, forHTTPHeaderField: "Cookie") }
         let (data, resp) = try await session.data(for: req)

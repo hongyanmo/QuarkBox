@@ -164,14 +164,75 @@ namespace QuarkBoxNative
             }
         }
 
+        public bool HasQuark
+        {
+            get
+            {
+                if (Files != null && Files.Count > 0)
+                    return Files.Exists(delegate(MediaFile f) { return !string.Equals(f.Provider, "115", StringComparison.OrdinalIgnoreCase); });
+                return !string.Equals(Provider, "115", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        public bool Has115
+        {
+            get
+            {
+                if (Files != null && Files.Count > 0)
+                    return Files.Exists(delegate(MediaFile f) { return string.Equals(f.Provider, "115", StringComparison.OrdinalIgnoreCase); });
+                return string.Equals(Provider, "115", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        public bool HasMultipleProviders
+        {
+            get { return HasQuark && Has115; }
+        }
+
+        public string ProviderBadgeLabel
+        {
+            get
+            {
+                if (HasQuark && Has115) return "夸克 · 115";
+                if (Has115) return "115";
+                return "";
+            }
+        }
+
         public int EpisodeTotal
         {
             get
             {
-                if (Kind == "tv" && Files != null && Files.Count > 0) return Files.Count;
+                if (Kind == "tv" && Files != null && Files.Count > 0)
+                {
+                    var distinct = new HashSet<string>();
+                    int unnumbered = 0;
+                    foreach (var f in Files)
+                    {
+                        if (f.Episode.HasValue) distinct.Add((f.Season ?? 1) + ":" + f.Episode.Value);
+                        else unnumbered++;
+                    }
+                    return distinct.Count + unnumbered;
+                }
                 if (Meta != null && Meta.EpisodesCount > 0) return Meta.EpisodesCount;
                 return 0;
             }
+        }
+
+        public List<MediaFile> GetDisplayFiles(string providerFilter = "all")
+        {
+            if (Files == null || Files.Count == 0) return new List<MediaFile>();
+            List<MediaFile> pool;
+            if (string.Equals(providerFilter, "115", StringComparison.OrdinalIgnoreCase))
+                pool = Files.FindAll(delegate(MediaFile f) { return string.Equals(f.Provider, "115", StringComparison.OrdinalIgnoreCase); });
+            else if (string.Equals(providerFilter, "quark", StringComparison.OrdinalIgnoreCase))
+                pool = Files.FindAll(delegate(MediaFile f) { return !string.Equals(f.Provider, "115", StringComparison.OrdinalIgnoreCase); });
+            else
+                pool = new List<MediaFile>(Files);
+
+            if (Kind != "tv") return pool;
+            if (!string.Equals(providerFilter, "all", StringComparison.OrdinalIgnoreCase)) return pool;
+            return MediaParser.CollapseBestEpisodeAcrossProviders(pool);
         }
     }
 

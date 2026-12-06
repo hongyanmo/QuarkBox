@@ -38,8 +38,9 @@ public final class LibraryScanner {
             }
         }
 
-        var mergedByKey: [String: MediaItem] = [:]
-        var totalFilteredNoise = 0
+        var allVideos: [QuarkFileEntry] = []
+        var allSubs: [QuarkFileEntry] = []
+        var visited: Set<String> = []
 
         for root in roots {
             try Task.checkCancellation()
@@ -48,10 +49,9 @@ public final class LibraryScanner {
             progress.phase = "正在扫描\(provPrefix)「\(root.name)」"
             onProgress(progress)
 
-            var videos: [QuarkFileEntry] = []
-            var subs: [QuarkFileEntry] = []
-            var visited: Set<String> = []
-            var queue: [(fid: String, path: String, depth: Int)] = [(root.fid, "/" + root.name, 0)]
+            let trimmedPath = root.path == "/" ? "" : root.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let startPath = !trimmedPath.isEmpty ? ("/" + trimmedPath) : (root.fid != "0" && !root.name.isEmpty ? ("/" + root.name) : "")
+            var queue: [(fid: String, path: String, depth: Int)] = [(root.fid, startPath, 0)]
 
             while !queue.isEmpty {
                 try Task.checkCancellation()
@@ -75,51 +75,52 @@ public final class LibraryScanner {
                     } else {
                         progress.scannedFiles += 1
                         if MediaParser.isVideo(entry.name) {
-                            videos.append(entry)
+                            allVideos.append(entry)
                             progress.videosFound += 1
                         } else if MediaParser.isSubtitle(entry.name) {
-                            subs.append(entry)
+                            allSubs.append(entry)
                         }
                     }
                 }
                 onProgress(progress)
             }
-
-            let grpRes = MediaParser.groupMediaWithIntent(videos: videos, subs: subs, rootName: root.name, smartIntentFilter: true)
-            totalFilteredNoise += grpRes.filteredNoiseCount
-            for var it in grpRes.items {
-                let lockedPrev: MediaItem? = {
-                    if let p = oldByKey[it.key], p.manualLocked { return p }
-                    for f in it.files {
-                        if let p = oldLockedByFid[f.fid] { return p }
-                    }
-                    return nil
-                }()
-
-                if let prev = lockedPrev {
-                    it.manualLocked = true
-                    if !prev.title.isEmpty { it.title = prev.title }
-                    if !prev.kind.isEmpty { it.kind = prev.kind }
-                    if !prev.category.isEmpty { it.category = prev.category }
-                    if let py = prev.year { it.year = py }
-                    it.meta = prev.meta
-                    if !prev.cover.isEmpty { it.cover = prev.cover }
-                    if !prev.coverRemote.isEmpty { it.coverRemote = prev.coverRemote }
-                } else if let prev = oldByKey[it.key], let pm = prev.meta,
-                          MetadataService.isMetaConsistentWithLocal(item: it, meta: pm) {
-                    it.meta = pm
-                    if !prev.cover.isEmpty { it.cover = prev.cover }
-                    if !prev.coverRemote.isEmpty { it.coverRemote = prev.coverRemote }
-                    let seasons = Set(it.files.compactMap { $0.season })
-                    let disp = (it.kind == "tv" && seasons.count >= 2) ? MetadataService.stripSeasonSuffix(pm.title) : pm.title
-                    if !disp.isEmpty { it.title = disp }
-                    if let my = pm.year { it.year = my }
-                }
-                mergedByKey[it.key] = it
-            }
         }
 
-        var finalList = Array(mergedByKey.values)
+        let rootName = roots.count == 1 ? roots[0].name : "多个目录"
+        let grpRes = MediaParser.groupMediaWithIntent(videos: allVideos, subs: allSubs, rootName: rootName, smartIntentFilter: true)
+        let totalFilteredNoise = grpRes.filteredNoiseCount
+        var finalList = Self.mergeDuplicatesByMeta(grpRes.items)
+        for i in 0..<finalList.count {
+            var it = finalList[i]
+            let lockedPrev: MediaItem? = {
+                if let p = oldByKey[it.key], p.manualLocked { return p }
+                for f in it.files {
+                    if let p = oldLockedByFid[f.fid] { return p }
+                }
+                return nil
+            }()
+
+            if let prev = lockedPrev {
+                it.manualLocked = true
+                if !prev.title.isEmpty { it.title = prev.title }
+                if !prev.kind.isEmpty { it.kind = prev.kind }
+                if !prev.category.isEmpty { it.category = prev.category }
+                if let py = prev.year { it.year = py }
+                it.meta = prev.meta
+                if !prev.cover.isEmpty { it.cover = prev.cover }
+                if !prev.coverRemote.isEmpty { it.coverRemote = prev.coverRemote }
+            } else if let prev = oldByKey[it.key], let pm = prev.meta,
+                      MetadataService.isMetaConsistentWithLocal(item: it, meta: pm) {
+                it.meta = pm
+                if !prev.cover.isEmpty { it.cover = prev.cover }
+                if !prev.coverRemote.isEmpty { it.coverRemote = prev.coverRemote }
+                let seasons = Set(it.files.compactMap { $0.season })
+                let disp = (it.kind == "tv" && seasons.count >= 2) ? MetadataService.stripSeasonSuffix(pm.title) : pm.title
+                if !disp.isEmpty { it.title = disp }
+                if let my = pm.year { it.year = my }
+            }
+            finalList[i] = it
+        }
         finalList.sort { $0.addedAt > $1.addedAt }
         progress.totalItems = finalList.count
 
@@ -178,7 +179,36 @@ public final class LibraryScanner {
     }
 
     private static func mergeDuplicatesByMeta(_ items: [MediaItem]) -> [MediaItem] {
-        var working = items
+        guard items.count > 1 else { return items }
+
+        // Pass 0: Title / RawTitle / AltTitle + compatible-year unification (merges Quark + 115 pre-metadata!)
+        var titleWork = items
+        var titleAbsorbed: Set<Int> = []
+        for i in 0..<titleWork.count {
+            if titleAbsorbed.contains(i) { continue }
+            var keysA = extractComparableTitleKeys(titleWork[i])
+            if keysA.isEmpty { continue }
+            for j in (i + 1)..<titleWork.count {
+                if titleAbsorbed.contains(j) || titleWork[i].kind != titleWork[j].kind { continue }
+                if let ma = titleWork[i].meta, let mb = titleWork[j].meta,
+                   ma.source == "douban", mb.source == "douban",
+                   !ma.doubanId.isEmpty, !mb.doubanId.isEmpty,
+                   ma.doubanId.caseInsensitiveCompare(mb.doubanId) != .orderedSame,
+                   let ya = titleWork[i].year, let yb = titleWork[j].year, abs(ya - yb) >= 3 {
+                    continue
+                }
+                if !areYearsCompatibleForMerge(titleWork[i], titleWork[j]) { continue }
+                let keysB = extractComparableTitleKeys(titleWork[j])
+                if keysA.isDisjoint(with: keysB) { continue }
+                mergeIntoTarget(&titleWork[i], from: titleWork[j])
+                keysA.formUnion(keysB)
+                titleAbsorbed.insert(j)
+            }
+        }
+        var working: [MediaItem] = []
+        for idx in 0..<titleWork.count where !titleAbsorbed.contains(idx) {
+            working.append(titleWork[idx])
+        }
         var absorbed: Set<Int> = []
 
         // Pass 1: Sibling obfuscated mask unification (never absorb manually locked items)
@@ -191,48 +221,106 @@ public final class LibraryScanner {
                       working[j].kind == working[i].kind,
                       MetadataService.matchesWildcardMask(maskedLocalTitle: raw, candTitle: tMeta.title) else { continue }
                 if let uy = working[i].year, let ty = working[j].year, abs(uy - ty) > 6 { continue }
-                if working[i].kind == "tv" && hasSeasonOverlap(working[j], working[i]) { continue }
+                if working[i].kind == "tv" && hasSeasonOverlap(working[j], working[i]) && !hasDifferentCloudProvider(working[j], working[i]) { continue }
                 mergeIntoTarget(&working[j], from: working[i])
                 absorbed.insert(i)
                 break
             }
         }
 
-        // Pass 2: Merge by DoubanId OR multi-season base TV series title
+        // Pass 2: Merge by DoubanId OR canonical Meta.Title/OriginalTitle across Douban/Maoyan & Quark/115
         var idxByMeta: [String: Int] = [:]
-        var idxByTvBase: [String: Int] = [:]
+        var idxByCanon: [String: [Int]] = [:]
         var out: [MediaItem] = []
 
         for i in 0..<working.count {
             if absorbed.contains(i) { continue }
             let it = working[i]
             let mid = it.meta?.doubanId ?? ""
-            if mid.isEmpty {
-                out.append(it)
-                continue
-            }
-            let mk = "\(it.kind):\(mid)"
-            if let existingIdx = idxByMeta[mk] {
+            let mk = mid.isEmpty ? "" : "\(it.kind):\(mid)"
+            if !mk.isEmpty, let existingIdx = idxByMeta[mk] {
                 mergeIntoTarget(&out[existingIdx], from: it)
                 continue
             }
-            if it.kind == "tv", let mt = it.meta?.title, !mt.isEmpty {
-                let baseSeries = MediaParser.normalizeKey(MetadataService.stripSeasonSuffix(mt))
-                if baseSeries.count >= 2, let tvIdx = idxByTvBase[baseSeries],
-                   !hasSeasonOverlap(out[tvIdx], it),
-                   (out[tvIdx].year == nil || it.year == nil || abs(out[tvIdx].year! - it.year!) <= 8) {
-                    mergeIntoTarget(&out[tvIdx], from: it)
-                    idxByMeta[mk] = tvIdx
-                    continue
+
+            let canonKeys = extractCanonicalMetaKeys(it)
+            var canonTargetIdx: Int?
+            for ck in canonKeys {
+                guard let bucket = idxByCanon[ck] else { continue }
+                for candIdx in bucket {
+                    let cand = out[candIdx]
+                    if cand.kind != it.kind { continue }
+                    if !areYearsCompatibleForMerge(cand, it) { continue }
+                    if it.kind == "tv" && hasSeasonOverlap(cand, it) && !hasDifferentCloudProvider(cand, it) {
+                        let mtA = cand.meta.map { MediaParser.normalizeKey(MetadataService.stripSeasonSuffix($0.title)) } ?? ""
+                        let mtB = it.meta.map { MediaParser.normalizeKey(MetadataService.stripSeasonSuffix($0.title)) } ?? ""
+                        if mtA.count < 2 || mtA != mtB { continue }
+                    }
+                    canonTargetIdx = candIdx
+                    break
                 }
-                if baseSeries.count >= 2 && idxByTvBase[baseSeries] == nil {
-                    idxByTvBase[baseSeries] = out.count
-                }
+                if canonTargetIdx != nil { break }
             }
-            idxByMeta[mk] = out.count
+
+            if let tIdx = canonTargetIdx {
+                mergeIntoTarget(&out[tIdx], from: it)
+                if !mk.isEmpty && idxByMeta[mk] == nil { idxByMeta[mk] = tIdx }
+                continue
+            }
+
+            let newIdx = out.count
+            if !mk.isEmpty { idxByMeta[mk] = newIdx }
+            for ck in canonKeys {
+                idxByCanon[ck, default: []].append(newIdx)
+            }
             out.append(it)
         }
         return out
+    }
+
+    private static func areYearsCompatibleForMerge(_ a: MediaItem, _ b: MediaItem) -> Bool {
+        let ya = a.year ?? a.meta?.year
+        let yb = b.year ?? b.meta?.year
+        guard let y1 = ya, let y2 = yb else { return true }
+        let maxDiff = a.kind == "tv" ? 8 : 1
+        return abs(y1 - y2) <= maxDiff
+    }
+
+    private static func hasDifferentCloudProvider(_ a: MediaItem, _ b: MediaItem) -> Bool {
+        (a.hasQuark && b.has115) || (a.has115 && b.hasQuark)
+    }
+
+    private static func extractComparableTitleKeys(_ item: MediaItem) -> Set<String> {
+        var keys = Set<String>()
+        func add(_ raw: String?, minLen: Int) {
+            guard let r = raw, !r.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let k = MediaParser.normalizeKey(MetadataService.stripSeasonSuffix(r))
+            if k.count >= minLen { keys.insert(k) }
+        }
+        add(item.title, minLen: 2)
+        add(item.rawTitle, minLen: 2)
+        add(item.altTitle, minLen: 3)
+        add(item.meta?.title, minLen: 2)
+        add(item.meta?.originalTitle, minLen: 4)
+        return keys
+    }
+
+    private static func extractCanonicalMetaKeys(_ item: MediaItem) -> [String] {
+        var keys: [String] = []
+        var seen = Set<String>()
+        func add(_ raw: String?, minLen: Int) {
+            guard let r = raw, !r.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let k = MediaParser.normalizeKey(MetadataService.stripSeasonSuffix(r))
+            if k.count >= minLen {
+                let typed = "\(item.kind):\(k)"
+                if seen.insert(typed).inserted { keys.append(typed) }
+            }
+        }
+        add(item.meta?.title, minLen: 2)
+        add(item.meta?.originalTitle, minLen: 4)
+        add(item.title, minLen: 2)
+        add(item.altTitle, minLen: 4)
+        return keys
     }
 
     private static func hasSeasonOverlap(_ a: MediaItem, _ b: MediaItem) -> Bool {
@@ -256,40 +344,61 @@ public final class LibraryScanner {
             if !src.cover.isEmpty { target.cover = src.cover }
             if !src.coverRemote.isEmpty { target.coverRemote = src.coverRemote }
         }
+        if target.altTitle.isEmpty && !src.altTitle.isEmpty { target.altTitle = src.altTitle }
 
-        var seenFids = Set(target.files.map { $0.fid })
-        for f in src.files where !seenFids.contains(f.fid) {
-            seenFids.insert(f.fid)
-            target.files.append(f)
+        var seenFiles = Set(target.files.map { "\($0.provider.isEmpty ? "quark" : $0.provider.lowercased()):\($0.fid)" })
+        for f in src.files {
+            let fk = "\(f.provider.isEmpty ? "quark" : f.provider.lowercased()):\(f.fid)"
+            if seenFiles.insert(fk).inserted { target.files.append(f) }
         }
         if target.kind == "tv" {
             target.files = MediaParser.deduplicateTvEpisodes(target.files)
             target.files.sort { a, b in
                 let sa = a.season ?? 1, sb = b.season ?? 1
                 if sa != sb { return sa < sb }
-                return (a.episode ?? 0) < (b.episode ?? 0)
+                let ea = a.episode ?? 0, eb = b.episode ?? 0
+                if ea != eb { return ea < eb }
+                let scA = MediaParser.scoreTvEditionFile(a), scB = MediaParser.scoreTvEditionFile(b)
+                if scA != scB { return scA > scB }
+                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
             }
             let seasons = Set(target.files.compactMap { $0.season })
-            if seasons.count >= 2, let mt = target.meta?.title, !mt.isEmpty {
+            if !target.manualLocked && seasons.count >= 2, let mt = target.meta?.title, !mt.isEmpty {
                 let stripped = MetadataService.stripSeasonSuffix(mt)
                 if !stripped.isEmpty { target.title = stripped }
-            } else if preferSrcMeta, let mt = target.meta?.title, !mt.isEmpty {
+            } else if !target.manualLocked && preferSrcMeta, let mt = target.meta?.title, !mt.isEmpty {
                 target.title = mt
+            } else if !target.manualLocked && !MediaParser.hasCjk(target.title) && MediaParser.hasCjk(src.title) {
+                target.title = src.title
             }
             if let sy = src.year {
                 if target.year == nil || sy < target.year! { target.year = sy }
             }
         } else {
-            target.files.sort { $0.size > $1.size }
+            target.files.sort { a, b in
+                let scA = MediaParser.scoreTvEditionFile(a), scB = MediaParser.scoreTvEditionFile(b)
+                if scA != scB { return scA > scB }
+                return a.size > b.size
+            }
+            if !target.manualLocked && !MediaParser.hasCjk(target.title) && MediaParser.hasCjk(src.title) {
+                target.title = src.title
+            }
+            if target.year == nil, let sy = src.year { target.year = sy }
         }
-        if let first = target.files.first { target.defaultFid = first.fid }
+        if src.manualLocked {
+            target.manualLocked = true
+            if !src.title.isEmpty { target.title = src.title }
+        }
+        if let first = target.files.first {
+            target.defaultFid = first.fid
+            target.provider = first.provider.isEmpty ? "quark" : first.provider
+        }
 
-        var seenSubs = Set(target.subtitles.map { $0.fid })
-        for s in src.subtitles where !seenSubs.contains(s.fid) {
-            seenSubs.insert(s.fid)
-            target.subtitles.append(s)
+        var seenSubs = Set(target.subtitles.map { "\($0.provider.isEmpty ? "quark" : $0.provider.lowercased()):\($0.fid)" })
+        for s in src.subtitles {
+            let sk = "\(s.provider.isEmpty ? "quark" : s.provider.lowercased()):\(s.fid)"
+            if seenSubs.insert(sk).inserted { target.subtitles.append(s) }
         }
-        if src.manualLocked { target.manualLocked = true }
         if target.defaultSubtitle.isEmpty, let firstSub = target.subtitles.first {
             target.defaultSubtitle = firstSub.fid
         }

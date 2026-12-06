@@ -5,15 +5,20 @@ struct DetailView: View {
     let item: MediaItem
 
     @State private var selectedSeason: Int = 1
+    @State private var selectedProvider: String = "all" // all | quark | 115
+    @State private var hoveredFileId: String = ""
 
     private var seasons: [Int] {
-        let s = Set(item.files.map { $0.season ?? 1 })
+        let pool = item.displayFiles(providerFilter: selectedProvider)
+        let s = Set(pool.map { $0.season ?? 1 })
         return s.sorted()
     }
 
     private var seasonFiles: [MediaFile] {
-        if item.kind != "tv" { return item.files }
-        return item.files.filter { ($0.season ?? 1) == selectedSeason }
+        let pool = item.displayFiles(providerFilter: selectedProvider)
+        if item.kind != "tv" { return pool }
+        let activeSeason = seasons.contains(selectedSeason) ? selectedSeason : (seasons.first ?? 1)
+        return pool.filter { ($0.season ?? 1) == activeSeason }
     }
 
     var body: some View {
@@ -74,7 +79,11 @@ struct DetailView: View {
                                             .background(CinemaTheme.amber)
                                             .clipShape(Capsule())
                                     }
-                                    if item.provider.lowercased() == "115" { tagChip("115 网盘", amber: true) }
+                                    if item.hasMultipleProviders {
+                                        tagChip("夸克 + 115 双源已合并", amber: true)
+                                    } else if item.has115 {
+                                        tagChip("115 网盘", amber: true)
+                                    }
                                     if item.manualLocked { tagChip("已手动锁定") }
                                     if let yr = item.displayYear { tagChip("\(yr)") }
                                     if let dur = item.meta?.durations.first { tagChip(dur) }
@@ -144,14 +153,31 @@ struct DetailView: View {
                 // Files / Episodes Section
                 VStack(alignment: .leading, spacing: 14) {
                     HStack(spacing: 12) {
-                        Text(item.kind == "tv" ? "选集播放" : "片源版本")
+                        Text(item.kind == "tv" ? "选集播放" : (item.hasMultipleProviders ? "多网盘片源版本" : "片源版本"))
                             .font(.system(size: 19, weight: .bold))
                             .foregroundColor(CinemaTheme.ivory)
 
+                        if item.hasMultipleProviders {
+                            ForEach([("all", item.kind == "tv" ? "自动最优" : "全部片源"), ("quark", "夸克网盘"), ("115", "115 网盘")], id: \.0) { code, lbl in
+                                Button(lbl) {
+                                    withAnimation(.easeOut(duration: 0.18)) {
+                                        selectedProvider = code
+                                        let nextSeasons = Set(item.displayFiles(providerFilter: code).map { $0.season ?? 1 }).sorted()
+                                        if !nextSeasons.contains(selectedSeason), let firstS = nextSeasons.first {
+                                            selectedSeason = firstS
+                                        }
+                                    }
+                                }
+                                .buttonStyle(GlassPillButtonStyle(active: selectedProvider == code, compact: true))
+                            }
+                        }
+
                         if item.kind == "tv" && seasons.count > 1 {
                             ForEach(seasons, id: \.self) { s in
-                                Button("第 \(s) 季") { selectedSeason = s }
-                                    .buttonStyle(GlassPillButtonStyle(active: selectedSeason == s, compact: true))
+                                Button("第 \(s) 季") {
+                                    withAnimation(.easeOut(duration: 0.18)) { selectedSeason = s }
+                                }
+                                .buttonStyle(GlassPillButtonStyle(active: selectedSeason == s, compact: true))
                             }
                         }
                     }
@@ -176,15 +202,26 @@ struct DetailView: View {
     private func episodeTile(file: MediaFile) -> some View {
         let prog = app.progressMap[item.id]?.files[file.fid]
         let pct = (prog != nil && prog!.duration > 0) ? max(0, min(1, prog!.time / prog!.duration)) : 0
+        let is115File = file.provider.lowercased() == "115"
+        let isHovered = hoveredFileId == "\(file.provider):\(file.fid)"
 
         return Button {
             app.play(item: item, file: file)
         } label: {
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
+                HStack(spacing: 6) {
+                    if item.hasMultipleProviders || is115File {
+                        Text(is115File ? "115" : "夸克")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(is115File ? Color(hex: 0x93C5FD) : CinemaTheme.amber)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(is115File ? Color(hex: 0x6382F6).opacity(0.22) : CinemaTheme.amberSoft)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
                     Text(file.episodeLabel)
                         .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(CinemaTheme.ivory)
+                        .foregroundColor(isHovered ? CinemaTheme.amber : CinemaTheme.ivory)
                         .lineLimit(1)
                     Spacer()
                     if !file.quality.resolution.isEmpty {
@@ -215,14 +252,19 @@ struct DetailView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(CinemaTheme.surface)
+            .background(isHovered ? CinemaTheme.surfaceElevated : CinemaTheme.surface)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(CinemaTheme.line, lineWidth: 1)
+                    .stroke(isHovered ? CinemaTheme.amber.opacity(0.75) : CinemaTheme.line, lineWidth: 1)
             )
+            .offset(y: isHovered ? -3 : 0)
+            .animation(.easeOut(duration: 0.16), value: isHovered)
         }
         .buttonStyle(.plain)
+        .onHover { hovering in
+            hoveredFileId = hovering ? "\(file.provider):\(file.fid)" : ""
+        }
     }
 
     private func tagChip(_ text: String, amber: Bool = false) -> some View {

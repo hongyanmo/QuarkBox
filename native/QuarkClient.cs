@@ -33,6 +33,8 @@ namespace QuarkBoxNative
     {
         public const string WEB_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+        public const string PC_CLIENT_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.12.1 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch";
         private const string PC_API = "https://drive-pc.quark.cn/1/clouddrive";
         private const string PAN_API = "https://pan.quark.cn";
 
@@ -170,7 +172,8 @@ namespace QuarkBoxNative
             HttpMethod method,
             Dictionary<string, string> query = null,
             object bodyObj = null,
-            CancellationToken ct = default(CancellationToken))
+            CancellationToken ct = default(CancellationToken),
+            string userAgentOverride = null)
         {
             var q = new Dictionary<string, string>
             {
@@ -192,7 +195,7 @@ namespace QuarkBoxNative
                 req.Headers.TryAddWithoutValidation("Accept-Language", "zh-CN,zh;q=0.9");
                 req.Headers.TryAddWithoutValidation("Referer", "https://pan.quark.cn/");
                 req.Headers.TryAddWithoutValidation("Origin", "https://pan.quark.cn");
-                req.Headers.TryAddWithoutValidation("User-Agent", WEB_UA);
+                req.Headers.TryAddWithoutValidation("User-Agent", string.IsNullOrEmpty(userAgentOverride) ? WEB_UA : userAgentOverride);
                 if (!string.IsNullOrEmpty(Cookie))
                     req.Headers.TryAddWithoutValidation("Cookie", Cookie);
 
@@ -350,7 +353,7 @@ namespace QuarkBoxNative
             bool forceRefresh = false,
             CancellationToken ct = default(CancellationToken))
         {
-            string key = fid + ":" + (prefer ?? "auto");
+            string key = fid + ":" + (prefer ?? "auto") + ":" + (_store.Config.PreferOriginalStream ? "raw" : "hls");
             lock (_cacheLock)
             {
                 PlayStreamInfo cached;
@@ -393,7 +396,7 @@ namespace QuarkBoxNative
                 });
             }
 
-            // Also fetch original direct link ("原画直链") so MKV/MP4 embedded subtitles, multi-audio & Dolby Vision work!
+            // Also fetch original direct link ("原画直链") using Quark PC Client UA (required for large video files > web size limit)
             try
             {
                 string rawUrl = await GetDownloadUrlAsync(fid, forceRefresh, ct).ConfigureAwait(false);
@@ -403,11 +406,16 @@ namespace QuarkBoxNative
                     {
                         Resolution = "raw",
                         Url = rawUrl,
-                        Format = "direct"
+                        Format = "direct",
+                        UserAgent = PC_CLIENT_UA,
+                        Referer = "https://pan.quark.cn/"
                     });
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                _store.Log("Quark raw direct URL unavailable: " + ex.Message);
+            }
 
             if (videos.Count == 0) return null;
 
@@ -470,7 +478,8 @@ namespace QuarkBoxNative
                     return cached.Item1;
             }
             var body = new Dictionary<string, object> { { "fids", new[] { fid } } };
-            var json = await RequestJsonAsync(PC_API + "/file/download", HttpMethod.Post, null, body, ct).ConfigureAwait(false);
+            // Quark rejects /file/download for large movies with code 23018 ("download file size limit") unless PC Client UA is used!
+            var json = await RequestJsonAsync(PC_API + "/file/download", HttpMethod.Post, null, body, ct, PC_CLIENT_UA).ConfigureAwait(false);
             var list = JsonHelper.List(json, "data");
             string url = list.Count > 0 ? JsonHelper.Str(list[0] as Dictionary<string, object>, "download_url") : "";
             if (string.IsNullOrEmpty(url)) throw new Exception("无法获取文件下载地址");
@@ -493,7 +502,7 @@ namespace QuarkBoxNative
             string url = await GetDownloadUrlAsync(sub.Fid, false, ct).ConfigureAwait(false);
             using (var req = new HttpRequestMessage(HttpMethod.Get, url))
             {
-                req.Headers.TryAddWithoutValidation("User-Agent", WEB_UA);
+                req.Headers.TryAddWithoutValidation("User-Agent", PC_CLIENT_UA);
                 req.Headers.TryAddWithoutValidation("Referer", "https://pan.quark.cn/");
                 req.Headers.TryAddWithoutValidation("Cookie", Cookie);
                 using (var res = await _http.SendAsync(req, ct).ConfigureAwait(false))

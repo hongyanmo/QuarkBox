@@ -38,7 +38,13 @@ namespace QuarkBoxNative
             RegexOptions.IgnoreCase);
         private static readonly Regex CourseEpRe = new Regex(@"第\s*\d{1,3}\s*[讲节课章]");
         private static readonly Regex GenericDirRe = new Regex(
-            @"^(来自[：:]分享|我的网盘|全部文件|电影|电视剧|剧集|连续剧|美剧|韩剧|日剧|英剧|国剧|国产剧|港剧|台剧|动漫|动画|番剧|国漫|日漫|纪录片|综艺|合集|全集|系列|全系列|正片|视频|影视|资源|收藏|下载|未分类|新建文件夹|高分电影|蓝光|原盘|国语|粤语|英语|双语|中字|外挂字幕|内嵌字幕|内封字幕|字幕|未删减|修复版|高码率|剧场版|真人版|bdmv|stream|video_ts|extras?|bonus|specials?|sp|4k|2k|1080p|1020p|720p|hdr|sdr|uhd)$",
+            @"^(来自[：:]分享|我的网盘|全部文件|夸克全部文件|115\s*全部文件|115\s*根目录|夸克根目录|网盘根目录|我的资源|影视库|影视资源|电影合集|剧集合集|电视剧合集|动漫合集|综艺合集|纪录片合集|电影|电视剧|剧集|连续剧|美剧|韩剧|日剧|英剧|国剧|国产剧|港剧|台剧|动漫|动画|番剧|国漫|日漫|纪录片|综艺|合集|全集|系列|全系列|正片|视频|影视|资源|收藏|下载|未分类|新建文件夹|高分电影|蓝光|原盘|国语|粤语|英语|双语|中字|外挂字幕|内嵌字幕|内封字幕|字幕|未删减|修复版|高码率|剧场版|真人版|quarkbox|media|movies?|tv\s*shows?|series|anime|videos?|downloads?|bdmv|stream|video_ts|extras?|bonus|specials?|sp|4k|2k|1080p|1020p|720p|hdr|sdr|uhd)$",
+            RegexOptions.IgnoreCase);
+        private static readonly Regex GenericFileStemRe = new Regex(
+            @"^(movie|video|film|main|feature|clip|media|play|stream|full|hd|uhd|bd|raw|正片|全集|主视频|视频|电影|完整版|未删减|高码率|蓝光|原盘|国语|粤语|英语|双语|中字)$",
+            RegexOptions.IgnoreCase);
+        private static readonly Regex MovieCollectionDirRe = new Regex(
+            @"(电影|影史|豆瓣|top\s*\d+|排行榜|佳片|经典|片单|合集|全系列|系列|导演作品)",
             RegexOptions.IgnoreCase);
         private static readonly Regex SeasonDirRe = new Regex(
             @"^(?:[Ss](?:eason)?\s*0?(\d{1,2})|第\s*(\d{1,2}|[一二三四五六七八九十]+)\s*季)$",
@@ -133,18 +139,49 @@ namespace QuarkBoxNative
             return t;
         }
 
+        private static string ExtractTitleFromBrackets(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            var ms = Regex.Matches(raw, @"[\[【「『《]([^\]】」』》]+)[\]】」』》]");
+            string fallbackEn = "";
+            foreach (Match m in ms)
+            {
+                string v = m.Groups[1].Value.Trim();
+                if (v.Length < 2) continue;
+                if (Regex.IsMatch(v, @"^\d+$")) continue;
+                if (SeasonDirRe.IsMatch(v) || GenericDirRe.IsMatch(v)) continue;
+                string stripped = EditionTokenRe.Replace(v, " ");
+                stripped = Regex.Replace(stripped, @"[\s\p{P}\p{S}\d]+", "");
+                if (stripped.Length < 2 || GenericDirRe.IsMatch(stripped)) continue;
+                if (Regex.IsMatch(v, @"^(?:压制|字幕组|官译|国英|国粤|中英|双语|简英|繁英|内嵌|内封|外挂|特效|弹幕|高码|修复|未删减|蓝光|原盘|杜比|无水印)", RegexOptions.IgnoreCase))
+                    continue;
+                if (HasCjk(v)) return v;
+                if (string.IsNullOrEmpty(fallbackEn)) fallbackEn = v;
+            }
+            return fallbackEn;
+        }
+
         public static bool IsTechnicalOrEditionOnly(string folderName)
         {
             string s = (folderName ?? "").Trim();
             if (s.Length == 0) return true;
             if (GenericDirRe.IsMatch(s) || SeasonDirRe.IsMatch(s)) return true;
+            if (Regex.IsMatch(s, @"^(?:[Ee][Pp]?0*\d{1,4}|[Ss]0*\d{1,2}[Ee][Pp]?0*\d{1,4}|0*\d{1,3}\s*[集话話])$")) return true;
 
             string stripped = Regex.Replace(s, @"\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）", " ");
             stripped = EditionTokenRe.Replace(stripped, " ");
+            string keepDigits = Regex.Replace(stripped, @"[\s\p{P}\p{S}]+", "");
+            if (Regex.IsMatch(keepDigits, @"^(?:19|20)\d{2}$") &&
+                (Regex.IsMatch(s, @"[\(（]\s*(?:19|20)\d{2}\s*[\)）]") || Regex.Matches(s, @"(?<!\d)(?:19|20)\d{2}(?!\d)").Count >= 2))
+                return false;
             stripped = Regex.Replace(stripped, @"[\s\p{P}\p{S}\d]+", "");
-            if (stripped.Length < 2) return true;
-            if (GenericDirRe.IsMatch(stripped)) return true;
-            return false;
+            if (stripped.Length >= 2 && !GenericDirRe.IsMatch(stripped)) return false;
+
+            // Check if a bracket like `【庆余年】4K高码率` or `[漫长的季节] HDR` carries the actual title!
+            string bracketTitle = ExtractTitleFromBrackets(s);
+            if (bracketTitle.Length >= 2) return false;
+
+            return true;
         }
 
         public static MediaQuality ParseQuality(string name, string parentFolder = "")
@@ -281,7 +318,7 @@ namespace QuarkBoxNative
             foreach (var kv in byDir)
             {
                 if (kv.Value.Count < 2) continue;
-                var inferred = InferDirectoryEpisodeCluster(kv.Value);
+                var inferred = InferDirectoryEpisodeCluster(kv.Value, kv.Key);
                 if (inferred != null) tvClusterDirs[kv.Key] = inferred;
             }
 
@@ -323,6 +360,22 @@ namespace QuarkBoxNative
                         isTv = true;
                         episode = epVal;
                         season = ExtractSeasonFromPath(vf.Path) ?? 1;
+                    }
+                }
+                // Single-episode folder fallback (e.g. `/黑镜/Season 1/01.mkv` or `/剧集/庆余年/01.mkv` with only 1 episode saved)
+                if (!isTv)
+                {
+                    int singleEp;
+                    string singlePre;
+                    if (TryParseLooseEpisodeNumber(baseName, out singleEp, out singlePre) && string.IsNullOrEmpty(singlePre))
+                    {
+                        int? pathSeason = ExtractSeasonFromPath(vf.Path);
+                        if (pathSeason.HasValue || TvPathHintRe.IsMatch(vf.Path ?? ""))
+                        {
+                            isTv = true;
+                            episode = singleEp;
+                            season = pathSeason ?? 1;
+                        }
                     }
                 }
 
@@ -412,9 +465,34 @@ namespace QuarkBoxNative
         public static List<MediaFile> DeduplicateTvEpisodes(List<MediaFile> files)
         {
             if (files == null || files.Count <= 1) return files ?? new List<MediaFile>();
-            var bestBySe = new Dictionary<string, MediaFile>();
+            var bestByKey = new Dictionary<string, MediaFile>(StringComparer.OrdinalIgnoreCase);
             var noSe = new List<MediaFile>();
 
+            foreach (var f in files)
+            {
+                if (!f.Episode.HasValue)
+                {
+                    noSe.Add(f);
+                    continue;
+                }
+                string prov = string.IsNullOrEmpty(f.Provider) ? "quark" : f.Provider.ToLowerInvariant();
+                string k = prov + ":" + (f.Season ?? 1) + ":" + f.Episode.Value;
+                MediaFile cur;
+                if (!bestByKey.TryGetValue(k, out cur) || ScoreTvEditionFile(f) > ScoreTvEditionFile(cur))
+                {
+                    bestByKey[k] = f;
+                }
+            }
+            var outList = new List<MediaFile>(bestByKey.Values);
+            outList.AddRange(noSe);
+            return outList;
+        }
+
+        public static List<MediaFile> CollapseBestEpisodeAcrossProviders(List<MediaFile> files)
+        {
+            if (files == null || files.Count <= 1) return files ?? new List<MediaFile>();
+            var bestBySe = new Dictionary<string, MediaFile>();
+            var noSe = new List<MediaFile>();
             foreach (var f in files)
             {
                 if (!f.Episode.HasValue)
@@ -425,16 +503,22 @@ namespace QuarkBoxNative
                 string k = (f.Season ?? 1) + ":" + f.Episode.Value;
                 MediaFile cur;
                 if (!bestBySe.TryGetValue(k, out cur) || ScoreTvEditionFile(f) > ScoreTvEditionFile(cur))
-                {
                     bestBySe[k] = f;
-                }
             }
             var outList = new List<MediaFile>(bestBySe.Values);
             outList.AddRange(noSe);
+            outList.Sort(delegate(MediaFile a, MediaFile b)
+            {
+                int sa = a.Season ?? 1, sb = b.Season ?? 1;
+                if (sa != sb) return sa.CompareTo(sb);
+                int ea = a.Episode ?? 0, eb = b.Episode ?? 0;
+                if (ea != eb) return ea.CompareTo(eb);
+                return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+            });
             return outList;
         }
 
-        private static int ScoreTvEditionFile(MediaFile f)
+        public static int ScoreTvEditionFile(MediaFile f)
         {
             int sc = 0;
             string res = f.Quality != null ? (f.Quality.Resolution ?? "") : "";
@@ -472,7 +556,7 @@ namespace QuarkBoxNative
             return false;
         }
 
-        private static Dictionary<string, int> InferDirectoryEpisodeCluster(List<QuarkFileEntry> dirFiles)
+        private static Dictionary<string, int> InferDirectoryEpisodeCluster(List<QuarkFileEntry> dirFiles, string dirPath)
         {
             if (dirFiles.Any(delegate(QuarkFileEntry f) { return SequelPartRe.IsMatch(f.Name ?? ""); })) return null;
             var distinctYears = new HashSet<int>();
@@ -510,7 +594,7 @@ namespace QuarkBoxNative
             if (extracted.Count >= 2 && extracted.Count >= dirFiles.Count * 0.7)
             {
                 var uniq = new HashSet<int>(extracted.Values);
-                if (uniq.Count < extracted.Count) return null;
+                if (uniq.Count < 2) return null;
                 int minEp = uniq.Min(), maxEp = uniq.Max();
                 if (minEp < 0 || minEp > 500 || maxEp > 1500) return null;
 
@@ -518,6 +602,17 @@ namespace QuarkBoxNative
                 if (nonEmpty.Count == 0) return extracted;
                 int dominant = nonEmpty.GroupBy(delegate(string p) { return p; }).Max(delegate(IGrouping<string, string> g) { return g.Count(); });
                 if (dominant >= nonEmpty.Count * 0.65) return extracted;
+
+                // Support per-episode subtitle filenames (`01 漫长的秋天.mkv`, `02 响亮的名字.mkv`, ...) inside a specific show/season folder!
+                string parentLeaf = GetLeafName(dirPath);
+                bool hasSeasonOrTvHint = ExtractSeasonFromPath(dirPath) != null || TvPathHintRe.IsMatch(dirPath ?? "");
+                bool isSpecificShowDir = !string.IsNullOrEmpty(parentLeaf)
+                    && !IsTechnicalOrEditionOnly(parentLeaf)
+                    && !CollectionBundleRe.IsMatch(parentLeaf)
+                    && !MovieCollectionDirRe.IsMatch(parentLeaf);
+                bool isContiguousSeq = uniq.Count >= 3 && minEp <= 2 && maxEp <= uniq.Count + 4;
+                if ((hasSeasonOrTvHint && minEp <= 5) || (isSpecificShowDir && isContiguousSeq))
+                    return extracted;
             }
             return null;
         }
@@ -526,7 +621,8 @@ namespace QuarkBoxNative
         {
             epNum = 0;
             prefix = "";
-            string stripped = StripTechnicalTags(baseName ?? "").Trim();
+            string s = Regex.Replace(baseName ?? "", @"[\[【\(（][^\]】\)）]*(?:4k|2k|1080[pi]|720p|hdr|sdr|hevc|x265|x264|中字|双语|国语|粤语|字幕|修复|未删减|高码|蓝光|原盘|WEB)[^\]】\)）]*[\]】\)）]", " ", RegexOptions.IgnoreCase);
+            string stripped = StripTechnicalTags(s).Trim(' ', '-', '_', '.', '·');
             if (stripped.Length == 0) return false;
 
             Match m = Regex.Match(stripped, @"^0*(\d{1,3})$");
@@ -570,16 +666,26 @@ namespace QuarkBoxNative
             string folderCand = "";
             string folderRaw = "";
             int folderScore = -999;
+            string rootFallbackCand = "";
+            string rootFallbackRaw = "";
             int lastDir = segs.Length - 2;
             for (int i = lastDir; i >= Math.Max(0, lastDir - 4); i--)
             {
                 string seg = segs[i].Trim();
-                // Never treat the user's scan root folder (e.g. `quarkbox`) as a show/movie title!
-                if (i == 0 && segs.Length >= 3 && !string.IsNullOrEmpty(normRoot) && NormalizeKey(seg) == normRoot) continue;
                 if (IsTechnicalOrEditionOnly(seg)) continue;
 
                 string cleaned = CleanFolderCandidate(seg, isTv);
-                if (cleaned.Length < 2 || IsTechnicalOrEditionOnly(cleaned)) continue;
+                bool cleanedIsYearTitle = cleaned.Length == 4 && cleaned.All(char.IsDigit) && (cleaned.StartsWith("19") || cleaned.StartsWith("20"));
+                if (cleaned.Length < 2 || (!cleanedIsYearTitle && IsTechnicalOrEditionOnly(cleaned))) continue;
+
+                // Prefer inner show/movie folder over user's scan root folder,
+                // BUT remember scan root as fallback when all inner dirs were Season/4K/edition folders!
+                if (i == 0 && segs.Length >= 3 && !string.IsNullOrEmpty(normRoot) && NormalizeKey(seg) == normRoot)
+                {
+                    rootFallbackCand = cleaned;
+                    rootFallbackRaw = seg;
+                    continue;
+                }
 
                 int depthFromFile = lastDir - i;
                 int sc = ScoreTitleCandidate(cleaned, seg) - depthFromFile * 4;
@@ -590,11 +696,26 @@ namespace QuarkBoxNative
                     folderRaw = seg;
                 }
             }
+            if (string.IsNullOrEmpty(folderCand) && !string.IsNullOrEmpty(rootFallbackCand))
+            {
+                folderCand = rootFallbackCand;
+                folderRaw = rootFallbackRaw;
+                folderScore = ScoreTitleCandidate(folderCand, folderRaw);
+            }
 
             int fileScore = ScoreTitleCandidate(fileCand, baseName ?? "");
             bool allDigits = fileCand.Length > 0 && fileCand.All(char.IsDigit);
+            bool isYearTitle = allDigits && fileCand.Length == 4 && (fileCand.StartsWith("19") || fileCand.StartsWith("20"));
+            bool isGenericOrEmptyFile = fileCand.Length < 2
+                || (allDigits && !isYearTitle)
+                || GenericFileStemRe.IsMatch(fileCand)
+                || IsTechnicalOrEditionOnly(fileCand);
+            // In TV folders, filenames starting with a bare episode index (`01 副标题.mkv`, `01.EpisodeName.mkv`) carry an episode subtitle rather than the series name.
+            bool isBareEpPrefixedTvFile = isTv && Regex.IsMatch((baseName ?? "").Trim(), @"^0*\d{1,3}(?:[\s._\-]+|$)");
+
             string chosenRaw;
-            if (fileCand.Length < 2 || allDigits) chosenRaw = !string.IsNullOrEmpty(folderCand) ? folderCand : fileCand;
+            if (isGenericOrEmptyFile || (isBareEpPrefixedTvFile && !string.IsNullOrEmpty(folderCand)))
+                chosenRaw = !string.IsNullOrEmpty(folderCand) ? folderCand : fileCand;
             else if (isTv && !string.IsNullOrEmpty(folderCand) && folderScore >= fileScore + 15) chosenRaw = folderCand;
             else if (!string.IsNullOrEmpty(folderCand) && fileScore < 10 && folderScore > fileScore) chosenRaw = folderCand;
             else chosenRaw = fileCand;
@@ -608,7 +729,7 @@ namespace QuarkBoxNative
                 SplitBilingualTitle(folderCand, out fPrim, out fEn);
                 if (fPrim.Length >= 2)
                 {
-                    if (string.IsNullOrEmpty(enAlias)) enAlias = primary;
+                    if (string.IsNullOrEmpty(enAlias) && !GenericFileStemRe.IsMatch(primary)) enAlias = primary;
                     if ((!isTv && !SequelPartRe.IsMatch(fPrim)) || isTv) primary = fPrim;
                 }
             }
@@ -618,8 +739,10 @@ namespace QuarkBoxNative
         private static int ScoreTitleCandidate(string cleaned, string raw)
         {
             if (string.IsNullOrEmpty(cleaned) || cleaned.Length < 2) return -100;
-            if (cleaned.All(char.IsDigit)) return -90;
-            if (IsTechnicalOrEditionOnly(cleaned)) return -85;
+            bool allDigits = cleaned.All(char.IsDigit);
+            bool isYearTitle = allDigits && cleaned.Length == 4 && (cleaned.StartsWith("19") || cleaned.StartsWith("20"));
+            if (allDigits && !isYearTitle) return -90;
+            if (!isYearTitle && (GenericFileStemRe.IsMatch(cleaned) || IsTechnicalOrEditionOnly(cleaned))) return -85;
             int sc = 20;
             if (IsObfuscatedText(raw ?? "")) sc -= 60;
             if (CollectionBundleRe.IsMatch(raw ?? "")) sc -= 55;
@@ -678,7 +801,14 @@ namespace QuarkBoxNative
                 season = ExtractSeasonFromPath(fullPath ?? name) ?? 1;
                 return true;
             }
-            m = Regex.Match(name ?? "", @"(?:^|[\s._\-\[\(])[Ee][Pp]?(\d{1,3})(?:$|[\s._\-\]\)])");
+            m = Regex.Match(name ?? "", @"(?:^|[\s._\-\[\(【（])0*(\d{1,3})\s*[集话話](?:$|[\s._\-\]\)】）])");
+            if (m.Success)
+            {
+                episode = int.Parse(m.Groups[1].Value);
+                season = ExtractSeasonFromPath(fullPath ?? name) ?? 1;
+                return true;
+            }
+            m = Regex.Match(name ?? "", @"(?:^|[\s._\-\[\(【（])[Ee][Pp]?0*(\d{1,3})(?:$|[\s._\-\]\)】）\u4e00-\u9fa5])");
             if (m.Success)
             {
                 season = ExtractSeasonFromPath(fullPath ?? name) ?? 1;
@@ -789,7 +919,9 @@ namespace QuarkBoxNative
             s = Regex.Replace(s, @"[\(（]\s*(19[4-9]\d|20[0-3]\d)(?:-\d{1,2})?\s*[\)）].*$", "");
             s = Regex.Replace(s, @"[Ss]\d{1,2}\s*[Ee][Pp]?\d{1,4}.*$", "");
             s = Regex.Replace(s, @"第\s*\d{1,3}\s*[集话話].*$", "");
-            s = Regex.Replace(s, @"(?<!\d)(19[4-9]\d|20[0-3]\d)(?!\d).*$", "");
+            s = Regex.Replace(s, @"(?:^|[\s._\-])0*\d{1,3}\s*[集话話](?:$|[\s._\-].*$)", "");
+            s = Regex.Replace(s, @"(?:^|[\s._\-])[Ee][Pp]?0*\d{1,4}(?:$|[\s._\-\u4e00-\u9fa5].*$)", "");
+            s = Regex.Replace(s, @"(?<=\S)\s*(?<!\d)(19[4-9]\d|20[0-3]\d)(?!\d).*$", "");
             s = StripTechnicalTags(s);
             s = Regex.Replace(s, @"[._]+", " ");
             s = CollapseSpacedCjk(s);
@@ -798,7 +930,8 @@ namespace QuarkBoxNative
 
         private static string CleanFolderCandidate(string folderName, bool isTv)
         {
-            string s = (folderName ?? "").Trim();
+            string rawTrim = (folderName ?? "").Trim();
+            string s = rawTrim;
             // Strip Quark single-letter sorting index prefix (e.g. "E 是II相", "B 奥G赛", "A 大BB朝1566")
             s = Regex.Replace(s, @"^[A-Za-z]\s+(?=[\u4e00-\u9fa5《\[【])", "");
             s = Regex.Replace(s, @"《([^》]+)》", "$1 ");
@@ -806,14 +939,31 @@ namespace QuarkBoxNative
             s = Regex.Replace(s, @"[\(（]\s*(19[4-9]\d|20[0-3]\d)(?:-\d{1,2})?\s*[\)）].*$", "");
             s = Regex.Replace(s, @"[\(（][^\)）]*(已更新|全\d+集|共\d+集|全\d+季|共\d+季|全?\d+-\d+季|4k|1080|1020|hdr|未删减|修复|字幕|弹幕)[^\)）]*[\)）]", " ", RegexOptions.IgnoreCase);
             s = StripTechnicalTags(s);
-            s = Regex.Replace(s, @"(?<!\d)(19[4-9]\d|20[0-3]\d)(?!\d).*$", "").Trim();
+            s = Regex.Replace(s, @"(?<=\S)\s*(?<!\d)(19[4-9]\d|20[0-3]\d)(?!\d).*$", "").Trim();
             if (isTv)
             {
                 s = Regex.Replace(s, @"[\s·:：\-]*(?:第\s*(?:\d{1,2}|[一二三四五六七八九十]+)\s*季|Season\s*\d{1,2}|S0?\d{1,2})\s*$", "", RegexOptions.IgnoreCase);
             }
             s = Regex.Replace(s, @"[._]+", " ");
             s = CollapseSpacedCjk(s);
-            return Regex.Replace(s, @"\s{2,}", " ").Trim(' ', '-', '_', '.', '：', ':', '(', '（');
+            string cleaned = Regex.Replace(s, @"\s{2,}", " ").Trim(' ', '-', '_', '.', '：', ':', '(', '（');
+
+            // If title was inside `【片名】4K` / `[片名] HDR` brackets, recover it instead of dropping the folder!
+            if (cleaned.Length < 2 || IsTechnicalOrEditionOnly(cleaned))
+            {
+                string fromBracket = ExtractTitleFromBrackets(rawTrim);
+                if (fromBracket.Length >= 2)
+                {
+                    string b = StripTechnicalTags(fromBracket);
+                    b = Regex.Replace(b, @"(?<=\S)\s*(?<!\d)(19[4-9]\d|20[0-3]\d)(?!\d).*$", "").Trim();
+                    if (isTv)
+                        b = Regex.Replace(b, @"[\s·:：\-]*(?:第\s*(?:\d{1,2}|[一二三四五六七八九十]+)\s*季|Season\s*\d{1,2}|S0?\d{1,2})\s*$", "", RegexOptions.IgnoreCase);
+                    b = CollapseSpacedCjk(Regex.Replace(b, @"[._]+", " "));
+                    b = Regex.Replace(b, @"\s{2,}", " ").Trim(' ', '-', '_', '.', '：', ':', '(', '（');
+                    if (b.Length >= 2) return b;
+                }
+            }
+            return cleaned;
         }
 
         public static string NormalizeKey(string title)

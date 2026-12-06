@@ -40,7 +40,7 @@ namespace QuarkBoxNative
 
     public static class UpdateService
     {
-        public const string CurrentVersion = "2.4.0";
+        public const string CurrentVersion = "2.0.0";
         public const string RepoOwner = "hongyanmo";
         public const string RepoName = "QuarkBox";
         public const string RepoUrl = "https://github.com/hongyanmo/QuarkBox";
@@ -139,7 +139,7 @@ namespace QuarkBoxNative
                     {
                         if (lower.Contains("win"))
                             winAsset = a;
-                        else if (!lower.Contains("mac") && !lower.Contains("darwin") && !lower.Contains("android") && fallbackZip == null)
+                        else if (!lower.Contains("mac") && !lower.Contains("darwin") && !lower.Contains("android") && !lower.Contains("ios") && fallbackZip == null)
                             fallbackZip = a;
                     }
                 }
@@ -170,7 +170,7 @@ namespace QuarkBoxNative
             if (string.IsNullOrEmpty(text)) return "";
             var matches = SemverRegex.Matches(text);
             if (matches.Count == 0) return "";
-            // Take the last version-like token (e.g., QuarkBox-Windows-x64-Native-v2.4.0.zip -> 2.4.0)
+            // Take the last version-like token (e.g., QuarkBox-Windows-x64-Native-v2.0.0.zip -> 2.0.0)
             return matches[matches.Count - 1].Groups[1].Value;
         }
 

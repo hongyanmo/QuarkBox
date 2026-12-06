@@ -459,6 +459,42 @@ public final class MpvPlayerEngine: ObservableObject {
         setPropertyDouble("speed", max(0.25, min(3.0, speed)))
     }
 
+    public func setBrightness(_ val: Double) {
+        setPropertyDouble("brightness", max(-100, min(100, val)))
+    }
+
+    public func setContrast(_ val: Double) {
+        setPropertyDouble("contrast", max(-100, min(100, val)))
+    }
+
+    public func setSaturation(_ val: Double) {
+        setPropertyDouble("saturation", max(-100, min(100, val)))
+    }
+
+    public func setGamma(_ val: Double) {
+        setPropertyDouble("gamma", max(-100, min(100, val)))
+    }
+
+    public func setAspectMode(_ mode: String) {
+        guard isReady else { return }
+        switch mode.lowercased() {
+        case "fill":
+            setPropertyString("video-aspect-override", "-1")
+            setPropertyDouble("panscan", 1.0)
+        case "16:9", "4:3", "21:9":
+            setPropertyString("video-aspect-override", mode)
+            setPropertyDouble("panscan", 0.0)
+        default:
+            setPropertyString("video-aspect-override", "-1")
+            setPropertyDouble("panscan", 0.0)
+        }
+    }
+
+    public func setHwdec(_ enabled: Bool) {
+        guard isReady else { return }
+        setPropertyString("hwdec", enabled ? "videotoolbox" : "no")
+    }
+
     public func setPropertyString(_ name: String, _ value: String) {
         guard let h = mpv else { return }
         _ = name.withCString { n in

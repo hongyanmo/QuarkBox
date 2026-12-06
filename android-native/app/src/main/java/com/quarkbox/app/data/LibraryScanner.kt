@@ -70,7 +70,7 @@ class LibraryScanner(
                     rootName = rootName,
                     smartIntentFilter = store.config.smartIntentFilter
                 )
-                val grouped = grouping.items
+                val grouped = mergeDuplicateItemsByMetadata(grouping.items)
                 val noiseCount = grouping.filteredNoiseCount
 
                 // Self-healing metadata preservation:
@@ -201,7 +201,36 @@ class LibraryScanner(
      *     the richer Douban metadata and deduplicating multi-edition episode copies.
      */
     private fun mergeDuplicateItemsByMetadata(items: List<MediaItem>): List<MediaItem> {
-        val working = items.toMutableList()
+        if (items.size <= 1) return items
+
+        // Pass 0: Title / RawTitle / AltTitle + compatible-year unification (merges Quark + 115 even pre-metadata!)
+        val titleWork = items.toMutableList()
+        val titleAbsorbed = HashSet<Int>()
+        for (i in titleWork.indices) {
+            if (i in titleAbsorbed) continue
+            var a = titleWork[i]
+            val keysA = extractComparableTitleKeys(a).toMutableSet()
+            if (keysA.isEmpty()) continue
+            for (j in (i + 1) until titleWork.size) {
+                if (j in titleAbsorbed) continue
+                val b = titleWork[j]
+                if (a.kind != b.kind) continue
+                if (a.meta != null && b.meta != null &&
+                    a.meta.source == "douban" && b.meta.source == "douban" &&
+                    a.meta.doubanId.isNotBlank() && b.meta.doubanId.isNotBlank() &&
+                    !a.meta.doubanId.equals(b.meta.doubanId, ignoreCase = true) &&
+                    a.year != null && b.year != null && kotlin.math.abs(a.year - b.year) >= 3
+                ) continue
+                if (!areYearsCompatibleForMerge(a, b)) continue
+                val keysB = extractComparableTitleKeys(b)
+                if (keysA.none { it in keysB }) continue
+                a = mergeItems(a, b)
+                titleWork[i] = a
+                keysA.addAll(keysB)
+                titleAbsorbed.add(j)
+            }
+        }
+        val working = titleWork.filterIndexed { idx, _ -> idx !in titleAbsorbed }.toMutableList()
         val absorbed = HashSet<Int>()
 
         // Pass 1: Sibling obfuscated mask unification (never absorb manually locked items)
@@ -216,50 +245,108 @@ class LibraryScanner(
                 if (target.kind != unmatched.kind || tMeta.title.isBlank()) continue
                 if (!metadata.matchesWildcardMask(raw, tMeta.title)) continue
                 if (unmatched.year != null && target.year != null && kotlin.math.abs(unmatched.year - target.year) > 6) continue
-                if (unmatched.isTv && hasSeasonOverlap(target, unmatched)) continue
+                if (unmatched.isTv && hasSeasonOverlap(target, unmatched) && !hasDifferentCloudProvider(target, unmatched)) continue
                 working[j] = mergeItems(target, unmatched)
                 absorbed.add(i)
                 break
             }
         }
 
-        // Pass 2: Merge by DoubanId OR multi-season base TV title
+        // Pass 2: Merge by DoubanId OR canonical Meta.Title/OriginalTitle across Douban/Maoyan & Quark/115
         val byMetaKey = LinkedHashMap<String, Int>()
-        val byTvBaseTitle = LinkedHashMap<String, Int>()
+        val byCanonTitle = LinkedHashMap<String, MutableList<Int>>()
         val out = ArrayList<MediaItem>()
 
         for (i in working.indices) {
             if (i in absorbed) continue
             val it = working[i]
             val mid = it.meta?.doubanId.orEmpty()
-            if (mid.isBlank()) {
-                out.add(it)
-                continue
-            }
-            val mk = "${it.kind}:$mid"
-            val existingIdx = byMetaKey[mk]
-            if (existingIdx != null) {
-                out[existingIdx] = mergeItems(out[existingIdx], it)
-                continue
-            }
-            if (it.isTv && !it.meta?.title.isNullOrBlank()) {
-                val baseSeries = MediaParser.normalizeKey(metadata.stripSeasonSuffix(it.meta!!.title))
-                val tvIdx = if (baseSeries.length >= 2) byTvBaseTitle[baseSeries] else null
-                if (tvIdx != null && !hasSeasonOverlap(out[tvIdx], it) &&
-                    (out[tvIdx].year == null || it.year == null || kotlin.math.abs(out[tvIdx].year!! - it.year!!) <= 8)
-                ) {
-                    out[tvIdx] = mergeItems(out[tvIdx], it)
-                    byMetaKey[mk] = tvIdx
+            val mk = if (mid.isNotBlank()) "${it.kind}:$mid" else ""
+            if (mk.isNotBlank()) {
+                val existingIdx = byMetaKey[mk]
+                if (existingIdx != null) {
+                    out[existingIdx] = mergeItems(out[existingIdx], it)
                     continue
                 }
-                if (baseSeries.length >= 2 && baseSeries !in byTvBaseTitle) {
-                    byTvBaseTitle[baseSeries] = out.size
-                }
             }
-            byMetaKey[mk] = out.size
+
+            val canonKeys = extractCanonicalMetaKeys(it)
+            var canonTargetIdx: Int? = null
+            for (ck in canonKeys) {
+                val bucket = byCanonTitle[ck] ?: continue
+                for (candIdx in bucket) {
+                    val cand = out[candIdx]
+                    if (cand.kind != it.kind) continue
+                    if (!areYearsCompatibleForMerge(cand, it)) continue
+                    if (it.isTv && hasSeasonOverlap(cand, it) && !hasDifferentCloudProvider(cand, it)) {
+                        val mtA = cand.meta?.title?.let { MediaParser.normalizeKey(metadata.stripSeasonSuffix(it)) }.orEmpty()
+                        val mtB = it.meta?.title?.let { MediaParser.normalizeKey(metadata.stripSeasonSuffix(it)) }.orEmpty()
+                        if (mtA.length < 2 || mtA != mtB) continue
+                    }
+                    canonTargetIdx = candIdx
+                    break
+                }
+                if (canonTargetIdx != null) break
+            }
+
+            if (canonTargetIdx != null) {
+                out[canonTargetIdx] = mergeItems(out[canonTargetIdx], it)
+                if (mk.isNotBlank() && mk !in byMetaKey) byMetaKey[mk] = canonTargetIdx
+                continue
+            }
+
+            val newIdx = out.size
+            if (mk.isNotBlank()) byMetaKey[mk] = newIdx
+            for (ck in canonKeys) {
+                byCanonTitle.getOrPut(ck) { ArrayList() }.add(newIdx)
+            }
             out.add(it)
         }
         return out
+    }
+
+    private fun areYearsCompatibleForMerge(a: MediaItem, b: MediaItem): Boolean {
+        val ya = a.year ?: a.meta?.year
+        val yb = b.year ?: b.meta?.year
+        if (ya == null || yb == null) return true
+        val maxDiff = if (a.isTv) 8 else 1
+        return kotlin.math.abs(ya - yb) <= maxDiff
+    }
+
+    private fun hasDifferentCloudProvider(a: MediaItem, b: MediaItem): Boolean =
+        (a.hasQuark && b.has115) || (a.has115 && b.hasQuark)
+
+    private fun extractComparableTitleKeys(item: MediaItem): Set<String> {
+        val keys = HashSet<String>()
+        fun add(raw: String?, minLen: Int) {
+            if (raw.isNullOrBlank()) return
+            val k = MediaParser.normalizeKey(metadata.stripSeasonSuffix(raw))
+            if (k.length >= minLen) keys.add(k)
+        }
+        add(item.title, 2)
+        add(item.rawTitle, 2)
+        add(item.altTitle, 3)
+        add(item.meta?.title, 2)
+        add(item.meta?.originalTitle, 4)
+        return keys
+    }
+
+    private fun extractCanonicalMetaKeys(item: MediaItem): List<String> {
+        val keys = ArrayList<String>()
+        val seen = HashSet<String>()
+        fun add(raw: String?, minLen: Int) {
+            if (raw.isNullOrBlank()) return
+            val k = MediaParser.normalizeKey(metadata.stripSeasonSuffix(raw))
+            if (k.length >= minLen) {
+                val typed = "${item.kind}:$k"
+                if (seen.add(typed)) keys.add(typed)
+            }
+        }
+        add(item.meta?.title, 2)
+        add(item.meta?.originalTitle, 4)
+        add(item.title, 2)
+        add(item.altTitle, 4)
+        return keys
     }
 
     private fun hasSeasonOverlap(a: MediaItem, b: MediaItem): Boolean {
@@ -278,37 +365,45 @@ class LibraryScanner(
         val bestCoverRemote = if (preferSrcMeta && src.coverRemote.isNotBlank()) src.coverRemote else target.coverRemote
 
         val combinedFiles = (target.files + src.files)
-            .distinctBy { it.fid }
+            .distinctBy { "${it.provider.ifBlank { "quark" }.lowercase()}:${it.fid}" }
             .let { list ->
                 if (target.isTv) {
                     MediaParser.deduplicateTvEpisodes(list)
-                        .sortedWith(compareBy<MediaFile>({ it.season ?: 1 }, { it.episode ?: 0 }, { it.name.lowercase() }))
+                        .sortedWith(
+                            compareBy<MediaFile>({ it.season ?: 1 }, { it.episode ?: 0 }, { -MediaParser.scoreTvEditionFile(it) }, { it.name.lowercase() })
+                        )
                 } else {
-                    list.sortedByDescending { it.size }
+                    list.sortedWith(compareByDescending<MediaFile> { MediaParser.scoreTvEditionFile(it) }.thenByDescending { it.size })
                 }
             }
-        val combinedSubs = (target.subtitles + src.subtitles).distinctBy { it.fid }
+        val combinedSubs = (target.subtitles + src.subtitles)
+            .distinctBy { "${it.provider.ifBlank { "quark" }.lowercase()}:${it.fid}" }
         val distinctSeasons = combinedFiles.mapNotNull { it.season }.distinct().size
-        val mergedTitle = if (target.isTv && distinctSeasons >= 2 && bestMeta != null && bestMeta.title.isNotBlank()) {
-            metadata.stripSeasonSuffix(bestMeta.title).ifBlank { target.title }
-        } else if (preferSrcMeta && bestMeta != null && bestMeta.title.isNotBlank()) {
-            bestMeta.title
-        } else {
-            target.title
+        val mergedTitle = when {
+            target.manualLocked -> target.title
+            src.manualLocked && src.title.isNotBlank() -> src.title
+            target.isTv && distinctSeasons >= 2 && bestMeta != null && bestMeta.title.isNotBlank() ->
+                metadata.stripSeasonSuffix(bestMeta.title).ifBlank { target.title }
+            preferSrcMeta && bestMeta != null && bestMeta.title.isNotBlank() -> bestMeta.title
+            !MediaParser.hasCjk(target.title) && MediaParser.hasCjk(src.title) -> src.title
+            else -> target.title
         }
         val mergedYear = if (target.isTv) {
             listOfNotNull(target.year, src.year).minOrNull() ?: target.year
         } else {
-            bestMeta?.year ?: target.year
+            bestMeta?.year ?: target.year ?: src.year
         }
+        val bestFirst = combinedFiles.firstOrNull()
         return target.copy(
-            title = if (target.manualLocked) target.title else mergedTitle,
+            title = mergedTitle,
+            altTitle = target.altTitle.ifBlank { src.altTitle },
             year = mergedYear,
+            provider = bestFirst?.provider?.ifBlank { target.provider } ?: target.provider,
             meta = bestMeta,
             coverLocal = bestCoverLocal,
             coverRemote = bestCoverRemote,
             files = combinedFiles,
-            defaultFid = combinedFiles.firstOrNull()?.fid ?: target.defaultFid,
+            defaultFid = bestFirst?.fid ?: target.defaultFid,
             subtitles = combinedSubs,
             defaultSubtitle = combinedSubs.firstOrNull()?.fid ?: target.defaultSubtitle,
             manualLocked = target.manualLocked || src.manualLocked

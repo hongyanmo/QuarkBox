@@ -3,7 +3,13 @@ package com.quarkbox.app.ui.components
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
@@ -11,7 +17,11 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -57,10 +67,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -167,37 +181,162 @@ fun PosterCard(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(targetValue = if (pressed) 0.96f else 1f, label = "cardScale")
+    val hovered by interaction.collectIsHoveredAsState()
+    val focused by interaction.collectIsFocusedAsState()
+    val active = hovered || focused
+
+    val cardScale by animateFloatAsState(
+        targetValue = when {
+            pressed -> 0.955f
+            active -> 1.045f
+            else -> 1f
+        },
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "cardScale"
+    )
+    val liftPx by animateFloatAsState(
+        targetValue = if (active && !pressed) -10f else 0f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "cardLift"
+    )
+    val artScale by animateFloatAsState(
+        targetValue = if (active && !pressed) 1.08f else 1f,
+        animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
+        label = "artScale"
+    )
+    val playReveal by animateFloatAsState(
+        targetValue = if (active) 1f else 0f,
+        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+        label = "playReveal"
+    )
+    val sheenSweep by animateFloatAsState(
+        targetValue = if (active) 1.45f else -0.55f,
+        animationSpec = tween(durationMillis = if (active) 560 else 180, easing = FastOutSlowInEasing),
+        label = "sheenSweep"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (active) ObsidianColors.Amber.copy(alpha = 0.92f) else ObsidianColors.Border.copy(alpha = 0.65f),
+        animationSpec = tween(220),
+        label = "cardBorder"
+    )
+    val borderWidth by animateDpAsState(
+        targetValue = if (active) 1.6.dp else 1.dp,
+        animationSpec = tween(200),
+        label = "cardBorderW"
+    )
+    val cardElevation by animateDpAsState(
+        targetValue = if (active && !pressed) 14.dp else 2.dp,
+        animationSpec = tween(240),
+        label = "cardShadow"
+    )
+    val titleColor by animateColorAsState(
+        targetValue = if (active) ObsidianColors.AmberBright else ObsidianColors.TextPrimary,
+        animationSpec = tween(200),
+        label = "titleTint"
+    )
 
     Column(
         modifier = modifier
-            .scale(scale)
+            .graphicsLayer {
+                scaleX = cardScale
+                scaleY = cardScale
+                translationY = liftPx
+            }
+            .hoverable(interactionSource = interaction)
+            .focusable(interactionSource = interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(2f / 3f)
+                .shadow(
+                    elevation = cardElevation,
+                    shape = RoundedCornerShape(12.dp),
+                    ambientColor = if (active) ObsidianColors.Amber.copy(alpha = 0.45f) else Color.Black,
+                    spotColor = if (active) ObsidianColors.Amber.copy(alpha = 0.55f) else Color.Black
+                )
                 .clip(RoundedCornerShape(12.dp))
                 .background(ObsidianColors.Card)
-                .border(1.dp, ObsidianColors.Border.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                .border(borderWidth, borderColor, RoundedCornerShape(12.dp))
         ) {
             PosterArtwork(
                 item = item,
                 store = store,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = artScale
+                        scaleY = artScale
+                    }
+                    .drawWithContent {
+                        drawContent()
+                        if (sheenSweep > -0.4f && sheenSweep < 1.35f) {
+                            val cx = size.width * sheenSweep
+                            val stripeW = size.width * 0.48f
+                            drawRect(
+                                brush = Brush.linearGradient(
+                                    colors = listOf(
+                                        Color.Transparent,
+                                        Color(0x28FFF6DC),
+                                        Color(0x14F59E0B),
+                                        Color.Transparent
+                                    ),
+                                    start = Offset(cx - stripeW, 0f),
+                                    end = Offset(cx + stripeW * 0.6f, size.height)
+                                )
+                            )
+                        }
+                    }
             )
 
-            // Subtle bottom vignette for badge legibility
+            // Subtle bottom vignette for badge legibility (deepens gently on hover/focus)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(54.dp)
+                    .height(if (active) 76.dp else 54.dp)
                     .align(Alignment.BottomCenter)
                     .background(
-                        Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC06070A)))
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.Transparent,
+                                Color(if (active) 0xE606070A else 0xCC06070A)
+                            )
+                        )
                     )
             )
+
+            // Center Play FAB reveal on hover / focus (mouse, trackpad, keyboard, remote)
+            if (playReveal > 0.02f) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .graphicsLayer {
+                            alpha = playReveal
+                            val s = 0.72f + 0.28f * playReveal
+                            scaleX = s
+                            scaleY = s
+                        }
+                        .size(44.dp)
+                        .shadow(10.dp, CircleShape, spotColor = ObsidianColors.Amber)
+                        .clip(CircleShape)
+                        .background(ObsidianColors.Amber.copy(alpha = 0.94f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = "播放",
+                        tint = ObsidianColors.OnAmber,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+            }
 
             // Top-left quality badge (4K / 2K / HDR)
             val qLabel = when {
@@ -255,21 +394,49 @@ fun PosterCard(
                 }
             }
 
-            // Bottom-left TV episode count
-            if (item.isTv && item.files.size > 1) {
+            // Bottom-left TV episode count (uses distinctEpisodeCount for merged dual-cloud series)
+            val epCount = item.distinctEpisodeCount
+            if (item.isTv && epCount > 1) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(horizontal = 7.dp, vertical = 7.dp)
                         .clip(RoundedCornerShape(5.dp))
-                        .background(Color(0xB8090B10))
+                        .background(Color(0xC2090B10))
                         .padding(horizontal = 5.dp, vertical = 2.dp)
                 ) {
                     Text(
-                        text = "全 ${item.files.size} 集",
+                        text = "全 $epCount 集",
                         color = ObsidianColors.TextPrimary,
                         fontSize = 9.5.sp,
                         fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+
+            // Bottom-right dual-cloud / 115 provider badge
+            val provBadge = item.providerBadgeLabel
+            if (provBadge.isNotBlank()) {
+                val isDual = item.hasMultipleProviders
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(horizontal = 7.dp, vertical = 7.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(if (isDual) Color(0xDC2A1F0B) else Color(0xCC0D1B2E))
+                        .border(
+                            0.8.dp,
+                            if (isDual) ObsidianColors.Amber.copy(alpha = 0.65f) else Color(0xFF38BDF8).copy(alpha = 0.55f),
+                            RoundedCornerShape(5.dp)
+                        )
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = provBadge,
+                        color = if (isDual) ObsidianColors.AmberBright else Color(0xFF7DD3FC),
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
                     )
                 }
             }
@@ -296,7 +463,7 @@ fun PosterCard(
         Spacer(Modifier.height(7.dp))
         Text(
             text = item.title,
-            color = ObsidianColors.TextPrimary,
+            color = titleColor,
             style = MaterialTheme.typography.titleMedium.copy(fontSize = 13.5.sp),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
@@ -327,12 +494,50 @@ fun ContinueWatchingCard(
     onOpenDetail: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val hovered by interaction.collectIsHoveredAsState()
+    val focused by interaction.collectIsFocusedAsState()
+    val active = hovered || focused
+
+    val cardScale by animateFloatAsState(
+        targetValue = when {
+            pressed -> 0.97f
+            active -> 1.025f
+            else -> 1f
+        },
+        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
+        label = "cwScale"
+    )
+    val artScale by animateFloatAsState(
+        targetValue = if (active) 1.08f else 1f,
+        animationSpec = tween(320, easing = FastOutSlowInEasing),
+        label = "cwArtScale"
+    )
+    val playScale by animateFloatAsState(
+        targetValue = if (active) 1.14f else 1f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
+        label = "cwPlayScale"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (active) ObsidianColors.Amber.copy(alpha = 0.85f) else ObsidianColors.Border,
+        animationSpec = tween(200),
+        label = "cwBorder"
+    )
+
     Surface(
         onClick = onPlay,
+        interactionSource = interaction,
         shape = RoundedCornerShape(14.dp),
         color = ObsidianColors.SurfaceElevated,
-        border = BorderStroke(1.dp, ObsidianColors.Border),
+        border = BorderStroke(if (active) 1.4.dp else 1.dp, borderColor),
         modifier = modifier
+            .graphicsLayer {
+                scaleX = cardScale
+                scaleY = cardScale
+                translationY = if (active && !pressed) -5f else 0f
+            }
+            .hoverable(interactionSource = interaction)
     ) {
         Row(
             modifier = Modifier
@@ -344,23 +549,30 @@ fun ContinueWatchingCard(
                 modifier = Modifier
                     .width(72.dp)
                     .fillMaxHeight()
+                    .clip(RoundedCornerShape(topStart = 14.dp, bottomStart = 14.dp))
             ) {
                 PosterArtwork(
                     item = item,
                     store = store,
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = artScale
+                            scaleY = artScale
+                        }
                 )
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color(0x40000000)),
+                        .background(Color(if (active) 0x26000000 else 0x40000000)),
                     contentAlignment = Alignment.Center
                 ) {
                     Box(
                         modifier = Modifier
+                            .scale(playScale)
                             .size(32.dp)
                             .clip(CircleShape)
-                            .background(ObsidianColors.Amber.copy(alpha = 0.92f)),
+                            .background(ObsidianColors.Amber.copy(alpha = 0.94f)),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -382,12 +594,28 @@ fun ContinueWatchingCard(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = item.title,
-                        color = ObsidianColors.TextPrimary,
+                        color = if (active) ObsidianColors.AmberBright else ObsidianColors.TextPrimary,
                         style = MaterialTheme.typography.titleMedium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
+                    if (item.hasMultipleProviders) {
+                        Spacer(Modifier.width(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(ObsidianColors.AmberDim)
+                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                        ) {
+                            Text(
+                                text = "双源",
+                                color = ObsidianColors.AmberBright,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = onOpenDetail,
                         modifier = Modifier.size(26.dp)
@@ -395,7 +623,7 @@ fun ContinueWatchingCard(
                         Icon(
                             imageVector = Icons.Rounded.Info,
                             contentDescription = "详情",
-                            tint = ObsidianColors.TextMuted,
+                            tint = if (active) ObsidianColors.AmberBright else ObsidianColors.TextMuted,
                             modifier = Modifier.size(16.dp)
                         )
                     }
@@ -481,10 +709,13 @@ fun HeroCarousel(
                 modifier = Modifier.fillMaxSize()
             ) { page ->
                 val item = items[page]
+                val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
+                    .coerceIn(-1f, 1f)
                 HeroSlide(
                     item = item,
                     store = store,
                     isWide = adaptive.sizeClass != ScreenSizeClass.COMPACT,
+                    pageOffset = pageOffset,
                     onPlay = { onPlay(item) },
                     onDetail = { onDetail(item) }
                 )
@@ -500,15 +731,22 @@ fun HeroCarousel(
                 ) {
                     repeat(items.size) { idx ->
                         val active = idx == pagerState.currentPage
+                        val dotW by animateDpAsState(
+                            targetValue = if (active) 22.dp else 6.dp,
+                            animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessLow),
+                            label = "dotW"
+                        )
+                        val dotColor by animateColorAsState(
+                            targetValue = if (active) ObsidianColors.Amber else Color.White.copy(alpha = 0.35f),
+                            animationSpec = tween(220),
+                            label = "dotColor"
+                        )
                         Box(
                             modifier = Modifier
                                 .height(6.dp)
-                                .width(if (active) 20.dp else 6.dp)
+                                .width(dotW)
                                 .clip(CircleShape)
-                                .background(
-                                    if (active) ObsidianColors.Amber
-                                    else Color.White.copy(alpha = 0.35f)
-                                )
+                                .background(dotColor)
                         )
                     }
                 }
@@ -522,21 +760,31 @@ private fun HeroSlide(
     item: MediaItem,
     store: AppStore,
     isWide: Boolean,
+    pageOffset: Float = 0f,
     onPlay: () -> Unit,
     onDetail: () -> Unit
 ) {
+    val absOffset = abs(pageOffset).coerceIn(0f, 1f)
+    val contentAlpha = (1f - absOffset * 0.45f).coerceIn(0.35f, 1f)
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .clickable(onClick = onDetail)
     ) {
-        // Blurred ambient cinema backdrop
+        // Blurred ambient cinema backdrop with subtle parallax scale
         PosterArtwork(
             item = item,
             store = store,
             contentScale = ContentScale.Crop,
             modifier = Modifier
                 .fillMaxSize()
+                .graphicsLayer {
+                    val s = 1.06f + absOffset * 0.06f
+                    scaleX = s
+                    scaleY = s
+                    translationX = pageOffset * 48f
+                }
                 .blur(if (isWide) 24.dp else 14.dp)
         )
 
@@ -567,6 +815,10 @@ private fun HeroSlide(
         Row(
             modifier = Modifier
                 .fillMaxSize()
+                .graphicsLayer {
+                    alpha = contentAlpha
+                    translationX = -pageOffset * 26f
+                }
                 .padding(horizontal = if (isWide) 28.dp else 18.dp, vertical = 20.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(20.dp)
@@ -576,8 +828,13 @@ private fun HeroSlide(
                     modifier = Modifier
                         .fillMaxHeight()
                         .aspectRatio(2f / 3f)
+                        .graphicsLayer {
+                            val s = 1f - absOffset * 0.06f
+                            scaleX = s
+                            scaleY = s
+                        }
                         .clip(RoundedCornerShape(14.dp))
-                        .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(14.dp))
+                        .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(14.dp))
                 ) {
                     PosterArtwork(item = item, store = store, modifier = Modifier.fillMaxSize())
                 }
@@ -621,8 +878,14 @@ private fun HeroSlide(
                     if (item.bestQuality.label.isNotBlank()) {
                         MetaPill(item.bestQuality.label)
                     }
-                    if (item.isTv && item.files.size > 1) {
-                        MetaPill("全 ${item.files.size} 集")
+                    val epTotal = item.distinctEpisodeCount
+                    if (item.isTv && epTotal > 1) {
+                        MetaPill("全 $epTotal 集")
+                    }
+                    if (item.hasMultipleProviders) {
+                        MetaPill("夸克 · 115 双源", accent = true)
+                    } else if (item.has115) {
+                        MetaPill("115 网盘")
                     }
                 }
 

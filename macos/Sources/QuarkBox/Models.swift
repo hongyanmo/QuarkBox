@@ -146,6 +146,46 @@ public struct MediaItem: Identifiable, Equatable, Sendable {
         if let found = files.first(where: { $0.fid == defaultFid }) { return found }
         return files.first
     }
+
+    public var hasQuark: Bool {
+        if !files.isEmpty { return files.contains { $0.provider.lowercased() != "115" } }
+        return provider.lowercased() != "115"
+    }
+
+    public var has115: Bool {
+        if !files.isEmpty { return files.contains { $0.provider.lowercased() == "115" } }
+        return provider.lowercased() == "115"
+    }
+
+    public var hasMultipleProviders: Bool { hasQuark && has115 }
+
+    public var providerBadgeLabel: String {
+        if hasQuark && has115 { return "夸克 · 115" }
+        if has115 { return "115" }
+        return ""
+    }
+
+    public var distinctEpisodeCount: Int {
+        guard kind == "tv", !files.isEmpty else { return files.count }
+        var seen = Set<String>()
+        var unnumbered = 0
+        for f in files {
+            if let ep = f.episode { seen.insert("\(f.season ?? 1):\(ep)") }
+            else { unnumbered += 1 }
+        }
+        return seen.count + unnumbered
+    }
+
+    public func displayFiles(providerFilter: String = "all") -> [MediaFile] {
+        let pool: [MediaFile]
+        switch providerFilter.lowercased() {
+        case "115": pool = files.filter { $0.provider.lowercased() == "115" }
+        case "quark": pool = files.filter { $0.provider.lowercased() != "115" }
+        default: pool = files
+        }
+        if kind != "tv" || providerFilter.lowercased() != "all" { return pool }
+        return MediaParser.collapseBestEpisodeAcrossProviders(pool)
+    }
 }
 
 public struct FileProgress: Equatable {

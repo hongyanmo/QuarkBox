@@ -419,6 +419,38 @@ namespace QuarkBoxNative
             MpvApi.mpv_set_property(_mpv, MpvApi.Utf8Z("speed"), MpvApi.MPV_FORMAT_DOUBLE, ref s);
         }
 
+        public void SetBrightness(double val) { SetDouble("brightness", Math.Max(-100, Math.Min(100, val))); }
+        public void SetContrast(double val) { SetDouble("contrast", Math.Max(-100, Math.Min(100, val))); }
+        public void SetSaturation(double val) { SetDouble("saturation", Math.Max(-100, Math.Min(100, val))); }
+        public void SetGamma(double val) { SetDouble("gamma", Math.Max(-100, Math.Min(100, val))); }
+
+        public void SetAspectMode(string mode)
+        {
+            if (!IsReady) return;
+            string m = (mode ?? "auto").ToLowerInvariant();
+            if (m == "fill")
+            {
+                MpvApi.mpv_set_property_string(_mpv, MpvApi.Utf8Z("video-aspect-override"), MpvApi.Utf8Z("-1"));
+                SetDouble("panscan", 1.0);
+            }
+            else if (m == "16:9" || m == "4:3" || m == "21:9")
+            {
+                MpvApi.mpv_set_property_string(_mpv, MpvApi.Utf8Z("video-aspect-override"), MpvApi.Utf8Z(m));
+                SetDouble("panscan", 0.0);
+            }
+            else
+            {
+                MpvApi.mpv_set_property_string(_mpv, MpvApi.Utf8Z("video-aspect-override"), MpvApi.Utf8Z("-1"));
+                SetDouble("panscan", 0.0);
+            }
+        }
+
+        public void SetHwdec(bool enabled)
+        {
+            if (!IsReady) return;
+            MpvApi.mpv_set_property_string(_mpv, MpvApi.Utf8Z("hwdec"), MpvApi.Utf8Z(enabled ? "auto-safe" : "no"));
+        }
+
         public void SetDouble(string prop, double val)
         {
             if (!IsReady) return;

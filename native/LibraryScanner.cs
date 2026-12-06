@@ -88,7 +88,7 @@ namespace QuarkBoxNative
 
                 string rootName = useRoots.Count == 1 ? useRoots[0].Name : "多个目录";
                 var grpRes = MediaParser.GroupMediaWithIntent(videos, subs, rootName, true);
-                var grouped = grpRes.Items;
+                var grouped = MergeDuplicateItemsByMeta(grpRes.Items);
                 int noiseCount = grpRes.FilteredNoiseCount;
 
                 // Self-healing metadata preservation + 100% permanent protection for ManualLocked items!
@@ -231,10 +231,54 @@ namespace QuarkBoxNative
 
         public static List<MediaItem> MergeDuplicateItemsByMeta(List<MediaItem> items)
         {
-            // Pass 1: Sibling obfuscated mask unification (e.g. unmatched `是II相` S1 1986 merges into matched `是，首相` S2 1987!)
+            if (items == null || items.Count <= 1) return items ?? new List<MediaItem>();
+
+            // Pass 0: Title / RawTitle / AltTitle + compatible-year unification
+            // Merges identical movies/shows across Quark + 115 even before metadata scraping,
+            // or when one cloud copy carries a release year (`盗梦空间 (2010)`) and the other omits it (`盗梦空间`),
+            // or when one uses English (`Inception`) and the other is bilingual (`盗梦空间 Inception`).
             var absorbed = new HashSet<MediaItem>();
-            var matchedItems = items.FindAll(delegate(MediaItem x) { return x.Meta != null && !string.IsNullOrEmpty(x.Meta.Title); });
-            foreach (var unmatched in items)
+            var titleWork = new List<MediaItem>(items);
+            for (int i = 0; i < titleWork.Count; i++)
+            {
+                var a = titleWork[i];
+                if (absorbed.Contains(a)) continue;
+                var keysA = ExtractComparableTitleKeys(a);
+                if (keysA.Count == 0) continue;
+
+                for (int j = i + 1; j < titleWork.Count; j++)
+                {
+                    var b = titleWork[j];
+                    if (absorbed.Contains(b) || a.Kind != b.Kind) continue;
+                    // Never force-merge two items with distinct verified Douban IDs and distant years (remakes)
+                    if (a.Meta != null && b.Meta != null &&
+                        a.Meta.Source == "douban" && b.Meta.Source == "douban" &&
+                        !string.IsNullOrEmpty(a.Meta.DoubanId) && !string.IsNullOrEmpty(b.Meta.DoubanId) &&
+                        !string.Equals(a.Meta.DoubanId, b.Meta.DoubanId, StringComparison.OrdinalIgnoreCase) &&
+                        a.Year.HasValue && b.Year.HasValue && Math.Abs(a.Year.Value - b.Year.Value) >= 3)
+                        continue;
+
+                    if (!AreYearsCompatibleForMerge(a, b)) continue;
+                    var keysB = ExtractComparableTitleKeys(b);
+                    bool titleMatch = false;
+                    foreach (var ka in keysA)
+                    {
+                        if (keysB.Contains(ka)) { titleMatch = true; break; }
+                    }
+                    if (!titleMatch) continue;
+
+                    MergeIntoTarget(a, b);
+                    foreach (var kb in keysB) keysA.Add(kb);
+                    absorbed.Add(b);
+                }
+            }
+
+            var afterTitle = titleWork.FindAll(delegate(MediaItem x) { return !absorbed.Contains(x); });
+            absorbed.Clear();
+
+            // Pass 1: Sibling obfuscated mask unification (e.g. unmatched `是II相` S1 1986 merges into matched `是，首相` S2 1987!)
+            var matchedItems = afterTitle.FindAll(delegate(MediaItem x) { return x.Meta != null && !string.IsNullOrEmpty(x.Meta.Title); });
+            foreach (var unmatched in afterTitle)
             {
                 if (unmatched.Meta != null) continue;
                 string raw = !string.IsNullOrWhiteSpace(unmatched.RawTitle) ? unmatched.RawTitle : unmatched.Title;
@@ -243,7 +287,7 @@ namespace QuarkBoxNative
                     if (target.Kind != unmatched.Kind) continue;
                     if (!MetadataService.MatchesWildcardMask(raw, target.Meta.Title)) continue;
                     if (unmatched.Year.HasValue && target.Year.HasValue && Math.Abs(unmatched.Year.Value - target.Year.Value) > 6) continue;
-                    if (unmatched.Kind == "tv" && HasSeasonOverlap(target, unmatched)) continue;
+                    if (unmatched.Kind == "tv" && HasSeasonOverlap(target, unmatched) && !HasDifferentCloudProvider(target, unmatched)) continue;
 
                     MergeIntoTarget(target, unmatched);
                     absorbed.Add(unmatched);
@@ -251,50 +295,131 @@ namespace QuarkBoxNative
                 }
             }
 
-            // Pass 2: Merge matched items sharing the exact same DoubanId OR multi-season TV sharing the exact same base series title
+            // Pass 2: Merge matched items sharing the exact same DoubanId, OR same normalized Meta.Title / Meta.OriginalTitle
+            // across different metadata engines (Douban vs Maoyan) or across different clouds (Quark + 115)!
             var byMetaId = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
-            var byTvSeriesTitle = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
+            var byCanonicalTitle = new Dictionary<string, List<MediaItem>>(StringComparer.OrdinalIgnoreCase);
             var outList = new List<MediaItem>();
 
-            foreach (var it in items)
+            foreach (var it in afterTitle)
             {
                 if (absorbed.Contains(it)) continue;
                 string mid = it.Meta != null ? (it.Meta.DoubanId ?? "") : "";
-                if (string.IsNullOrEmpty(mid))
-                {
-                    outList.Add(it);
-                    continue;
-                }
+                string mk = !string.IsNullOrEmpty(mid) ? (it.Kind + ":" + mid) : "";
 
-                string mk = it.Kind + ":" + mid;
-                MediaItem existing;
-                if (byMetaId.TryGetValue(mk, out existing))
+                if (!string.IsNullOrEmpty(mk))
                 {
-                    MergeIntoTarget(existing, it);
-                    continue;
-                }
-
-                // Multi-season TV merge (e.g. `是，首相 第一季` (1441948, S1 1986) + `是，首相 第二季` (5359940, S2 1987))
-                if (it.Kind == "tv" && it.Meta != null && !string.IsNullOrEmpty(it.Meta.Title))
-                {
-                    string baseSeries = MediaParser.NormalizeKey(MetadataService.StripSeasonSuffix(it.Meta.Title));
-                    MediaItem tvTarget;
-                    if (baseSeries.Length >= 2 && byTvSeriesTitle.TryGetValue(baseSeries, out tvTarget) &&
-                        !HasSeasonOverlap(tvTarget, it) &&
-                        (!tvTarget.Year.HasValue || !it.Year.HasValue || Math.Abs(tvTarget.Year.Value - it.Year.Value) <= 8))
+                    MediaItem existing;
+                    if (byMetaId.TryGetValue(mk, out existing))
                     {
-                        MergeIntoTarget(tvTarget, it);
-                        byMetaId[mk] = tvTarget;
+                        MergeIntoTarget(existing, it);
                         continue;
                     }
-                    if (baseSeries.Length >= 2 && !byTvSeriesTitle.ContainsKey(baseSeries))
-                        byTvSeriesTitle[baseSeries] = it;
                 }
 
-                byMetaId[mk] = it;
+                // Cross-source / Cross-cloud canonical title match (handles Douban vs Maoyan ID mismatch & Quark+115 overlap!)
+                var canonKeys = ExtractCanonicalMetaKeys(it);
+                MediaItem canonTarget = null;
+                foreach (var ck in canonKeys)
+                {
+                    List<MediaItem> bucket;
+                    if (!byCanonicalTitle.TryGetValue(ck, out bucket)) continue;
+                    foreach (var cand in bucket)
+                    {
+                        if (cand.Kind != it.Kind) continue;
+                        if (!AreYearsCompatibleForMerge(cand, it)) continue;
+                        if (it.Kind == "tv" && HasSeasonOverlap(cand, it) && !HasDifferentCloudProvider(cand, it))
+                        {
+                            // Same cloud & overlapping seasons: still merge if exact same meta title (e.g. duplicate copies across folders)
+                            string mtA = cand.Meta != null ? MediaParser.NormalizeKey(MetadataService.StripSeasonSuffix(cand.Meta.Title)) : "";
+                            string mtB = it.Meta != null ? MediaParser.NormalizeKey(MetadataService.StripSeasonSuffix(it.Meta.Title)) : "";
+                            if (mtA.Length < 2 || mtA != mtB) continue;
+                        }
+                        canonTarget = cand;
+                        break;
+                    }
+                    if (canonTarget != null) break;
+                }
+
+                if (canonTarget != null)
+                {
+                    MergeIntoTarget(canonTarget, it);
+                    if (!string.IsNullOrEmpty(mk) && !byMetaId.ContainsKey(mk)) byMetaId[mk] = canonTarget;
+                    continue;
+                }
+
+                if (!string.IsNullOrEmpty(mk)) byMetaId[mk] = it;
+                foreach (var ck in canonKeys)
+                {
+                    List<MediaItem> bucket;
+                    if (!byCanonicalTitle.TryGetValue(ck, out bucket))
+                    {
+                        bucket = new List<MediaItem>();
+                        byCanonicalTitle[ck] = bucket;
+                    }
+                    bucket.Add(it);
+                }
                 outList.Add(it);
             }
             return outList;
+        }
+
+        private static bool AreYearsCompatibleForMerge(MediaItem a, MediaItem b)
+        {
+            int? ya = a.Year ?? (a.Meta != null ? a.Meta.Year : null);
+            int? yb = b.Year ?? (b.Meta != null ? b.Meta.Year : null);
+            if (!ya.HasValue || !yb.HasValue) return true;
+            int maxDiff = a.Kind == "tv" ? 8 : 1;
+            return Math.Abs(ya.Value - yb.Value) <= maxDiff;
+        }
+
+        private static bool HasDifferentCloudProvider(MediaItem a, MediaItem b)
+        {
+            return (a.HasQuark && b.Has115) || (a.Has115 && b.HasQuark);
+        }
+
+        private static HashSet<string> ExtractComparableTitleKeys(MediaItem item)
+        {
+            var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Action<string, int> add = delegate(string raw, int minLen)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) return;
+                string k = MediaParser.NormalizeKey(MetadataService.StripSeasonSuffix(raw));
+                if (k.Length >= minLen) keys.Add(k);
+            };
+            add(item.Title, 2);
+            add(item.RawTitle, 2);
+            add(item.AltTitle, 3);
+            if (item.Meta != null)
+            {
+                add(item.Meta.Title, 2);
+                add(item.Meta.OriginalTitle, 4);
+            }
+            return keys;
+        }
+
+        private static List<string> ExtractCanonicalMetaKeys(MediaItem item)
+        {
+            var keys = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Action<string, int> add = delegate(string raw, int minLen)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) return;
+                string k = MediaParser.NormalizeKey(MetadataService.StripSeasonSuffix(raw));
+                if (k.Length >= minLen)
+                {
+                    string typed = item.Kind + ":" + k;
+                    if (seen.Add(typed)) keys.Add(typed);
+                }
+            };
+            if (item.Meta != null)
+            {
+                add(item.Meta.Title, 2);
+                add(item.Meta.OriginalTitle, 4);
+            }
+            add(item.Title, 2);
+            add(item.AltTitle, 4);
+            return keys;
         }
 
         private static bool HasSeasonOverlap(MediaItem a, MediaItem b)
@@ -307,9 +432,14 @@ namespace QuarkBoxNative
 
         private static void MergeIntoTarget(MediaItem target, MediaItem src)
         {
-            var seenFids = new HashSet<string>();
-            foreach (var f in target.Files) seenFids.Add(f.Fid);
-            foreach (var f in src.Files) if (seenFids.Add(f.Fid)) target.Files.Add(f);
+            var seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var f in target.Files)
+                seenFiles.Add((string.IsNullOrEmpty(f.Provider) ? "quark" : f.Provider) + ":" + f.Fid);
+            foreach (var f in src.Files)
+            {
+                string fk = (string.IsNullOrEmpty(f.Provider) ? "quark" : f.Provider) + ":" + f.Fid;
+                if (seenFiles.Add(fk)) target.Files.Add(f);
+            }
 
             if (src.Meta != null && (target.Meta == null ||
                 (src.Meta.Source == "douban" && target.Meta.Source != "douban") ||
@@ -319,6 +449,8 @@ namespace QuarkBoxNative
                 if (!string.IsNullOrEmpty(src.Cover)) target.Cover = src.Cover;
                 if (!string.IsNullOrEmpty(src.CoverRemote)) target.CoverRemote = src.CoverRemote;
             }
+            if (string.IsNullOrEmpty(target.AltTitle) && !string.IsNullOrEmpty(src.AltTitle))
+                target.AltTitle = src.AltTitle;
 
             if (target.Kind == "tv")
             {
@@ -329,29 +461,59 @@ namespace QuarkBoxNative
                     if (sa != sb) return sa.CompareTo(sb);
                     int ea = a.Episode ?? 0, eb = b.Episode ?? 0;
                     if (ea != eb) return ea.CompareTo(eb);
+                    int sc = MediaParser.ScoreTvEditionFile(b).CompareTo(MediaParser.ScoreTvEditionFile(a));
+                    if (sc != 0) return sc;
                     return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
                 });
 
                 var seasons = new HashSet<int>();
                 foreach (var f in target.Files) if (f.Season.HasValue) seasons.Add(f.Season.Value);
-                if (seasons.Count >= 2 && target.Meta != null && !string.IsNullOrWhiteSpace(target.Meta.Title))
+                if (!target.ManualLocked && seasons.Count >= 2 && target.Meta != null && !string.IsNullOrWhiteSpace(target.Meta.Title))
                 {
                     string stripped = MetadataService.StripSeasonSuffix(target.Meta.Title);
                     if (!string.IsNullOrWhiteSpace(stripped)) target.Title = stripped;
+                }
+                else if (!target.ManualLocked && !MediaParser.HasCjk(target.Title) && MediaParser.HasCjk(src.Title))
+                {
+                    target.Title = src.Title;
                 }
                 if (src.Year.HasValue && (!target.Year.HasValue || src.Year.Value < target.Year.Value))
                     target.Year = src.Year;
             }
             else
             {
-                target.Files.Sort(delegate(MediaFile a, MediaFile b) { return b.Size.CompareTo(a.Size); });
+                target.Files.Sort(delegate(MediaFile a, MediaFile b)
+                {
+                    int sc = MediaParser.ScoreTvEditionFile(b).CompareTo(MediaParser.ScoreTvEditionFile(a));
+                    if (sc != 0) return sc;
+                    return b.Size.CompareTo(a.Size);
+                });
+                if (!target.ManualLocked && !MediaParser.HasCjk(target.Title) && MediaParser.HasCjk(src.Title))
+                    target.Title = src.Title;
+                if (!target.Year.HasValue && src.Year.HasValue)
+                    target.Year = src.Year;
             }
 
-            if (target.Files.Count > 0) target.DefaultFid = target.Files[0].Fid;
+            if (src.ManualLocked)
+            {
+                target.ManualLocked = true;
+                if (!string.IsNullOrWhiteSpace(src.Title)) target.Title = src.Title;
+            }
 
-            var seenSubs = new HashSet<string>();
-            foreach (var s in target.Subtitles) seenSubs.Add(s.Fid);
-            foreach (var s in src.Subtitles) if (seenSubs.Add(s.Fid)) target.Subtitles.Add(s);
+            if (target.Files.Count > 0)
+            {
+                target.DefaultFid = target.Files[0].Fid;
+                target.Provider = string.IsNullOrEmpty(target.Files[0].Provider) ? "quark" : target.Files[0].Provider;
+            }
+
+            var seenSubs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var s in target.Subtitles)
+                seenSubs.Add((string.IsNullOrEmpty(s.Provider) ? "quark" : s.Provider) + ":" + s.Fid);
+            foreach (var s in src.Subtitles)
+            {
+                string sk = (string.IsNullOrEmpty(s.Provider) ? "quark" : s.Provider) + ":" + s.Fid;
+                if (seenSubs.Add(sk)) target.Subtitles.Add(s);
+            }
             if (string.IsNullOrEmpty(target.DefaultSubtitle) && target.Subtitles.Count > 0)
                 target.DefaultSubtitle = target.Subtitles[0].Fid;
         }
