@@ -1497,7 +1497,7 @@ namespace QuarkBoxNative
                 _mpv.SetSubScale(_subScale);
                 _mpv.SetSubDelay(_subDelay);
                 UpdateSubBtnState();
-                string shortTitle = System.IO.Path.GetFileNameWithoutExtension(sub.Name);
+                string shortTitle = MediaParser.SafeGetFileNameWithoutExtension(sub.Name);
                 if (shortTitle.Length > 24) shortTitle = shortTitle.Substring(0, 24) + "…";
                 ShowToast(silent ? ("已自动匹配在线字幕：" + shortTitle) : ("已切换在线字幕：" + shortTitle));
             }
@@ -1754,7 +1754,7 @@ namespace QuarkBoxNative
                         _mpv.SetSubScale(_subScale);
                         _mpv.SetSubDelay(_subDelay);
                         UpdateSubBtnState();
-                        string shortTitle = System.IO.Path.GetFileNameWithoutExtension(_onlineSubs[idx].Name);
+                        string shortTitle = MediaParser.SafeGetFileNameWithoutExtension(_onlineSubs[idx].Name);
                         if (shortTitle.Length > 24) shortTitle = shortTitle.Substring(0, 24) + "…";
                         ShowToast("已自动匹配在线字幕：" + shortTitle);
                         if (cachedHs != "0")
@@ -1902,7 +1902,7 @@ namespace QuarkBoxNative
                 _mpv.SetSubScale(_subScale);
                 _mpv.SetSubDelay(_subDelay);
                 UpdateSubBtnState();
-                ShowToast(silent ? ("已加载字幕：" + System.IO.Path.GetFileNameWithoutExtension(sub.Name)) : ("已切换字幕：" + System.IO.Path.GetFileNameWithoutExtension(sub.Name)));
+                ShowToast(silent ? ("已加载字幕：" + MediaParser.SafeGetFileNameWithoutExtension(sub.Name)) : ("已切换字幕：" + MediaParser.SafeGetFileNameWithoutExtension(sub.Name)));
             }
             catch (Exception ex)
             {
@@ -2195,9 +2195,10 @@ namespace QuarkBoxNative
         private void ApplySubPosition()
         {
             bool external = IsExternalSubtitleActive() && (!_reattachSubPending || _selectedSubIsExternal);
-            _mpv.SetSubPos(external ? _subPos : 100.0);
-            _mpv.SetSubAlignX(external ? _subAlignX : "center");
-            if (external && (Math.Abs(_subPos - 100.0) > 0.5 || _subAlignX != "center"))
+            bool anySubPos = _subEnabled && (external || !_reattachSubPending);
+            _mpv.SetSubPos(anySubPos ? _subPos : 100.0);
+            _mpv.SetSubAlignX(anySubPos ? _subAlignX : "center");
+            if (anySubPos && (Math.Abs(_subPos - 100.0) > 0.5 || _subAlignX != "center"))
                 _mpv.SetSubAssOverride("force");
             else
                 _mpv.SetSubAssOverride("no");
@@ -2212,7 +2213,7 @@ namespace QuarkBoxNative
 
         private void TuneSubPosition(double delta)
         {
-            if (!IsExternalSubtitleActive()) return;
+            if (!_subEnabled) return;
             _subPos = MpvVideoHost.ClampSubPos(_subPos + delta);
             ApplySubPosition();
             SaveSubPosition();
@@ -2221,7 +2222,7 @@ namespace QuarkBoxNative
 
         private void ResetSubPosition()
         {
-            if (!IsExternalSubtitleActive()) return;
+            if (!IsExternalSubtitleActive() && !_subEnabled) return;
             _subPos = 100.0;
             _subAlignX = "center";
             ApplySubPosition();
@@ -3015,7 +3016,7 @@ namespace QuarkBoxNative
                 var lcs = cs;
                 bool active = _subEnabled && _activeCloudSubFid == lcs.Fid && anyActive;
                 int sc = MediaParser.ScoreSubtitleForFile(lcs, _file, isTvItem);
-                string shortName = System.IO.Path.GetFileNameWithoutExtension(lcs.Name);
+                string shortName = MediaParser.SafeGetFileNameWithoutExtension(lcs.Name);
                 string tag = (isTvItem && sc >= 450 ? "本集 · " : "网盘 · ") + lcs.Ext.ToUpperInvariant();
                 AddPopupItem(shortName, tag, active, async delegate
                 {
@@ -3060,7 +3061,7 @@ namespace QuarkBoxNative
                 {
                     var los = _onlineSubs[oi];
                     bool active = _subEnabled && _activeOnlineSubUrl == los.Url && anyActive;
-                    string shortName = System.IO.Path.GetFileNameWithoutExtension(los.Name);
+                    string shortName = MediaParser.SafeGetFileNameWithoutExtension(los.Name);
                     string tag = "在线 · " + los.Language + " · " + los.Ext.ToUpperInvariant();
                     AddPopupItem(shortName, tag, active, async delegate
                     {
@@ -3120,7 +3121,7 @@ namespace QuarkBoxNative
                 }));
 
             bool external = IsExternalSubtitleActive();
-            if (external)
+            if (external || anyActive)
             {
                 _popupContent.Children.Add(BuildTuneRow("位置", Math.Round(_subPos) + "%",
                     delegate { TuneSubPosition(-5.0); }, delegate { TuneSubPosition(5.0); }));

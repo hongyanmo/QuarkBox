@@ -1099,7 +1099,8 @@ namespace QuarkBoxNative
                     if (restartForUpdate)
                     {
                         try { _scanner.Cancel(); } catch { }
-                        Application.Current.Shutdown();
+                        try { Application.Current.Shutdown(); } catch { }
+                        Environment.Exit(0);
                     }
                 }
             }

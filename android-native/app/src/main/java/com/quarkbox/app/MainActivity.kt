@@ -315,20 +315,6 @@ private fun QuarkBoxRootApp(remoteDetected: Boolean = false) {
         triggerCheckUpdate(silent = true)
     }
 
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                val now = System.currentTimeMillis()
-                if (lastAutoCheckMs > 0L && now - lastAutoCheckMs >= 6L * 3600L * 1000L) {
-                    triggerCheckUpdate(silent = true)
-                }
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
     fun installApkIfPermitted(apk: File) {
         if (!UpdateService.canInstallPackages(context)) {
             updateNeedPerm = true
@@ -338,6 +324,25 @@ private fun QuarkBoxRootApp(remoteDetected: Boolean = false) {
             runCatching { UpdateService.launchApkInstaller(context, apk) }
                 .onFailure { updateError = "无法调起系统安装器：${it.message}" }
         }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val pendingApk = downloadedApk
+                if (updateNeedPerm && pendingApk != null && pendingApk.exists() && UpdateService.canInstallPackages(context)) {
+                    updateNeedPerm = false
+                    installApkIfPermitted(pendingApk)
+                }
+                val now = System.currentTimeMillis()
+                if (lastAutoCheckMs > 0L && now - lastAutoCheckMs >= 6L * 3600L * 1000L) {
+                    triggerCheckUpdate(silent = true)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // Silently refresh account info & pull Quark cloud sync snapshot on launch / Quark login

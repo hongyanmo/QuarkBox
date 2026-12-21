@@ -656,7 +656,7 @@ namespace QuarkBoxNative
                 var parts = new List<string>();
                 if (!string.IsNullOrWhiteSpace(Title)) parts.Add(Title.Trim());
                 else if (External && !string.IsNullOrEmpty(ExternalFilename))
-                    parts.Add(System.IO.Path.GetFileNameWithoutExtension(ExternalFilename));
+                    parts.Add(MediaParser.SafeGetFileNameWithoutExtension(ExternalFilename));
                 if (!string.IsNullOrWhiteSpace(Lang)) parts.Add(Lang.ToUpperInvariant());
                 if (parts.Count == 0) parts.Add((Type == "audio" ? "音轨 " : "字幕轨 ") + Id);
                 return string.Join(" · ", parts.ToArray());

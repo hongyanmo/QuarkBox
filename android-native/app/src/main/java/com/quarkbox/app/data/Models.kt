@@ -573,7 +573,8 @@ data class PlayerPrefs(
     val externalPlayerPackage: String = "",
     val preferSoftwareAudio: Boolean = true,
     val audioPassthrough: Boolean = false,
-    val stereoDownmix: Boolean = false,
+    val stereoDownmix: Boolean = true,
+    val stereoDownmixUserSet: Boolean = false,
     val subtitleOffsetXFrac: Float = 0f,
     val subtitleOffsetYFrac: Float = 0f
 ) {
@@ -590,6 +591,7 @@ data class PlayerPrefs(
         put("preferSoftwareAudio", preferSoftwareAudio)
         put("audioPassthrough", audioPassthrough)
         put("stereoDownmix", stereoDownmix)
+        put("stereoDownmixUserSet", stereoDownmixUserSet)
         if (externalPlayerPackage.isNotBlank()) put("externalPlayerPackage", externalPlayerPackage)
     }
 
@@ -599,6 +601,7 @@ data class PlayerPrefs(
 
         fun fromJson(o: JSONObject?): PlayerPrefs {
             if (o == null) return PlayerPrefs()
+            val userSetDownmix = o.optBoolean("stereoDownmixUserSet", false)
             return PlayerPrefs(
                 preferredResolution = o.optString("preferredResolution", "auto"),
                 subtitleSizeSp = o.optDouble("subtitleSizeSp", 18.0).toFloat(),
@@ -612,7 +615,10 @@ data class PlayerPrefs(
                 externalPlayerPackage = o.optString("externalPlayerPackage", ""),
                 preferSoftwareAudio = o.optBoolean("preferSoftwareAudio", true),
                 audioPassthrough = o.optBoolean("audioPassthrough", false),
-                stereoDownmix = o.optBoolean("stereoDownmix", false)
+                // Default ON when upgrading from older builds that defaulted stereoDownmix=false
+                // (fixes silent DTS / 5.1 / 7.1 original streams on Snapdragon 8E5 & phone speakers).
+                stereoDownmix = if (userSetDownmix) o.optBoolean("stereoDownmix", true) else true,
+                stereoDownmixUserSet = userSetDownmix
             )
         }
     }

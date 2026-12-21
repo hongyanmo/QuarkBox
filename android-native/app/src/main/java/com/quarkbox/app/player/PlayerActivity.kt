@@ -260,72 +260,131 @@ private data class EmbeddedTrackOption(
 @OptIn(UnstableApi::class)
 private class StereoDownmixAudioProcessor(@Volatile var enabled: Boolean) : BaseAudioProcessor() {
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
-        if (!enabled || inputAudioFormat.encoding != C.ENCODING_PCM_16BIT || inputAudioFormat.channelCount <= 2) {
+        val enc = inputAudioFormat.encoding
+        if (!enabled || inputAudioFormat.channelCount <= 2 ||
+            (enc != C.ENCODING_PCM_16BIT && enc != C.ENCODING_PCM_FLOAT)
+        ) {
             return AudioProcessor.AudioFormat.NOT_SET
         }
-        return AudioProcessor.AudioFormat(inputAudioFormat.sampleRate, 2, C.ENCODING_PCM_16BIT)
+        return AudioProcessor.AudioFormat(inputAudioFormat.sampleRate, 2, enc)
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
         val ch = inputAudioFormat.channelCount
-        if (ch <= 2 || inputAudioFormat.encoding != C.ENCODING_PCM_16BIT) return
+        val enc = inputAudioFormat.encoding
+        if (ch <= 2 || (enc != C.ENCODING_PCM_16BIT && enc != C.ENCODING_PCM_FLOAT)) return
         val remaining = inputBuffer.remaining()
-        val frameBytes = ch * 2
+        val bytesPerSample = if (enc == C.ENCODING_PCM_FLOAT) 4 else 2
+        val frameBytes = ch * bytesPerSample
         val frames = remaining / frameBytes
         if (frames <= 0) return
 
-        val outBuf = replaceOutputBuffer(frames * 4).order(ByteOrder.LITTLE_ENDIAN)
+        val outBuf = replaceOutputBuffer(frames * 2 * bytesPerSample).order(ByteOrder.LITTLE_ENDIAN)
         val inOrd = inputBuffer.order(ByteOrder.LITTLE_ENDIAN)
-        for (i in 0 until frames) {
-            var left = 0f
-            var right = 0f
-            when (ch) {
-                3 -> {
-                    val fl = inOrd.short.toFloat()
-                    val fr = inOrd.short.toFloat()
-                    val fc = inOrd.short.toFloat()
-                    left = fl + 0.707f * fc
-                    right = fr + 0.707f * fc
-                }
-                4 -> {
-                    val fl = inOrd.short.toFloat()
-                    val fr = inOrd.short.toFloat()
-                    val bl = inOrd.short.toFloat()
-                    val br = inOrd.short.toFloat()
-                    left = fl + 0.707f * bl
-                    right = fr + 0.707f * br
-                }
-                6 -> {
-                    val fl = inOrd.short.toFloat()
-                    val fr = inOrd.short.toFloat()
-                    val fc = inOrd.short.toFloat()
-                    inOrd.short // LFE omitted cleanly for stereo speakers
-                    val bl = inOrd.short.toFloat()
-                    val br = inOrd.short.toFloat()
-                    left = fl + 0.707f * fc + 0.707f * bl
-                    right = fr + 0.707f * fc + 0.707f * br
-                }
-                8 -> {
-                    val fl = inOrd.short.toFloat()
-                    val fr = inOrd.short.toFloat()
-                    val fc = inOrd.short.toFloat()
-                    inOrd.short // LFE
-                    val bl = inOrd.short.toFloat()
-                    val br = inOrd.short.toFloat()
-                    val sl = inOrd.short.toFloat()
-                    val sr = inOrd.short.toFloat()
-                    left = fl + 0.707f * fc + 0.5f * bl + 0.5f * sl
-                    right = fr + 0.707f * fc + 0.5f * br + 0.5f * sr
-                }
-                else -> {
-                    for (c in 0 until ch) {
-                        val s = inOrd.short.toFloat()
-                        if ((c and 1) == 0) left += s * 0.6f else right += s * 0.6f
+        if (enc == C.ENCODING_PCM_FLOAT) {
+            for (i in 0 until frames) {
+                var left = 0f
+                var right = 0f
+                when (ch) {
+                    3 -> {
+                        val fl = inOrd.float
+                        val fr = inOrd.float
+                        val fc = inOrd.float
+                        left = fl + 0.707f * fc
+                        right = fr + 0.707f * fc
+                    }
+                    4 -> {
+                        val fl = inOrd.float
+                        val fr = inOrd.float
+                        val bl = inOrd.float
+                        val br = inOrd.float
+                        left = fl + 0.707f * bl
+                        right = fr + 0.707f * br
+                    }
+                    6 -> {
+                        val fl = inOrd.float
+                        val fr = inOrd.float
+                        val fc = inOrd.float
+                        inOrd.float // LFE omitted for stereo speakers
+                        val bl = inOrd.float
+                        val br = inOrd.float
+                        left = fl + 0.707f * fc + 0.707f * bl
+                        right = fr + 0.707f * fc + 0.707f * br
+                    }
+                    8 -> {
+                        val fl = inOrd.float
+                        val fr = inOrd.float
+                        val fc = inOrd.float
+                        inOrd.float // LFE
+                        val bl = inOrd.float
+                        val br = inOrd.float
+                        val sl = inOrd.float
+                        val sr = inOrd.float
+                        left = fl + 0.707f * fc + 0.5f * bl + 0.5f * sl
+                        right = fr + 0.707f * fc + 0.5f * br + 0.5f * sr
+                    }
+                    else -> {
+                        for (c in 0 until ch) {
+                            val s = inOrd.float
+                            if ((c and 1) == 0) left += s * 0.6f else right += s * 0.6f
+                        }
                     }
                 }
+                outBuf.putFloat(left.coerceIn(-1.0f, 1.0f))
+                outBuf.putFloat(right.coerceIn(-1.0f, 1.0f))
             }
-            outBuf.putShort(left.coerceIn(Short.MIN_VALUE.toFloat(), Short.MAX_VALUE.toFloat()).toInt().toShort())
-            outBuf.putShort(right.coerceIn(Short.MIN_VALUE.toFloat(), Short.MAX_VALUE.toFloat()).toInt().toShort())
+        } else {
+            for (i in 0 until frames) {
+                var left = 0f
+                var right = 0f
+                when (ch) {
+                    3 -> {
+                        val fl = inOrd.short.toFloat()
+                        val fr = inOrd.short.toFloat()
+                        val fc = inOrd.short.toFloat()
+                        left = fl + 0.707f * fc
+                        right = fr + 0.707f * fc
+                    }
+                    4 -> {
+                        val fl = inOrd.short.toFloat()
+                        val fr = inOrd.short.toFloat()
+                        val bl = inOrd.short.toFloat()
+                        val br = inOrd.short.toFloat()
+                        left = fl + 0.707f * bl
+                        right = fr + 0.707f * br
+                    }
+                    6 -> {
+                        val fl = inOrd.short.toFloat()
+                        val fr = inOrd.short.toFloat()
+                        val fc = inOrd.short.toFloat()
+                        inOrd.short // LFE omitted cleanly for stereo speakers
+                        val bl = inOrd.short.toFloat()
+                        val br = inOrd.short.toFloat()
+                        left = fl + 0.707f * fc + 0.707f * bl
+                        right = fr + 0.707f * fc + 0.707f * br
+                    }
+                    8 -> {
+                        val fl = inOrd.short.toFloat()
+                        val fr = inOrd.short.toFloat()
+                        val fc = inOrd.short.toFloat()
+                        inOrd.short // LFE
+                        val bl = inOrd.short.toFloat()
+                        val br = inOrd.short.toFloat()
+                        val sl = inOrd.short.toFloat()
+                        val sr = inOrd.short.toFloat()
+                        left = fl + 0.707f * fc + 0.5f * bl + 0.5f * sl
+                        right = fr + 0.707f * fc + 0.5f * br + 0.5f * sr
+                    }
+                    else -> {
+                        for (c in 0 until ch) {
+                            val s = inOrd.short.toFloat()
+                            if ((c and 1) == 0) left += s * 0.6f else right += s * 0.6f
+                        }
+                    }
+                }
+                outBuf.putShort(left.coerceIn(Short.MIN_VALUE.toFloat(), Short.MAX_VALUE.toFloat()).toInt().toShort())
+                outBuf.putShort(right.coerceIn(Short.MIN_VALUE.toFloat(), Short.MAX_VALUE.toFloat()).toInt().toShort())
+            }
         }
         outBuf.flip()
     }
@@ -833,6 +892,19 @@ private fun CinemaPlayerRoot(
                     context, mode, mediaCodecSelector, enableDecoderFallback,
                     audioSink, eventHandler, eventListener, out
                 )
+                // Guarantee Jellyfin FfmpegAudioRenderer is registered ahead of platform decoders on Snapdragon 8E5 / OEM ROMs
+                if (mode == EXTENSION_RENDERER_MODE_PREFER && out.none { it.javaClass.name.contains("FfmpegAudioRenderer") }) {
+                    runCatching {
+                        val libCls = Class.forName("androidx.media3.decoder.ffmpeg.FfmpegLibrary")
+                        val isAvail = libCls.getMethod("isAvailable").invoke(null) as? Boolean ?: false
+                        if (isAvail) {
+                            val rCls = Class.forName("androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer")
+                            val ctor = rCls.getConstructor(Handler::class.java, AudioRendererEventListener::class.java, AudioSink::class.java)
+                            val ffmpegRenderer = ctor.newInstance(eventHandler, eventListener, audioSink) as Renderer
+                            out.add(0, ffmpegRenderer)
+                        }
+                    }
+                }
             }
 
             override fun buildAudioSink(
@@ -852,18 +924,22 @@ private fun CinemaPlayerRoot(
         }
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
+        val trackSelector = androidx.media3.exoplayer.trackselection.DefaultTrackSelector(activity).apply {
+            parameters = buildUponParameters()
+                .setPreferredAudioLanguages("zh", "chi", "zho", "cmn", "en", "eng")
+                .setPreferredTextLanguages("zh", "chi", "zho", "zh-CN", "zh-Hans", "zh-Hant", "cmn", "en")
+                .setSelectUndeterminedTextLanguage(true)
+                .setExceedAudioConstraintsIfNecessary(true)
+                .setExceedRendererCapabilitiesIfNecessary(true)
+                .build()
+        }
         ExoPlayer.Builder(activity, renderersFactory)
+            .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .setAudioAttributes(audioAttrs, true)
             .setHandleAudioBecomingNoisy(true)
-            .build().apply {
-                trackSelectionParameters = trackSelectionParameters.buildUpon()
-                    .setPreferredAudioLanguages("zh", "chi", "zho", "cmn", "en", "eng")
-                    .setPreferredTextLanguages("zh", "chi", "zho", "zh-CN", "zh-Hans", "zh-Hant", "cmn", "en")
-                    .setSelectUndeterminedTextLanguage(true)
-                    .build()
-            }
+            .build()
     }
 
     fun setPlayableVariant(variant: VideoVariant) {
@@ -2059,9 +2135,10 @@ private fun CinemaPlayerRoot(
         }
     }
     val canMoveExternalSub = !effectiveTvMode && !isInPip && !isLocked && externalCues.isNotEmpty() && activeSubId != "off"
-    val canOffsetExternalSub = !effectiveTvMode && !isInPip && externalCues.isNotEmpty() && activeSubId != "off" &&
+    val canMoveEmbeddedSub = !effectiveTvMode && !isInPip && !isLocked && externalCues.isEmpty() && embeddedCaptionCues.isNotEmpty() && activeSubId != "off"
+    val canOffsetSub = !effectiveTvMode && !isInPip && (externalCues.isNotEmpty() || embeddedCaptionCues.isNotEmpty()) && activeSubId != "off" &&
         playerContainerWidthPx > 0 && playerContainerHeightPx > 0
-    val readOnlySubOffsetModifier = if (canOffsetExternalSub) {
+    val readOnlySubOffsetModifier = if (canOffsetSub) {
         Modifier.offset {
             IntOffset((subOffsetXFrac * playerContainerWidthPx).roundToInt(), (subOffsetYFrac * playerContainerHeightPx).roundToInt())
         }
@@ -2324,6 +2401,22 @@ private fun CinemaPlayerRoot(
                 showControls = controlsVisible,
                 subtitleBottomPad = subtitleBottomPad,
                 canMoveExternalSub = canMoveExternalSub,
+                widthPx = playerContainerWidthPx,
+                heightPx = playerContainerHeightPx,
+                savedOffset = Offset(subOffsetXFrac, subOffsetYFrac),
+                onSave = ::saveSubtitlePosition,
+                onToggleControls = {
+                    controlsVisible = !controlsVisible
+                    if (controlsVisible) hudAutoHideTrigger++
+                },
+                onDraggingChange = { subtitleDragActive = it }
+            )
+        } else if (canMoveEmbeddedSub && playerContainerWidthPx > 0 && playerContainerHeightPx > 0) {
+            DraggableSubtitleOverlayBox(
+                cues = activeStyledCues,
+                subSizeSp = subSizeSp,
+                showControls = controlsVisible,
+                subtitleBottomPad = subtitleBottomPad,
                 widthPx = playerContainerWidthPx,
                 heightPx = playerContainerHeightPx,
                 savedOffset = Offset(subOffsetXFrac, subOffsetYFrac),
@@ -2971,7 +3064,7 @@ private fun CinemaPlayerRoot(
                                             val next = !stereoDownmix
                                             stereoDownmix = next
                                             downmixProcessor.enabled = next
-                                            store.updatePrefs { it.copy(stereoDownmix = next) }
+                                            store.updatePrefs { it.copy(stereoDownmix = next, stereoDownmixUserSet = true) }
                                             val posNow = exoPlayer.currentPosition.coerceAtLeast(0L)
                                             exoPlayer.prepare()
                                             if (posNow > 1000L) exoPlayer.seekTo(posNow)
@@ -3024,6 +3117,7 @@ private fun CinemaPlayerRoot(
                                 detectedHardsub = detectedHardsub,
                                 effectiveTvMode = effectiveTvMode,
                                 externalCues = externalCues,
+                                hasEmbeddedTextCues = embeddedCaptionCues.isNotEmpty(),
                                 subSizeSp = subSizeSp,
                                 subOffsetMs = subOffsetMs,
                                 subOffsetXFrac = subOffsetXFrac,
@@ -3124,7 +3218,7 @@ private fun CinemaPlayerRoot(
                                     val next = !stereoDownmix
                                     stereoDownmix = next
                                     downmixProcessor.enabled = next
-                                    store.updatePrefs { it.copy(stereoDownmix = next) }
+                                    store.updatePrefs { it.copy(stereoDownmix = next, stereoDownmixUserSet = true) }
                                     val posNow = exoPlayer.currentPosition.coerceAtLeast(0L)
                                     exoPlayer.prepare()
                                     if (posNow > 1000L) exoPlayer.seekTo(posNow)
@@ -3275,6 +3369,77 @@ private fun BoxScope.MovableExternalSubtitleContainer(
 
     StyledSubtitleOverlay(visibleCues, subSizeSp, false, showControls, subtitleBottomPad, cueModifier)
     if (dragCues != null) {
+        Text(
+            "松手保存字幕位置",
+            color = ObsidianColors.AmberBright,
+            style = MaterialTheme.typography.labelSmall,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = if (showControls) 68.dp else 16.dp)
+                .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(12.dp))
+                .padding(horizontal = 10.dp, vertical = 4.dp)
+        )
+    }
+}
+
+@Composable
+private fun BoxScope.DraggableSubtitleOverlayBox(
+    cues: List<SubtitleCue>,
+    subSizeSp: Float,
+    showControls: Boolean,
+    subtitleBottomPad: Dp,
+    widthPx: Int,
+    heightPx: Int,
+    savedOffset: Offset,
+    onSave: (Float, Float) -> Unit,
+    onToggleControls: () -> Unit,
+    onDraggingChange: (Boolean) -> Unit
+) {
+    var dragOffset by remember(savedOffset) { mutableStateOf(savedOffset) }
+    var dragActive by remember { mutableStateOf(false) }
+    val latestSave by rememberUpdatedState(onSave)
+    val latestToggle by rememberUpdatedState(onToggleControls)
+    val latestDraggingChange by rememberUpdatedState(onDraggingChange)
+    val cueModifier = Modifier
+        .offset {
+            IntOffset((dragOffset.x * widthPx).roundToInt(), (dragOffset.y * heightPx).roundToInt())
+        }
+        .pointerInput(Unit) {
+            detectTapGestures(onTap = { latestToggle() }, onDoubleTap = {
+                dragOffset = Offset.Zero
+                latestSave(0f, 0f)
+            })
+        }
+        .pointerInput(widthPx, heightPx) {
+            detectDragGestures(
+                onDragStart = {
+                    dragActive = true
+                    latestDraggingChange(true)
+                },
+                onDragEnd = {
+                    latestSave(dragOffset.x, dragOffset.y)
+                    dragActive = false
+                    latestDraggingChange(false)
+                },
+                onDragCancel = {
+                    dragOffset = savedOffset
+                    dragActive = false
+                    latestDraggingChange(false)
+                }
+            ) { change, delta ->
+                change.consume()
+                dragOffset = Offset(
+                    (dragOffset.x + delta.x / widthPx).coerceIn(-0.40f, 0.40f),
+                    (dragOffset.y + delta.y / heightPx).coerceIn(-0.68f, 0.08f)
+                )
+            }
+        }
+        .then(
+            if (dragActive) Modifier.border(1.dp, ObsidianColors.Amber.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
+            else Modifier
+        )
+    StyledSubtitleOverlay(cues, subSizeSp, false, showControls, subtitleBottomPad, cueModifier)
+    if (dragActive) {
         Text(
             "松手保存字幕位置",
             color = ObsidianColors.AmberBright,
@@ -3827,6 +3992,7 @@ private fun PlayerSubtitleDrawerContent(
     detectedHardsub: Boolean,
     effectiveTvMode: Boolean,
     externalCues: List<SubtitleCue>,
+    hasEmbeddedTextCues: Boolean = false,
     subSizeSp: Float,
     subOffsetMs: Long,
     subOffsetXFrac: Float,
@@ -4026,6 +4192,21 @@ private fun PlayerSubtitleDrawerContent(
                         }
                         Text(
                             "也可按住画面中的外挂字幕自由拖动 · 双击复位",
+                            color = ObsidianColors.TextMuted,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    } else if (!effectiveTvMode && hasEmbeddedTextCues) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("字幕位置", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelLarge)
+                            Spacer(Modifier.weight(1f))
+                            SmallOffsetChip("上移") { saveSubtitlePosition(subOffsetXFrac, subOffsetYFrac - 0.05f) }
+                            Spacer(Modifier.width(4.dp))
+                            SmallOffsetChip("复位") { saveSubtitlePosition(0f, 0f) }
+                            Spacer(Modifier.width(4.dp))
+                            SmallOffsetChip("下移") { saveSubtitlePosition(subOffsetXFrac, subOffsetYFrac + 0.05f) }
+                        }
+                        Text(
+                            "也可按住画面中的内嵌字幕自由拖动 · 双击复位",
                             color = ObsidianColors.TextMuted,
                             style = MaterialTheme.typography.labelSmall
                         )

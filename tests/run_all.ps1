@@ -21,7 +21,8 @@ $suites = @(
     'test_baidu_dedup_folders.ps1',
     'test_update_service.ps1',
     'test_folder_scrape.ps1',
-    'test_community_residuals.ps1'
+    'test_community_residuals.ps1',
+    'test_v221_issues.ps1'
 )
 
 $totalSuites = 0

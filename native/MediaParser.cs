@@ -99,14 +99,142 @@ namespace QuarkBoxNative
             RegexOptions.IgnoreCase);
         private static readonly HashSet<int> ResolutionNums = new HashSet<int> { 480, 720, 1020, 1080, 2160 };
 
+        private static readonly string[] KnownExtOrdered = new string[]
+        {
+            ".m2ts", ".rmvb", ".webm", ".mpeg", ".ttml",
+            ".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".m4v", ".mpg", ".vob", ".iso",
+            ".ass", ".ssa", ".srt", ".vtt", ".sup", ".idx", ".sub", ".smi",
+            ".ts"
+        };
+
+        public static bool IsBadNameChar(char c)
+        {
+            return c < (char)32 || c == (char)127 || c == '"' || c == '<' || c == '>' || c == '|';
+        }
+
+        private static bool HasBadNameChar(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                if (IsBadNameChar(s[i])) return true;
+            }
+            return false;
+        }
+
+        public static string StripBadNameChars(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            if (!HasBadNameChar(s)) return s;
+            var sb = new System.Text.StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                if (!IsBadNameChar(s[i])) sb.Append(s[i]);
+            }
+            return sb.ToString();
+        }
+
+        public static string LastSegment(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return "";
+            int idx = name.LastIndexOfAny(new char[] { '/', '\\' });
+            return idx >= 0 ? name.Substring(idx + 1) : name;
+        }
+
+        public static string SafeGetFileName(string name)
+        {
+            return StripBadNameChars(LastSegment(name));
+        }
+
+        private static bool IsKnownMediaExt(string ext)
+        {
+            if (string.IsNullOrEmpty(ext)) return false;
+            return VideoExts.Contains(ext) || SubExts.Contains(ext) ||
+                string.Equals(ext, ".iso", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static int FindKnownExtIndex(string cleaned, out string matchedExt)
+        {
+            matchedExt = "";
+            if (string.IsNullOrEmpty(cleaned)) return -1;
+            int bestIdx = -1;
+            string bestExt = "";
+            for (int i = 0; i < KnownExtOrdered.Length; i++)
+            {
+                string cand = KnownExtOrdered[i];
+                int searchFrom = cleaned.Length;
+                while (searchFrom >= cand.Length)
+                {
+                    int idx = cleaned.LastIndexOf(cand, searchFrom - 1, StringComparison.OrdinalIgnoreCase);
+                    if (idx < 0) break;
+                    int end = idx + cand.Length;
+                    bool endOk = (end == cleaned.Length) ||
+                        !((cleaned[end] >= 'a' && cleaned[end] <= 'z') ||
+                          (cleaned[end] >= 'A' && cleaned[end] <= 'Z') ||
+                          (cleaned[end] >= '0' && cleaned[end] <= '9'));
+                    if (endOk && idx > 0)
+                    {
+                        if (idx > bestIdx)
+                        {
+                            bestIdx = idx;
+                            bestExt = cand;
+                        }
+                        break;
+                    }
+                    searchFrom = idx;
+                }
+            }
+            if (bestIdx >= 0) matchedExt = bestExt;
+            return bestIdx;
+        }
+
+        public static string SafeGetExtension(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return "";
+            string seg = LastSegment(name);
+            if (seg.Length == 0) return "";
+            bool dirty = HasBadNameChar(seg);
+            string cleaned = dirty ? StripBadNameChars(seg) : seg;
+            string ext = "";
+            try { ext = Path.GetExtension(cleaned); } catch { ext = ""; }
+            if (!dirty || IsKnownMediaExt(ext)) return ext;
+            string fallbackExt;
+            int idx = FindKnownExtIndex(cleaned, out fallbackExt);
+            return idx >= 0 ? fallbackExt : ext;
+        }
+
+        public static string SafeGetFileNameWithoutExtension(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return "";
+            string seg = LastSegment(name);
+            if (seg.Length == 0) return "";
+            bool dirty = HasBadNameChar(seg);
+            string cleaned = dirty ? StripBadNameChars(seg) : seg;
+            if (!dirty)
+            {
+                try { return Path.GetFileNameWithoutExtension(cleaned); } catch { }
+            }
+            string matchedExt = "";
+            try
+            {
+                string directExt = Path.GetExtension(cleaned);
+                if (IsKnownMediaExt(directExt))
+                    return Path.GetFileNameWithoutExtension(cleaned);
+            }
+            catch { }
+            int idx = FindKnownExtIndex(cleaned, out matchedExt);
+            if (idx > 0) return cleaned.Substring(0, idx);
+            try { return Path.GetFileNameWithoutExtension(cleaned); } catch { return cleaned; }
+        }
+
         public static bool IsVideo(string name)
         {
-            return VideoExts.Contains(Path.GetExtension(name ?? ""));
+            return VideoExts.Contains(SafeGetExtension(name ?? ""));
         }
 
         public static bool IsPlayableDisc(string name)
         {
-            return string.Equals(Path.GetExtension(name ?? ""), ".iso", StringComparison.OrdinalIgnoreCase);
+            return string.Equals(SafeGetExtension(name ?? ""), ".iso", StringComparison.OrdinalIgnoreCase);
         }
 
         public static bool IsVideoOrDisc(string name)
@@ -124,7 +252,7 @@ namespace QuarkBoxNative
 
         public static bool IsSubtitle(string name)
         {
-            return SubExts.Contains(Path.GetExtension(name ?? ""));
+            return SubExts.Contains(SafeGetExtension(name ?? ""));
         }
 
         public static bool HasCjk(string s)
@@ -369,7 +497,7 @@ namespace QuarkBoxNative
                     var docYears = new HashSet<int>();
                     foreach (var f in kv.Value)
                     {
-                        int? dy = ParseYearFromSingle(Path.GetFileNameWithoutExtension(f.Name ?? ""));
+                        int? dy = ParseYearFromSingle(SafeGetFileNameWithoutExtension(f.Name ?? ""));
                         if (dy.HasValue) docYears.Add(dy.Value);
                     }
                     var sortedDoc = new List<QuarkFileEntry>(kv.Value);
@@ -377,7 +505,7 @@ namespace QuarkBoxNative
                     var cleanStems = new List<string>();
                     foreach (var f in sortedDoc)
                     {
-                        string st = NormalizeKey(CleanTitleCandidate(Path.GetFileNameWithoutExtension(f.Name ?? "")));
+                        string st = NormalizeKey(CleanTitleCandidate(SafeGetFileNameWithoutExtension(f.Name ?? "")));
                         if (st.Length >= 2) cleanStems.Add(st);
                     }
                     string docParent = GetLeafName(kv.Key);
@@ -406,7 +534,7 @@ namespace QuarkBoxNative
             {
                 string dir = GetParentDir(vf.Path);
                 int? sTmp, eTmp;
-                bool hasExplicit = TryParseExplicitSeasonEpisode(Path.GetFileNameWithoutExtension(vf.Name ?? ""), vf.Path, out sTmp, out eTmp);
+                bool hasExplicit = TryParseExplicitSeasonEpisode(SafeGetFileNameWithoutExtension(vf.Name ?? ""), vf.Path, out sTmp, out eTmp);
                 if (smartIntentFilter && !tvClusterDirs.ContainsKey(dir) && !hasExplicit && vf.Size > 0 && vf.Size < 25L * 1024 * 1024)
                 {
                     filteredNoise++;
@@ -421,8 +549,8 @@ namespace QuarkBoxNative
 
             foreach (var vf in eligible)
             {
-                string baseName = Path.GetFileNameWithoutExtension(vf.Name ?? "");
-                string ext = Path.GetExtension(vf.Name ?? "").TrimStart('.').ToLowerInvariant();
+                string baseName = SafeGetFileNameWithoutExtension(vf.Name ?? "");
+                string ext = SafeGetExtension(vf.Name ?? "").TrimStart('.').ToLowerInvariant();
                 string dir = GetParentDir(vf.Path);
                 string parentFolderName = GetLeafName(dir);
 
@@ -619,7 +747,7 @@ namespace QuarkBoxNative
 
         private static bool IsNonCinemaNoise(QuarkFileEntry vf)
         {
-            string baseName = Path.GetFileNameWithoutExtension(vf.Name ?? "");
+            string baseName = SafeGetFileNameWithoutExtension(vf.Name ?? "");
             string fullPath = vf.Path ?? "";
             string parentName = GetLeafName(GetParentDir(fullPath));
 
@@ -640,7 +768,7 @@ namespace QuarkBoxNative
             var distinctYears = new HashSet<int>();
             foreach (var f in dirFiles)
             {
-                int? y = ParseYearFromSingle(Path.GetFileNameWithoutExtension(f.Name ?? ""));
+                int? y = ParseYearFromSingle(SafeGetFileNameWithoutExtension(f.Name ?? ""));
                 if (y.HasValue) distinctYears.Add(y.Value);
             }
             if (distinctYears.Count >= 2) return null;
@@ -651,7 +779,7 @@ namespace QuarkBoxNative
 
             foreach (var vf in dirFiles)
             {
-                string baseName = Path.GetFileNameWithoutExtension(vf.Name ?? "");
+                string baseName = SafeGetFileNameWithoutExtension(vf.Name ?? "");
                 int? s, e;
                 if (TryParseExplicitSeasonEpisode(baseName, vf.Path, out s, out e) && e.HasValue)
                 {
@@ -1113,7 +1241,7 @@ namespace QuarkBoxNative
 
         private static List<string> Tokens(string name)
         {
-            string clean = Path.GetFileNameWithoutExtension(name ?? "").ToLowerInvariant();
+            string clean = SafeGetFileNameWithoutExtension(name ?? "").ToLowerInvariant();
             var list = new List<string>();
             foreach (var part in Regex.Split(clean, @"[^a-z0-9\u4e00-\u9fa5]+"))
             {
@@ -1260,7 +1388,7 @@ namespace QuarkBoxNative
                         PickCode = s.PickCode ?? "",
                         Name = s.Name,
                         Path = s.Path ?? "",
-                        Ext = Path.GetExtension(s.Name ?? "").TrimStart('.').ToLowerInvariant(),
+                        Ext = SafeGetExtension(s.Name ?? "").TrimStart('.').ToLowerInvariant(),
                         IsDefault = i == 0
                     });
                 }
@@ -1339,7 +1467,7 @@ namespace QuarkBoxNative
             season = null;
             episode = null;
             string name = sub != null ? (sub.Name ?? "") : "";
-            string stem = Path.GetFileNameWithoutExtension(name);
+            string stem = SafeGetFileNameWithoutExtension(name);
             string path = sub != null ? (sub.Path ?? "") : "";
             string cleanStem = SubLangSuffixRe.Replace(stem, "").Trim();
 
@@ -1437,7 +1565,7 @@ namespace QuarkBoxNative
         {
             if (sub == null) return -99999;
             string sName = sub.Name ?? "";
-            string sStem = Path.GetFileNameWithoutExtension(sName).ToLowerInvariant();
+            string sStem = SafeGetFileNameWithoutExtension(sName).ToLowerInvariant();
             string sCleanStem = SubLangSuffixRe.Replace(sStem, "").Trim();
             string sLow = sName.ToLowerInvariant();
 
@@ -1450,7 +1578,7 @@ namespace QuarkBoxNative
             if (file == null) return langBonus;
 
             int score = langBonus;
-            string vStem = Path.GetFileNameWithoutExtension(file.Name ?? "").ToLowerInvariant();
+            string vStem = SafeGetFileNameWithoutExtension(file.Name ?? "").ToLowerInvariant();
 
             // 1. Exact video filename stem match (highest confidence!)
             bool exactStemMatch = false;

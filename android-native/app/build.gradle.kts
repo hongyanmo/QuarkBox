@@ -21,8 +21,8 @@ android {
         applicationId = "com.quarkbox.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 29
-        versionName = "2.2.0"
+        versionCode = 30
+        versionName = "2.2.1"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -61,6 +61,8 @@ android {
             val relSigning = signingConfigs.findByName("release")
             if (relSigning?.storeFile != null) {
                 signingConfig = relSigning
+            } else if (gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }) {
+                throw GradleException("Missing release signing config (keystore.properties / quarkbox-release.jks). Refusing to build unsigned release APK that breaks overwrite updates.")
             }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

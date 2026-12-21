@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v2.2.0-F5B547?style=flat-square" alt="v2.2.0" />
+  <img src="https://img.shields.io/badge/Version-v2.2.1-F5B547?style=flat-square" alt="v2.2.1" />
   <img src="https://img.shields.io/badge/Windows-WPF%20%2B%20libmpv-0078D6?style=flat-square&logo=windows" alt="Windows" />
   <img src="https://img.shields.io/badge/macOS-SwiftUI%20%2B%20libmpv%20(arm64)-000000?style=flat-square&logo=apple" alt="macOS" />
   <img src="https://img.shields.io/badge/Android%20%2F%20TV-Compose%20%2B%20Media3-3DDC84?style=flat-square&logo=android" alt="Android / TV" />
@@ -15,11 +15,18 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/hongyanmo/QuarkBox/releases/tag/v2.2.0">下载 v2.2.0 正式版</a> ·
-  <a href="CHANGELOG.md">完整更新日志 (v2.1.0 → v2.2.0)</a>
+  <a href="https://github.com/hongyanmo/QuarkBox/releases/tag/v2.2.1">下载 v2.2.1 正式版</a> ·
+  <a href="CHANGELOG.md">完整更新日志 (v2.2.0 → v2.2.1)</a>
 </p>
 
 ---
+
+## v2.2.1 稳定性修复更新（解决 Issue #1 / #2 / #3 & 自动更新升级）
+
+- **修复 115 非法控制字符扫描崩溃（#3）**：Windows 与 Android 全面过滤 `0x00–0x1F` / `0x7F` / `|` 等字符并回退匹配媒体扩展名。
+- **修复安卓高通 8E5 原画 DTS 无声（#2）**：立体声下混同时支持 `PCM_FLOAT` 与 `PCM_16BIT` 并默认开启，兜底确保 `FfmpegAudioRenderer` 优先加载。
+- **增强可移动字幕（#1）**：Android 手机/平板与 Windows 端现对内嵌文字字幕同样支持位移调节（Android TV 保持关闭）。
+- **应用内更新与覆盖安装升级**：Windows/Android 均支持多镜像自动降级下载 + 完整性校验 + 授权返回自动拉起安装；Android `v2.2.1` 延续 `v2.1.0`/`v2.2.0` 正式签名（`versionCode=30`），可直接覆盖升级。
 
 ## v2.2.0 重磅更新亮点（加入百度网盘 / 跨云去重 / 自设计私人影院）
 
@@ -45,13 +52,13 @@
 
 ## 核心特性总览
 
-### 1. 全平台纯原生架构（Windows / Android & TV 升级至 `v2.2.0`）
+### 1. 全平台纯原生架构（Windows / Android & TV 升级至 `v2.2.1`）
 彻底告别 Electron、WebView 与后台常驻服务，四端全部采用操作系统原生 UI 与硬件解码管线：
 
 | 平台 | 技术栈 | 视频解码与加速引擎 | 当前版本 |
 |---|---|---|---|
-| **Windows (x64)** | C# WPF (DirectX) | 原生 `libmpv-2.dll`（`gpu-next`/`libplacebo` + `512MiB` 缓存 + `LocalStreamProxy` `384MB` 磁盘池） | `v2.2.0` |
-| **Android / Android TV & 投影仪** | Kotlin + Jetpack Compose | Media3 + `FFmpegAudioRenderer` + `LocalStreamProxy` `288MB` 磁盘池 + `TvFocusComponents` | `v2.2.0` |
+| **Windows (x64)** | C# WPF (DirectX) | 原生 `libmpv-2.dll`（`gpu-next`/`libplacebo` + `512MiB` 缓存 + `LocalStreamProxy` `384MB` 磁盘池） | `v2.2.1` |
+| **Android / Android TV & 投影仪** | Kotlin + Jetpack Compose | Media3 + `FFmpegAudioRenderer` + `LocalStreamProxy` `288MB` 磁盘池 + `TvFocusComponents` | `v2.2.1` |
 | **macOS (Apple Silicon M1–M4)** | SwiftUI + AppKit + `QuarkBoxCore` | 原生 `libmpv.2.dylib`（VideoToolbox 硬解 + `LocalStreamProxy` `384MB` 磁盘池） | `v2.1.0` |
 | **iOS / iPadOS (16+)** | SwiftUI + AVKit + `QuarkBoxCore` | Apple VideoToolbox (`AVPlayer`) + `LocalStreamProxy` + Infuse/VidHub/VLC 代理唤起 | `v2.1.0` |
 
@@ -81,14 +88,14 @@
 
 ---
 
-## 下载安装（v2.2.0）
+## 下载安装（v2.2.1）
 
-请前往 [GitHub Releases v2.2.0](https://github.com/hongyanmo/QuarkBox/releases/tag/v2.2.0) 获取最新版客户端（Apple 端暂保持 [`v2.1.0`](https://github.com/hongyanmo/QuarkBox/releases/tag/v2.1.0)）：
+请前往 [GitHub Releases v2.2.1](https://github.com/hongyanmo/QuarkBox/releases/tag/v2.2.1) 获取最新版客户端（Apple 端暂保持 [`v2.1.0`](https://github.com/hongyanmo/QuarkBox/releases/tag/v2.1.0)）：
 
 | 平台 | 发布包 / 格式 | 获取方式与说明 |
 |---|---|---|
-| **Windows (x64)** | `QuarkBox-Windows-x64-Native-v2.2.0.zip` | **v2.2.0 最新版**，解压即用（含 UTF-8 说明文档与 `2.2.0.0` 文件版本元数据） |
-| **Android / Android TV** | `QuarkBox-Android-TV-Native-v2.2.0.apk` | **v2.2.0 最新版**，已签名通用 APK（单包同时适配手机 / 平板 / 电视与投影仪） |
+| **Windows (x64)** | `QuarkBox-Windows-x64-Native-v2.2.1.zip` | **v2.2.1 最新版**，解压即用（支持多镜像应用内自动更新） |
+| **Android / Android TV** | `QuarkBox-Android-TV-Native-v2.2.1.apk` | **v2.2.1 最新版**，已签名通用 APK（`v2.1.0` / `v2.2.0` 可直接覆盖升级） |
 | **iOS / iPadOS (16+)** | `QuarkBox-iOS-Native-v2.1.0.ipa` | 暂保持 `v2.1.0`，需在 macOS + Xcode 环境下构建或侧载 |
 | **macOS (Apple Silicon)** | `QuarkBox-macOS-arm64-Native-v2.1.0.dmg` | 暂保持 `v2.1.0`，需在 Apple Silicon Mac 上运行 `./build-macos.sh` 构建 |
 
@@ -124,7 +131,7 @@ QuarkBox/
 │   ├── pack-mac-native-src.cjs # macOS 源码打包脚本（保留 Unix LF 与可执行权限）
 │   ├── pack-ios-native-src.cjs # iOS 源码打包脚本（保留 Unix LF 与可执行权限）
 │   └── mac-zip.cjs
-├── release-manifest.json       # 应用内更新清单（v2.2.0 多端下载源与文件大小索引）
+├── release-manifest.json       # 应用内更新清单（v2.2.1 多端下载源、大小与 SHA-256 索引）
 ├── CHANGELOG.md                # 完整版本更新日志（含 v2.1.0 → v2.2.0）
 └── LICENSE
 ```
@@ -140,7 +147,7 @@ QuarkBox/
    ```bash
    node scripts/build-native.cjs
    ```
-3. 构建产物位于 `release/QuarkBox-Native/QuarkBox.exe` 与纯净分发包 `release/QuarkBox-2.2.0-win-x64-native.zip`。
+3. 构建产物位于 `release/QuarkBox-Native/QuarkBox.exe` 与纯净分发包 `release/QuarkBox-2.2.1-win-x64-native.zip`。
 
 ### macOS（Apple Silicon M1–M4）
 在 Mac 上安装 Xcode Command Line Tools 与 Homebrew 后，直接双击 `macos/一键编译打包 QuarkBox.command`，或在终端运行：

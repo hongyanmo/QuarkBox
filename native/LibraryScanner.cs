@@ -902,26 +902,34 @@ namespace QuarkBoxNative
             foreach (var e in entries)
             {
                 ct.ThrowIfCancellationRequested();
-                e.Provider = provider;
-                e.Path = prefix + "/" + e.Name;
-                if (e.IsDir)
+                try
                 {
-                    if (string.Equals(e.Name, QuarkClient.SYNC_FOLDER_NAME, StringComparison.OrdinalIgnoreCase))
-                        continue;
-                    string provLabel = provider == "115" ? "115" : (provider == "baidu" ? "百度" : "夸克");
-                    State.Message = "正在扫描 (" + provLabel + ")：" + e.Name;
-                    Emit();
-                    await WalkDirAsync(provider, e.Fid, e.Path, visited, videos, subs, ct).ConfigureAwait(false);
+                    e.Provider = provider;
+                    e.Path = prefix + "/" + e.Name;
+                    if (e.IsDir)
+                    {
+                        if (string.Equals(e.Name, QuarkClient.SYNC_FOLDER_NAME, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        string provLabel = provider == "115" ? "115" : (provider == "baidu" ? "百度" : "夸克");
+                        State.Message = "正在扫描 (" + provLabel + ")：" + MediaParser.StripBadNameChars(e.Name);
+                        Emit();
+                        await WalkDirAsync(provider, e.Fid, e.Path, visited, videos, subs, ct).ConfigureAwait(false);
+                    }
+                    else if (MediaParser.IsVideoOrDisc(e.Name))
+                    {
+                        videos.Add(e);
+                        State.FilesFound = videos.Count;
+                        if (videos.Count % 5 == 0) Emit();
+                    }
+                    else if (MediaParser.IsSubtitle(e.Name))
+                    {
+                        subs.Add(e);
+                    }
                 }
-                else if (MediaParser.IsVideoOrDisc(e.Name))
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex)
                 {
-                    videos.Add(e);
-                    State.FilesFound = videos.Count;
-                    if (videos.Count % 5 == 0) Emit();
-                }
-                else if (MediaParser.IsSubtitle(e.Name))
-                {
-                    subs.Add(e);
+                    _store.Log("WalkDirAsync skip entry error (" + provider + "): " + ex.Message);
                 }
             }
         }

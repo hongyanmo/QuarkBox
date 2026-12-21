@@ -4,6 +4,36 @@
 
 ---
 
+## [v2.2.1] - 2026-12-21
+
+`QuarkBox v2.2.1` 是面向社区反馈集中修复的稳定性维护版本，全面解决 GitHub Issues **#1 / #2 / #3**，同时升级**应用内多镜像直连更新**并确保 **Android 正式版同签名直接覆盖安装（无需卸载旧版）**（注：macOS / iOS 端本轮暂保持 `v2.1.0`）。
+
+### v2.2.0 → v2.2.1 修复与升级
+
+1. **修复扫描 115 网盘含控制/非法字符文件名崩溃（Issue #3）**
+   - 感谢 `@s315035749` 提供详细排查与复现样例：在 `MediaParser` 统一封装 `SafeGetExtension` / `SafeGetFileNameWithoutExtension` / `SafeGetFileName` / `StripBadNameChars`，剔除 `0x00–0x1F`、`0x7F`、`"`、`<`、`>`、`|` 并按已知媒体扩展名回退匹配（如 `一代宗師.mkv<8×0x08>×8` 仍可识别为 `.mkv` 正常入库，不再因 `ArgumentException` 中断整库扫描）。
+   - 同步加固 `OnlineSubtitleService`、`AppStore`、`Models`、`PlayerOverlayWindow` 与 `LibraryScanner` 单条容错，Android `MediaParser.kt` 亦同步补充同类非法字符清理。
+
+2. **修复安卓手机端高通 8E5 等设备原画直连 DTS 音频丢失（Issue #2）**
+   - `StereoDownmixAudioProcessor` 现同时支持 `ENCODING_PCM_16BIT` 与 `ENCODING_PCM_FLOAT`（覆盖 DTS-HD MA / TrueHD / FLAC 浮点多声道输出下混至 2.0 立体声）。
+   - 默认开启多声道转 2.0 立体声（新增 `stereoDownmixUserSet` 迁移标识，老版本覆盖升级自动生效；用户手动切换后保留偏好）。
+   - `DefaultRenderersFactory` 后置兜底确保 `FfmpegAudioRenderer` 优先注册，并启用 `setExceedAudioConstraintsIfNecessary(true)` / `setExceedRendererCapabilitiesIfNecessary(true)`，避免多声道音轨被系统选择器静音丢弃。
+
+3. **增强可移动字幕体验：内嵌文字字幕也支持自由拖动与调位（Issue #1）**
+   - Android 手机/平板端在原有外挂字幕自由拖动的基础上，新增**内嵌文字字幕**（`DraggableSubtitleOverlayBox`）自由拖动、双击复位与抽屉 `上移 / 复位 / 下移` 按钮（Android TV 遥控器模式仍严格隔离关闭）。
+   - Windows 桌面端字幕菜单现亦支持为内嵌文字字幕调节 `位置 ±5%` 与 `重置位置`（外挂字幕继续支持画面直接拖拽）。
+
+4. **应用内直连更新多镜像容错与自动安装体验升级**
+   - Windows 与 Android `UpdateService` 升级为「GitHub 直连 → `gh-proxy.com` → `ghfast.top` → `mirror.ghproxy.com`」多线路自动降级下载，下载后强校验 ZIP/APK 包完整性及 SHA-256（支持 `release-manifest.json` 内置资产哈希）。
+   - Windows 更新器新增 `userdata\logs\updater.log` 日志、安全临时目录判定、10s 超时强制释放旧进程锁与立即 `Environment.Exit(0)` 退出。
+   - Android 安装包改为落盘至 `getExternalFilesDir("updates")`（新增 `file_paths.xml` 映射），补充 `ACTION_INSTALL_PACKAGE` 兜底唤起，并在授权“允许安装未知应用”返回 `ON_RESUME` 时**自动继续调起安装**。
+
+5. **Android 覆盖安装无需卸载旧版（签名一致性保障）**
+   - `v2.2.1`（`versionCode=30`）严格沿用与 `v2.1.0` / `v2.2.0` 完全一致的正式签名证书（`SHA-256: 9c86201c...31fccdc1`），**从 v2.1.0 / v2.2.0 可直接覆盖安装保留全部数据与片库**；同时在 `build.gradle.kts` 增加构建期强校验防止误出未签名包。
+   - *说明：极早期 `v2.0.0` 因历史构建使用过不同证书（`f0ecc148...971d1d`），仅从 `v2.0.0` 跨升至 `v2.1.0+` 需卸载一次，此后所有版本均可无缝覆盖更新。*
+
+---
+
 ## [v2.2.0] - 2026-12-17
 
 `QuarkBox v2.2.0` 正式开启**三网盘共墙时代**：以**新增百度网盘接入**为核心重磅升级，同时带来**跨云重复资源同步选择弹窗**、**「自设计私人影院」自定义文件夹与拖拽整理模式**，并对 Windows、Android 及 Android TV 端的视觉呈现与操作逻辑进行了全面打磨（注：本次 `v2.2.0` 正式发布包覆盖 **Windows x64 原生版** 与 **Android / Android TV 通用 APK**；**macOS / iOS 端本轮暂未同步改版，仍保持 `v2.1.0`**）。

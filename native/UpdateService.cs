@@ -26,6 +26,7 @@ namespace QuarkBoxNative
         public string AssetName = "";
         public string AssetUrl = "";
         public long AssetSize;
+        public string AssetSha256 = "";
         public string Sha256Url = "";
         public string Source = "";
         public bool HasUpdate;
@@ -41,7 +42,7 @@ namespace QuarkBoxNative
 
     public static class UpdateService
     {
-        public const string CurrentVersion = "2.2.0";
+        public const string CurrentVersion = "2.2.1";
         public const string RepoOwner = "hongyanmo";
         public const string RepoName = "QuarkBox";
         public const string RepoUrl = "https://github.com/hongyanmo/QuarkBox";
@@ -368,6 +369,7 @@ namespace QuarkBoxNative
                 info.AssetName = JsonHelper.Str(chosen, "name");
                 info.AssetUrl = JsonHelper.Str(chosen, "browser_download_url");
                 info.AssetSize = JsonHelper.Long(chosen, "size");
+                info.AssetSha256 = JsonHelper.Str(chosen, "sha256");
             }
 
             // Prefer release tag semver first, fallback to platform asset filename semver
@@ -423,6 +425,42 @@ namespace QuarkBoxNative
             return list.Count > 0 ? list.ToArray() : new[] { 0 };
         }
 
+        public static string[] BuildDownloadCandidates(string rawUrl)
+        {
+            var list = new List<string>();
+            if (string.IsNullOrEmpty(rawUrl)) return list.ToArray();
+            list.Add(rawUrl);
+            if (rawUrl.StartsWith("https://github.com/", StringComparison.OrdinalIgnoreCase))
+            {
+                string[] mirrors = new[]
+                {
+                    "https://gh-proxy.com/" + rawUrl,
+                    "https://ghfast.top/" + rawUrl,
+                    "https://mirror.ghproxy.com/" + rawUrl
+                };
+                for (int i = 0; i < mirrors.Length; i++)
+                {
+                    if (!list.Contains(mirrors[i])) list.Add(mirrors[i]);
+                }
+            }
+            return list.ToArray();
+        }
+
+        private static bool IsValidZipArchive(string zipPath)
+        {
+            try
+            {
+                using (var za = ZipFile.OpenRead(zipPath))
+                {
+                    return za.Entries != null && za.Entries.Count > 0;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public static async Task<string> DownloadAndStageAsync(UpdateInfo info, IProgress<UpdateProgress> progress, CancellationToken ct)
         {
             if (info == null || string.IsNullOrEmpty(info.AssetUrl))
@@ -433,71 +471,110 @@ namespace QuarkBoxNative
             string extractDir = Path.Combine(workRoot, "extracted");
             Directory.CreateDirectory(workRoot);
 
-            using (var client = CreateClient(300))
+            string[] candidates = BuildDownloadCandidates(info.AssetUrl);
+            Exception lastError = null;
+            bool downloadedOk = false;
+
+            using (var client = CreateClient(180))
             {
-                if (progress != null)
-                    progress.Report(new UpdateProgress { Stage = "正在连接 GitHub 下载安装包…", Percent = 0 });
-
-                using (var resp = await client.GetAsync(info.AssetUrl, HttpCompletionOption.ResponseHeadersRead, ct))
+                string expectedSha = (info.AssetSha256 ?? "").Trim().ToLowerInvariant();
+                if (string.IsNullOrEmpty(expectedSha) && !string.IsNullOrEmpty(info.Sha256Url))
                 {
-                    if (!resp.IsSuccessStatusCode)
-                        throw new Exception("下载安装包失败（HTTP " + (int)resp.StatusCode + "）");
-
-                    long total = resp.Content.Headers.ContentLength ?? info.AssetSize;
-                    long received = 0;
-                    var buffer = new byte[65536];
-                    long lastReportMs = 0;
-
-                    using (var netStream = await resp.Content.ReadAsStreamAsync())
-                    using (var fs = File.Create(zipPath))
+                    string[] shaCandidates = BuildDownloadCandidates(info.Sha256Url);
+                    for (int si = 0; si < shaCandidates.Length; si++)
                     {
-                        while (true)
+                        try
                         {
-                            int n = await netStream.ReadAsync(buffer, 0, buffer.Length, ct);
-                            if (n <= 0) break;
-                            await fs.WriteAsync(buffer, 0, n, ct);
-                            received += n;
-
-                            long nowMs = Environment.TickCount;
-                            if (progress != null && (nowMs - lastReportMs > 120 || (total > 0 && received >= total)))
+                            string sums = await client.GetStringAsync(shaCandidates[si]);
+                            string found = FindExpectedSha256(sums, info.AssetName);
+                            if (!string.IsNullOrEmpty(found))
                             {
-                                lastReportMs = nowMs;
-                                double pct = total > 0 ? Math.Min(100.0, received * 100.0 / total) : 0;
-                                progress.Report(new UpdateProgress
-                                {
-                                    Stage = "正在下载 " + info.AssetName,
-                                    BytesReceived = received,
-                                    TotalBytes = total,
-                                    Percent = pct
-                                });
+                                expectedSha = found;
+                                break;
                             }
                         }
+                        catch (OperationCanceledException) { throw; }
+                        catch { }
                     }
                 }
 
-                // Optional SHA-256 verification against SHA256SUMS.txt
-                if (!string.IsNullOrEmpty(info.Sha256Url))
+                for (int ci = 0; ci < candidates.Length; ci++)
                 {
-                    if (progress != null)
-                        progress.Report(new UpdateProgress { Stage = "正在校验 SHA-256 完整性…", Percent = 100 });
+                    ct.ThrowIfCancellationRequested();
+                    string url = candidates[ci];
+                    string sourceLabel = ci == 0 ? "直连 GitHub" : ("加速镜像 " + ci + "/" + (candidates.Length - 1));
                     try
                     {
-                        string sums = await client.GetStringAsync(info.Sha256Url);
-                        string expected = FindExpectedSha256(sums, info.AssetName);
-                        if (!string.IsNullOrEmpty(expected))
+                        if (File.Exists(zipPath))
                         {
-                            string actual = ComputeSha256(zipPath);
-                            if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
-                                throw new Exception("SHA-256 校验不匹配，安装包可能下载不完整，请重试。");
+                            try { File.Delete(zipPath); } catch { }
                         }
+                        if (progress != null)
+                            progress.Report(new UpdateProgress { Stage = "正在连接（" + sourceLabel + "）下载安装包…", Percent = 0 });
+
+                        using (var resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct))
+                        {
+                            if (!resp.IsSuccessStatusCode)
+                                throw new Exception(sourceLabel + " 返回 HTTP " + (int)resp.StatusCode);
+
+                            long total = resp.Content.Headers.ContentLength ?? info.AssetSize;
+                            long received = 0;
+                            var buffer = new byte[65536];
+                            long lastReportMs = 0;
+
+                            using (var netStream = await resp.Content.ReadAsStreamAsync())
+                            using (var fs = File.Create(zipPath))
+                            {
+                                while (true)
+                                {
+                                    int n = await netStream.ReadAsync(buffer, 0, buffer.Length, ct);
+                                    if (n <= 0) break;
+                                    await fs.WriteAsync(buffer, 0, n, ct);
+                                    received += n;
+
+                                    long nowMs = Environment.TickCount;
+                                    if (progress != null && (nowMs - lastReportMs > 120 || (total > 0 && received >= total)))
+                                    {
+                                        lastReportMs = nowMs;
+                                        double pct = total > 0 ? Math.Min(100.0, received * 100.0 / total) : 0;
+                                        progress.Report(new UpdateProgress
+                                        {
+                                            Stage = "正在下载 " + info.AssetName + "（" + sourceLabel + "）",
+                                            BytesReceived = received,
+                                            TotalBytes = total,
+                                            Percent = pct
+                                        });
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!IsValidZipArchive(zipPath))
+                            throw new Exception(sourceLabel + " 下载的压缩包损坏或被拦截");
+
+                        if (!string.IsNullOrEmpty(expectedSha))
+                        {
+                            if (progress != null)
+                                progress.Report(new UpdateProgress { Stage = "正在校验 SHA-256 完整性…", Percent = 100 });
+                            string actual = ComputeSha256(zipPath);
+                            if (!string.Equals(actual, expectedSha, StringComparison.OrdinalIgnoreCase))
+                                throw new Exception("SHA-256 校验不匹配（" + sourceLabel + "）");
+                        }
+
+                        downloadedOk = true;
+                        break;
                     }
+                    catch (OperationCanceledException) { throw; }
                     catch (Exception ex)
                     {
-                        if (ex.Message.Contains("SHA-256 校验不匹配")) throw;
-                        // Ignore transient fetch errors of optional SHA256SUMS.txt
+                        lastError = ex;
+                        try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch { }
                     }
                 }
             }
+
+            if (!downloadedOk)
+                throw new Exception("全部下载线路均失败：" + (lastError != null ? lastError.Message : "请检查网络或前往发布页手动下载"));
 
             if (progress != null)
                 progress.Report(new UpdateProgress { Stage = "正在解压安装包…", Percent = 100 });
@@ -563,46 +640,72 @@ namespace QuarkBoxNative
             return null;
         }
 
+        private static string FindUpdateWorkRoot(string payloadDir)
+        {
+            string cur = payloadDir;
+            for (int i = 0; i < 6 && !string.IsNullOrEmpty(cur); i++)
+            {
+                string leaf = Path.GetFileName(cur.TrimEnd('\\', '/'));
+                if (!string.IsNullOrEmpty(leaf) && leaf.StartsWith("QuarkBox-Update-", StringComparison.OrdinalIgnoreCase))
+                    return cur;
+                cur = Path.GetDirectoryName(cur);
+            }
+            return "";
+        }
+
         public static void ApplyStagedUpdateAndRestart(string payloadDir)
         {
             string appDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
-            string workRoot = Path.GetDirectoryName(Path.GetDirectoryName(payloadDir));
-            if (string.IsNullOrEmpty(workRoot)) workRoot = Path.GetTempPath();
-            string scriptPath = Path.Combine(workRoot, "apply-update.ps1");
+            string workRoot = FindUpdateWorkRoot(payloadDir);
+            string scriptDir = !string.IsNullOrEmpty(workRoot) ? workRoot : Path.GetTempPath();
+            string scriptPath = Path.Combine(scriptDir, "apply-update-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".ps1");
             int currentPid = Process.GetCurrentProcess().Id;
 
             string ps =
                 "param([int]$AppPid, [string]$SrcDir, [string]$DstDir, [string]$CleanDir)\r\n" +
                 "$ErrorActionPreference = 'SilentlyContinue'\r\n" +
-                "for ($i = 0; $i -lt 60; $i++) {\r\n" +
+                "$logDir = Join-Path $DstDir 'userdata\\logs'\r\n" +
+                "New-Item -ItemType Directory -Path $logDir -Force | Out-Null\r\n" +
+                "$logFile = Join-Path $logDir 'updater.log'\r\n" +
+                "function ULog($m) { Add-Content -LiteralPath $logFile -Value ((Get-Date -Format 's') + ' ' + $m) -Encoding UTF8 }\r\n" +
+                "ULog \"Start update pid=$AppPid src=$SrcDir dst=$DstDir\"\r\n" +
+                "for ($i = 0; $i -lt 34; $i++) {\r\n" +
                 "  $p = Get-Process -Id $AppPid -ErrorAction SilentlyContinue\r\n" +
                 "  if (-not $p) { break }\r\n" +
                 "  Start-Sleep -Milliseconds 300\r\n" +
                 "}\r\n" +
+                "$still = Get-Process -Id $AppPid -ErrorAction SilentlyContinue\r\n" +
+                "if ($still) { ULog 'Force stopping old process'; Stop-Process -Id $AppPid -Force; Start-Sleep -Milliseconds 500 }\r\n" +
                 "Start-Sleep -Milliseconds 400\r\n" +
                 "Get-ChildItem -LiteralPath $SrcDir -Force | ForEach-Object {\r\n" +
                 "  if ($_.Name -ieq 'userdata') { return }\r\n" +
                 "  $target = Join-Path $DstDir $_.Name\r\n" +
-                "  for ($r = 0; $r -lt 10; $r++) {\r\n" +
+                "  $copied = $false\r\n" +
+                "  for ($r = 0; $r -lt 15; $r++) {\r\n" +
                 "    try {\r\n" +
                 "      Copy-Item -LiteralPath $_.FullName -Destination $target -Recurse -Force -ErrorAction Stop\r\n" +
+                "      $copied = $true\r\n" +
                 "      break\r\n" +
                 "    } catch {\r\n" +
-                "      Start-Sleep -Milliseconds 400\r\n" +
+                "      ULog (\"Retry $r for \" + $_.Name + ': ' + $_.Exception.Message)\r\n" +
+                "      Start-Sleep -Milliseconds 450\r\n" +
                 "    }\r\n" +
                 "  }\r\n" +
+                "  if (-not $copied) { ULog (\"FAILED copy \" + $_.Name) }\r\n" +
                 "}\r\n" +
                 "$exe = Join-Path $DstDir 'QuarkBox.exe'\r\n" +
-                "if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -WorkingDirectory $DstDir }\r\n" +
+                "if (Test-Path -LiteralPath $exe) { ULog 'Relaunching QuarkBox.exe'; Start-Process -FilePath $exe -WorkingDirectory $DstDir }\r\n" +
                 "Start-Sleep -Seconds 2\r\n" +
-                "Remove-Item -LiteralPath $CleanDir -Recurse -Force -ErrorAction SilentlyContinue\r\n";
+                "if ($CleanDir -and (Split-Path -Leaf $CleanDir) -like 'QuarkBox-Update-*') {\r\n" +
+                "  Remove-Item -LiteralPath $CleanDir -Recurse -Force -ErrorAction SilentlyContinue\r\n" +
+                "}\r\n";
 
             File.WriteAllText(scriptPath, ps, new UTF8Encoding(true));
 
             bool needElevation = !CanWriteDirectory(appDir);
             string args = string.Format(
                 "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{0}\" -AppPid {1} -SrcDir \"{2}\" -DstDir \"{3}\" -CleanDir \"{4}\"",
-                scriptPath, currentPid, payloadDir, appDir, workRoot);
+                scriptPath, currentPid, payloadDir, appDir, workRoot ?? "");
 
             var psi = new ProcessStartInfo
             {

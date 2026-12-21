@@ -132,7 +132,7 @@ namespace QuarkBoxNative
 
         public static string CleanFilenameForSubQuery(string fileName)
         {
-            string stem = Path.GetFileNameWithoutExtension(fileName ?? "") ?? "";
+            string stem = MediaParser.SafeGetFileNameWithoutExtension(fileName ?? "") ?? "";
             stem = Regex.Replace(stem, @"「[^」]*」|『[^』]*』|\[[^\]]*(?:压制|字幕|音轨|修复|高码|版)[^\]]*\]|【[^】]*】", " ");
             stem = Regex.Replace(stem, @"[._]+", " ");
             stem = ExpandChineseAlias(stem);
@@ -231,13 +231,13 @@ namespace QuarkBoxNative
         {
             string ext = (rawExt ?? "").Trim().TrimStart('.').ToLowerInvariant();
             if (AllowedExts.Contains(ext)) return ext;
-            string fromName = Path.GetExtension(name ?? "").TrimStart('.').ToLowerInvariant();
+            string fromName = MediaParser.SafeGetExtension(name ?? "").TrimStart('.').ToLowerInvariant();
             if (AllowedExts.Contains(fromName)) return fromName;
             if (!string.IsNullOrEmpty(url))
             {
                 int q = url.IndexOf('?');
                 string pathPart = q >= 0 ? url.Substring(0, q) : url;
-                string fromUrl = Path.GetExtension(pathPart).TrimStart('.').ToLowerInvariant();
+                string fromUrl = MediaParser.SafeGetExtension(pathPart).TrimStart('.').ToLowerInvariant();
                 if (AllowedExts.Contains(fromUrl)) return fromUrl;
             }
             return "";
@@ -846,7 +846,7 @@ namespace QuarkBoxNative
             if (store == null || sub == null || string.IsNullOrEmpty(sub.Url)) return "";
             string cacheKey = "online_" + AppStore.Sha1Short(sub.Url, 16);
             string fileName = string.IsNullOrEmpty(sub.Name) ? ("online." + sub.Ext) : sub.Name;
-            if (string.IsNullOrEmpty(Path.GetExtension(fileName))) fileName += "." + (string.IsNullOrEmpty(sub.Ext) ? "srt" : sub.Ext);
+            if (string.IsNullOrEmpty(MediaParser.SafeGetExtension(fileName))) fileName += "." + (string.IsNullOrEmpty(sub.Ext) ? "srt" : sub.Ext);
 
             string cached = store.GetCachedSubtitlePath(cacheKey, fileName);
             if (!string.IsNullOrEmpty(cached))

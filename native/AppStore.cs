@@ -117,7 +117,7 @@ namespace QuarkBoxNative
                     string f = Path.Combine(CoverDir, c.Substring("/covers/".Length));
                     if (File.Exists(f)) return f;
                 }
-                string f2 = Path.Combine(CoverDir, Path.GetFileName(c));
+                string f2 = Path.Combine(CoverDir, MediaParser.SafeGetFileName(c));
                 if (File.Exists(f2)) return f2;
             }
             if (item.Meta != null && !string.IsNullOrEmpty(item.Meta.DoubanId))
@@ -131,7 +131,7 @@ namespace QuarkBoxNative
         public string SaveSubtitleUtf8(string fid, string fileName, byte[] rawBytes)
         {
             TryMkdir(SubDir);
-            string ext = Path.GetExtension(fileName ?? "");
+            string ext = MediaParser.SafeGetExtension(fileName ?? "");
             if (string.IsNullOrEmpty(ext)) ext = ".srt";
             ext = ext.ToLowerInvariant();
             string dest = Path.Combine(SubDir, Sha1Short(fid, 16) + ext);
@@ -142,7 +142,7 @@ namespace QuarkBoxNative
 
         public string GetCachedSubtitlePath(string fid, string fileName)
         {
-            string ext = Path.GetExtension(fileName ?? "");
+            string ext = MediaParser.SafeGetExtension(fileName ?? "");
             if (string.IsNullOrEmpty(ext)) ext = ".srt";
             string dest = Path.Combine(SubDir, Sha1Short(fid, 16) + ext.ToLowerInvariant());
             if (!File.Exists(dest)) return null;

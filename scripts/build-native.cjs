@@ -22,7 +22,7 @@ const NATIVE_DIR = path.join(ROOT, 'native');
 const OUT_ROOT = path.join(ROOT, 'release');
 const STAGE = path.join(OUT_ROOT, 'QuarkBox-Native');
 const STAGE_NAME = 'QuarkBox-Native';
-const VERSION = '2.2.0';
+const VERSION = '2.2.1';
 
 const FW_DIR = path.join(
   process.env.SystemRoot || 'C:\\Windows',
@@ -88,9 +88,9 @@ function main() {
   const assemblyInfoPath = path.join(os.tmpdir(), 'QuarkBox.AssemblyInfo.' + process.pid + '.cs');
   const assemblyInfo = [
     'using System.Reflection;',
-    '[assembly: AssemblyVersion("2.2.0.0")]',
-    '[assembly: AssemblyFileVersion("2.2.0.0")]',
-    '[assembly: AssemblyInformationalVersion("2.2.0")]'
+    '[assembly: AssemblyVersion("2.2.1.0")]',
+    '[assembly: AssemblyFileVersion("2.2.1.0")]',
+    '[assembly: AssemblyInformationalVersion("2.2.1")]'
   ].join('\r\n') + '\r\n';
   fs.writeFileSync(assemblyInfoPath, assemblyInfo, 'utf8');
   const args = [
@@ -144,7 +144,7 @@ function main() {
   // 写入简洁说明
   const readme = `QuarkBox ${VERSION} · 纯原生三网盘私人影院（Windows x64）
 
-架构与 v2.2.0 核心特性
+架构与 v2.2.1 核心特性
 ----------------------
 - 100% 原生 Windows 应用（WPF DirectX 界面 + libmpv 硬件解码引擎），零浏览器内核、零 Node.js
 - 夸克网盘 + 115 网盘 + 百度网盘三云深度联动，支持同片跨云去重与同步选择弹窗、详情页一键切换片源

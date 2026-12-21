@@ -100,11 +100,69 @@ object MediaParser {
     private val varietyPathHintRegex = Regex("""(综艺|真人秀|脱口秀|晚会|演唱会|concert|variety)""", RegexOption.IGNORE_CASE)
     private val tvPathHintRegex = Regex("""(电视剧|剧集|美剧|韩剧|日剧|英剧|国剧|国产剧|港剧|台剧|全\s*\d+\s*集|共\s*\d+\s*集|\d+-\d+季)""", RegexOption.IGNORE_CASE)
 
-    fun extOf(name: String): String = name.substringAfterLast('.', "").lowercase()
+    private val knownExtsOrdered = listOf(
+        "m2ts", "rmvb", "webm", "mpeg", "ttml",
+        "mkv", "mp4", "avi", "mov", "wmv", "flv", "m4v", "mpg", "vob", "iso",
+        "ass", "ssa", "srt", "vtt", "sup", "idx", "sub", "smi", "ts"
+    )
+
+    private fun isBadNameChar(c: Char): Boolean =
+        c.code < 32 || c.code == 127 || c == '"' || c == '<' || c == '>' || c == '|'
+
+    fun stripBadNameChars(s: String): String {
+        if (s.none { isBadNameChar(it) }) return s
+        val sb = StringBuilder(s.length)
+        for (c in s) {
+            if (!isBadNameChar(c)) sb.append(c)
+        }
+        return sb.toString()
+    }
+
+    private fun findKnownExtIndex(cleaned: String): Pair<Int, String>? {
+        var bestIdx = -1
+        var bestExt = ""
+        for (cand in knownExtsOrdered) {
+            val dotCand = ".$cand"
+            var searchFrom = cleaned.length
+            while (searchFrom >= dotCand.length) {
+                val idx = cleaned.lastIndexOf(dotCand, searchFrom - 1, ignoreCase = true)
+                if (idx < 0) break
+                val end = idx + dotCand.length
+                val endOk = end == cleaned.length || !cleaned[end].let { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' }
+                if (endOk && idx > 0) {
+                    if (idx > bestIdx) {
+                        bestIdx = idx
+                        bestExt = cand
+                    }
+                    break
+                }
+                searchFrom = idx
+            }
+        }
+        return if (bestIdx > 0) bestIdx to bestExt else null
+    }
+
+    fun extOf(name: String): String {
+        val seg = name.substringAfterLast('/').substringAfterLast('\\')
+        val dirty = seg.any { isBadNameChar(it) }
+        val cleaned = if (dirty) stripBadNameChars(seg) else seg
+        val direct = cleaned.substringAfterLast('.', "").lowercase()
+        if (!dirty || direct in videoExts || direct in subExts || direct == "iso") return direct
+        return findKnownExtIndex(cleaned)?.second ?: direct
+    }
 
     fun baseNameOf(name: String): String {
-        val idx = name.lastIndexOf('.')
-        return if (idx > 0) name.substring(0, idx) else name
+        val seg = name.substringAfterLast('/').substringAfterLast('\\')
+        val dirty = seg.any { isBadNameChar(it) }
+        val cleaned = if (dirty) stripBadNameChars(seg) else seg
+        val idx = cleaned.lastIndexOf('.')
+        val directExt = if (idx > 0) cleaned.substring(idx + 1).lowercase() else ""
+        if (!dirty || directExt in videoExts || directExt in subExts || directExt == "iso") {
+            return if (idx > 0) cleaned.substring(0, idx) else cleaned
+        }
+        val fb = findKnownExtIndex(cleaned)
+        if (fb != null) return cleaned.substring(0, fb.first)
+        return if (idx > 0) cleaned.substring(0, idx) else cleaned
     }
 
     fun isVideo(name: String): Boolean = extOf(name) in videoExts

@@ -33,6 +33,7 @@ data class AppUpdateInfo(
     val assetName: String,
     val assetUrl: String,
     val assetSize: Long,
+    val assetSha256: String = "",
     val sha256Url: String,
     val hasUpdate: Boolean,
     val source: String = ""
@@ -256,6 +257,7 @@ object UpdateService {
         val assetName = apkAsset?.optString("name", "").orEmpty()
         val assetUrl = apkAsset?.optString("browser_download_url", "").orEmpty()
         val assetSize = apkAsset?.optLong("size", 0L) ?: 0L
+        val assetSha256 = apkAsset?.optString("sha256", "").orEmpty()
 
         // Prefer release tag semver first, fallback to Android APK asset filename semver
         val latestVersion = extractVersion(tagName)
@@ -274,6 +276,7 @@ object UpdateService {
             assetName = assetName,
             assetUrl = assetUrl,
             assetSize = assetSize,
+            assetSha256 = assetSha256,
             sha256Url = sha256Url,
             hasUpdate = hasUpdate
         )
@@ -303,6 +306,20 @@ object UpdateService {
         return clean.split('.').map { it.toIntOrNull() ?: 0 }
     }
 
+    fun buildDownloadCandidates(rawUrl: String): List<String> {
+        if (rawUrl.isBlank()) return emptyList()
+        val list = ArrayList<String>()
+        list.add(rawUrl)
+        if (rawUrl.startsWith("https://github.com/", ignoreCase = true)) {
+            listOf(
+                "https://gh-proxy.com/$rawUrl",
+                "https://ghfast.top/$rawUrl",
+                "https://mirror.ghproxy.com/$rawUrl"
+            ).forEach { m -> if (!list.contains(m)) list.add(m) }
+        }
+        return list
+    }
+
     suspend fun downloadAndVerifyApk(
         context: Context,
         info: AppUpdateInfo,
@@ -312,64 +329,106 @@ object UpdateService {
             error("当前 Release 未附带 Android (.apk) 安装包，请前往发布页手动下载。")
         }
 
-        val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-        val tempFile = File(updatesDir, "QuarkBox-update.apk.part")
-        val targetFile = File(updatesDir, "QuarkBox-update.apk")
-        if (tempFile.exists()) tempFile.delete()
+        val updatesDir = (context.getExternalFilesDir("updates") ?: File(context.cacheDir, "updates")).apply { mkdirs() }
+        // Clean stale APK/part files first to save space
+        updatesDir.listFiles()?.forEach { f ->
+            if (f.isFile && (f.name.endsWith(".apk", true) || f.name.endsWith(".part", true))) {
+                runCatching { f.delete() }
+            }
+        }
+        val safeVer = info.latestVersion.replace(Regex("[^0-9A-Za-z._-]"), "").ifBlank { "latest" }
+        val tempFile = File(updatesDir, "QuarkBox-v$safeVer.apk.part")
+        val targetFile = File(updatesDir, "QuarkBox-v$safeVer.apk")
 
-        onProgress(UpdateDownloadProgress("正在连接 GitHub 下载安装包…", 0L, info.assetSize, 0f))
-
-        val req = Request.Builder()
-            .url(info.assetUrl)
-            .header("User-Agent", "QuarkBox-Android/${BuildConfig.VERSION_NAME}")
-            .build()
-
-        httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) error("下载安装包失败（HTTP ${resp.code}）")
-            val body = resp.body ?: error("安装包响应体为空")
-            val total = body.contentLength().takeIf { it > 0L } ?: info.assetSize
-            var received = 0L
-            var lastEmit = 0L
-            val buf = ByteArray(32 * 1024)
-
-            body.byteStream().use { input ->
-                FileOutputStream(tempFile).use { output ->
-                    while (true) {
-                        if (!coroutineContext.isActive) {
-                            tempFile.delete()
-                            error("已取消下载")
-                        }
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        output.write(buf, 0, n)
-                        received += n
-                        val now = System.currentTimeMillis()
-                        if (now - lastEmit > 120L || (total > 0L && received >= total)) {
-                            lastEmit = now
-                            val pct = if (total > 0L) (received.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
-                            onProgress(UpdateDownloadProgress("正在下载 ${info.assetName}", received, total, pct))
-                        }
+        var expectedHash = info.assetSha256.trim().lowercase()
+        if (expectedHash.isBlank() && info.sha256Url.isNotBlank()) {
+            for (shaUrl in buildDownloadCandidates(info.sha256Url)) {
+                val found = runCatching {
+                    httpClient.newCall(newRequest(shaUrl)).execute().use { resp ->
+                        if (!resp.isSuccessful) "" else findExpectedSha256(resp.body?.string().orEmpty(), info.assetName)
                     }
+                }.getOrDefault("")
+                if (found.isNotBlank()) {
+                    expectedHash = found
+                    break
                 }
             }
         }
 
-        // Optional SHA-256 verification
-        if (info.sha256Url.isNotBlank()) {
-            onProgress(UpdateDownloadProgress("正在校验 SHA-256 完整性…", tempFile.length(), tempFile.length(), 1f))
-            val expectedHash = runCatching {
-                httpClient.newCall(newRequest(info.sha256Url)).execute().use { resp ->
-                    if (!resp.isSuccessful) "" else findExpectedSha256(resp.body?.string().orEmpty(), info.assetName)
-                }
-            }.getOrDefault("")
+        val candidates = buildDownloadCandidates(info.assetUrl)
+        var lastErr: Throwable? = null
+        var downloaded = false
 
-            if (expectedHash.isNotBlank()) {
-                val actualHash = computeSha256(tempFile)
-                if (!actualHash.equals(expectedHash, ignoreCase = true)) {
-                    tempFile.delete()
-                    error("SHA-256 校验失败，安装包可能下载不完整，请重试。")
+        for ((idx, url) in candidates.withIndex()) {
+            if (!coroutineContext.isActive) {
+                tempFile.delete()
+                error("已取消下载")
+            }
+            val srcLabel = if (idx == 0) "直连 GitHub" else "加速镜像 $idx/${candidates.size - 1}"
+            val res = runCatching {
+                if (tempFile.exists()) tempFile.delete()
+                onProgress(UpdateDownloadProgress("正在连接（$srcLabel）下载安装包…", 0L, info.assetSize, 0f))
+
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "QuarkBox-Android/${BuildConfig.VERSION_NAME}")
+                    .build()
+
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("$srcLabel 返回 HTTP ${resp.code}")
+                    val body = resp.body ?: error("安装包响应体为空")
+                    val total = body.contentLength().takeIf { it > 0L } ?: info.assetSize
+                    var received = 0L
+                    var lastEmit = 0L
+                    val buf = ByteArray(32 * 1024)
+
+                    body.byteStream().use { input ->
+                        FileOutputStream(tempFile).use { output ->
+                            while (true) {
+                                if (!coroutineContext.isActive) {
+                                    tempFile.delete()
+                                    error("已取消下载")
+                                }
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                output.write(buf, 0, n)
+                                received += n
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmit > 120L || (total > 0L && received >= total)) {
+                                    lastEmit = now
+                                    val pct = if (total > 0L) (received.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+                                    onProgress(UpdateDownloadProgress("正在下载 ${info.assetName}（$srcLabel）", received, total, pct))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Verify archive actually parses as a QuarkBox APK (rejects HTML error pages from mirrors)
+                val pkgInfo = context.packageManager.getPackageArchiveInfo(tempFile.absolutePath, 0)
+                if (pkgInfo == null || pkgInfo.packageName != context.packageName) {
+                    error("$srcLabel 下载的文件不是有效的 QuarkBox 安装包")
+                }
+
+                if (expectedHash.isNotBlank()) {
+                    onProgress(UpdateDownloadProgress("正在校验 SHA-256 完整性…", tempFile.length(), tempFile.length(), 1f))
+                    val actualHash = computeSha256(tempFile)
+                    if (!actualHash.equals(expectedHash, ignoreCase = true)) {
+                        error("SHA-256 校验失败（$srcLabel）")
+                    }
                 }
             }
+            if (res.isSuccess) {
+                downloaded = true
+                break
+            }
+            lastErr = res.exceptionOrNull()
+            runCatching { tempFile.delete() }
+            if (!coroutineContext.isActive) error("已取消下载")
+        }
+
+        if (!downloaded) {
+            error("全部下载线路均失败：${lastErr?.message ?: "请检查网络或前往发布页手动下载"}")
         }
 
         if (targetFile.exists()) targetFile.delete()
@@ -421,14 +480,29 @@ object UpdateService {
         }
     }
 
+    @Suppress("DEPRECATION")
     fun launchApkInstaller(context: Context, apkFile: File) {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
-        val intent = Intent(Intent.ACTION_VIEW).apply {
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
-        context.startActivity(intent)
+        runCatching {
+            val resolved = context.packageManager.queryIntentActivities(viewIntent, 0)
+            for (ri in resolved) {
+                context.grantUriPermission(ri.activityInfo.packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(viewIntent)
+        }.onFailure {
+            val installIntent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
+                data = uri
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+            }
+            context.startActivity(installIntent)
+        }
     }
 
     fun openReleasePage(context: Context, url: String) {
