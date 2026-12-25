@@ -218,6 +218,40 @@ namespace QuarkBoxNative
                 }
             }
 
+            // Tombstones for deleted media items & file IDs
+            var deletedMediaItemsOut = new Dictionary<string, object>();
+            if (store.Config != null && store.Config.DeletedMediaItems != null)
+            {
+                foreach (var kv in store.Config.DeletedMediaItems)
+                {
+                    if (!string.IsNullOrEmpty(kv.Key)) deletedMediaItemsOut[kv.Key] = kv.Value;
+                }
+            }
+
+            var deletedMediaFidsOut = new Dictionary<string, object>();
+            if (store.Config != null && store.Config.DeletedMediaFids != null)
+            {
+                foreach (var kv in store.Config.DeletedMediaFids)
+                {
+                    if (!string.IsNullOrEmpty(kv.Key)) deletedMediaFidsOut[kv.Key] = kv.Value;
+                }
+            }
+
+            var mediaSkipRulesOut = new Dictionary<string, object>();
+            if (store.Config != null && store.Config.MediaSkipRules != null)
+            {
+                foreach (var kv in store.Config.MediaSkipRules)
+                {
+                    if (string.IsNullOrEmpty(kv.Key) || kv.Value == null) continue;
+                    mediaSkipRulesOut[kv.Key] = new Dictionary<string, object>
+                    {
+                        { "introSec", kv.Value.IntroSec },
+                        { "outroSec", kv.Value.OutroSec },
+                        { "updatedAt", kv.Value.UpdatedAt }
+                    };
+                }
+            }
+
             return new Dictionary<string, object>
             {
                 { "schema", SchemaVersion },
@@ -227,6 +261,10 @@ namespace QuarkBoxNative
                 { "progress", progObj },
                 { "customFolders", foldersOut },
                 { "deletedCustomFolders", deletedFoldersOut },
+                { "deletedMediaItems", deletedMediaItemsOut },
+                { "deletedMediaFids", deletedMediaFidsOut },
+                { "deletedMediaClearedAt", (store.Config != null ? store.Config.DeletedMediaClearedAt : 0) },
+                { "mediaSkipRules", mediaSkipRulesOut },
                 { "duplicatePlatformChoices", dupChoicesOut }
             };
         }
@@ -365,11 +403,110 @@ namespace QuarkBoxNative
             }
             LibraryScanner.MergeScanRootsIntoConfig(store, incomingRoots);
 
+            // 1b. Merge media tombstones first (under ConfigLock) so deleted items stay deleted across sync!
+            Dictionary<string, long> delMediaItemsSnap;
+            Dictionary<string, long> delMediaFidsSnap;
+            lock (store.ConfigLock)
+            {
+                if (store.Config.DeletedMediaItems == null)
+                    store.Config.DeletedMediaItems = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+                if (store.Config.DeletedMediaFids == null)
+                    store.Config.DeletedMediaFids = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+
+                long incClearedAt = JsonHelper.Long(root, "deletedMediaClearedAt", 0);
+                if (incClearedAt > maxValid) incClearedAt = maxValid;
+                if (incClearedAt > store.Config.DeletedMediaClearedAt)
+                    store.Config.DeletedMediaClearedAt = incClearedAt;
+                long clearedAt = store.Config.DeletedMediaClearedAt;
+
+                var incDelItems = JsonHelper.Dict(root, "deletedMediaItems");
+                if (incDelItems != null)
+                {
+                    foreach (var kv in incDelItems)
+                    {
+                        if (string.IsNullOrEmpty(kv.Key)) continue;
+                        long ts = 0;
+                        if (kv.Value != null) long.TryParse(Convert.ToString(kv.Value), out ts);
+                        if (ts <= 0 || ts <= clearedAt) continue;
+                        if (ts > maxValid) ts = maxValid;
+                        long curTs;
+                        if (!store.Config.DeletedMediaItems.TryGetValue(kv.Key, out curTs) || ts > curTs)
+                            store.Config.DeletedMediaItems[kv.Key] = ts;
+                    }
+                }
+
+                var incDelFids = JsonHelper.Dict(root, "deletedMediaFids");
+                if (incDelFids != null)
+                {
+                    foreach (var kv in incDelFids)
+                    {
+                        if (string.IsNullOrEmpty(kv.Key)) continue;
+                        long ts = 0;
+                        if (kv.Value != null) long.TryParse(Convert.ToString(kv.Value), out ts);
+                        if (ts <= 0 || ts <= clearedAt) continue;
+                        if (ts > maxValid) ts = maxValid;
+                        long curTs;
+                        if (!store.Config.DeletedMediaFids.TryGetValue(kv.Key, out curTs) || ts > curTs)
+                            store.Config.DeletedMediaFids[kv.Key] = ts;
+                    }
+                }
+
+                if (clearedAt > 0)
+                {
+                    var rmItemKeys = new List<string>();
+                    foreach (var kv in store.Config.DeletedMediaItems)
+                        if (kv.Value <= clearedAt) rmItemKeys.Add(kv.Key);
+                    for (int i = 0; i < rmItemKeys.Count; i++)
+                        store.Config.DeletedMediaItems.Remove(rmItemKeys[i]);
+
+                    var rmFidKeys = new List<string>();
+                    foreach (var kv in store.Config.DeletedMediaFids)
+                        if (kv.Value <= clearedAt) rmFidKeys.Add(kv.Key);
+                    for (int i = 0; i < rmFidKeys.Count; i++)
+                        store.Config.DeletedMediaFids.Remove(rmFidKeys[i]);
+                }
+
+                delMediaItemsSnap = new Dictionary<string, long>(store.Config.DeletedMediaItems, StringComparer.OrdinalIgnoreCase);
+                delMediaFidsSnap = new Dictionary<string, long>(store.Config.DeletedMediaFids, StringComparer.OrdinalIgnoreCase);
+            }
+
             // 2. Smart merge library
             int mergedCount = 0;
             int progCount = 0;
             lock (store.LibraryLock)
             {
+            // 2a. Prune any existing local items that are tombstoned remotely or locally
+            var prunedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = store.Library.Count - 1; i >= 0; i--)
+            {
+                var localIt = store.Library[i];
+                if (localIt != null && IsMediaItemTombstoned(localIt, delMediaItemsSnap, delMediaFidsSnap, maxValid))
+                {
+                    if (!string.IsNullOrEmpty(localIt.Id))
+                    {
+                        prunedIds.Add(localIt.Id);
+                        store.Progress.Remove(localIt.Id);
+                    }
+                    store.Library.RemoveAt(i);
+                    mergedCount++;
+                }
+            }
+            if (prunedIds.Count > 0)
+            {
+                lock (store.ConfigLock)
+                {
+                    if (store.Config.CustomFolders != null)
+                    {
+                        foreach (var f in store.Config.CustomFolders)
+                        {
+                            if (f == null || f.ItemIds == null) continue;
+                            int rm = f.ItemIds.RemoveAll(delegate(string x) { return !string.IsNullOrEmpty(x) && prunedIds.Contains(x); });
+                            if (rm > 0) f.UpdatedAt = nowMs;
+                        }
+                    }
+                }
+            }
+
             var existingById = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var existingByKey = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < store.Library.Count; i++)
@@ -385,16 +522,40 @@ namespace QuarkBoxNative
                 if (d == null) continue;
                 var inc = ParseSyncMediaItem(d, store);
                 if (inc == null || string.IsNullOrEmpty(inc.Id)) continue;
+                if (IsMediaItemTombstoned(inc, delMediaItemsSnap, delMediaFidsSnap, maxValid)) continue;
 
                 int idx;
                 if (existingById.TryGetValue(inc.Id, out idx) || existingByKey.TryGetValue(inc.Key, out idx))
                 {
                     var cur = store.Library[idx];
-                    bool preferIncoming = (inc.ManualLocked && !cur.ManualLocked)
-                        || (inc.UpdatedAt > cur.UpdatedAt)
-                        || (cur.Meta == null && inc.Meta != null);
+                    bool preferIncoming;
+                    if (cur.ManualLocked && !inc.ManualLocked)
+                    {
+                        // Never overwrite a locally locked manual title/poster with an unlocked incoming item!
+                        preferIncoming = false;
+                    }
+                    else if (!cur.ManualLocked && inc.ManualLocked)
+                    {
+                        preferIncoming = true;
+                    }
+                    else if (cur.ManualLocked && inc.ManualLocked)
+                    {
+                        preferIncoming = inc.UpdatedAt > cur.UpdatedAt;
+                    }
+                    else
+                    {
+                        preferIncoming = (inc.UpdatedAt > cur.UpdatedAt) || (cur.Meta == null && inc.Meta != null);
+                    }
                     if (preferIncoming)
                     {
+                        // Preserve valid local cover file if incoming lacks a downloaded local cover
+                        string incLocal = store.ResolveCoverLocalPath(inc);
+                        string curLocal = store.ResolveCoverLocalPath(cur);
+                        if (string.IsNullOrEmpty(incLocal) && !string.IsNullOrEmpty(curLocal) && File.Exists(curLocal))
+                        {
+                            inc.Cover = cur.Cover;
+                            if (inc.Meta != null && string.IsNullOrEmpty(inc.Meta.Cover)) inc.Meta.Cover = cur.Cover;
+                        }
                         store.Library[idx] = inc;
                         mergedCount++;
                     }
@@ -564,6 +725,38 @@ namespace QuarkBoxNative
                         if (!string.IsNullOrEmpty(val)) store.Config.DuplicatePlatformChoices[kv.Key] = val;
                     }
                 }
+
+                // 6. Merge per-media skip intro/outro rules (LWW by updatedAt, clamped to maxValid)
+                var skipDict = JsonHelper.Dict(root, "mediaSkipRules");
+                if (skipDict != null)
+                {
+                    if (store.Config.MediaSkipRules == null)
+                        store.Config.MediaSkipRules = new Dictionary<string, MediaSkipRule>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var kv in skipDict)
+                    {
+                        if (string.IsNullOrEmpty(kv.Key)) continue;
+                        var rd = kv.Value as Dictionary<string, object>;
+                        if (rd == null) continue;
+                        long ts = JsonHelper.Long(rd, "updatedAt", 0);
+                        if (ts > maxValid) ts = maxValid;
+                        int intro = JsonHelper.Int(rd, "introSec", -1);
+                        int outro = JsonHelper.Int(rd, "outroSec", -1);
+                        if (intro > 600) intro = 600;
+                        if (intro < -1) intro = -1;
+                        if (outro > 600) outro = 600;
+                        if (outro < -1) outro = -1;
+                        MediaSkipRule curRule;
+                        if (!store.Config.MediaSkipRules.TryGetValue(kv.Key, out curRule) || curRule == null || ts > curRule.UpdatedAt)
+                        {
+                            store.Config.MediaSkipRules[kv.Key] = new MediaSkipRule
+                            {
+                                IntroSec = intro,
+                                OutroSec = outro,
+                                UpdatedAt = ts
+                            };
+                        }
+                    }
+                }
             }
 
             store.SaveConfig();
@@ -579,6 +772,51 @@ namespace QuarkBoxNative
         {
             string txt = File.ReadAllText(filePath, Encoding.UTF8);
             return ImportFromJson(store, txt);
+        }
+
+        private static bool IsMediaItemTombstoned(
+            MediaItem item,
+            Dictionary<string, long> delItems,
+            Dictionary<string, long> delFids,
+            long maxValid)
+        {
+            if (item == null) return false;
+            long effectiveTs = Math.Min(maxValid, Math.Max(item.UpdatedAt, item.AddedAt));
+            long delTs;
+            if (delItems != null && delItems.Count > 0)
+            {
+                if (!string.IsNullOrEmpty(item.Id) && delItems.TryGetValue(item.Id, out delTs))
+                {
+                    if (delTs > maxValid) delTs = maxValid;
+                    if (delTs > 0 && delTs >= effectiveTs) return true;
+                }
+                if (!string.IsNullOrWhiteSpace(item.Key) && delItems.TryGetValue("key:" + item.Key.Trim().ToLowerInvariant(), out delTs))
+                {
+                    if (delTs > maxValid) delTs = maxValid;
+                    if (delTs > 0 && delTs >= effectiveTs) return true;
+                }
+            }
+            if (delFids != null && delFids.Count > 0 && item.Files != null && item.Files.Count > 0)
+            {
+                int checkedCount = 0;
+                int tombCount = 0;
+                foreach (var f in item.Files)
+                {
+                    if (f == null || string.IsNullOrEmpty(f.Fid)) continue;
+                    checkedCount++;
+                    string prov = string.IsNullOrEmpty(f.Provider)
+                        ? (string.IsNullOrEmpty(item.Provider) ? "quark" : item.Provider)
+                        : f.Provider;
+                    string fk = prov.Trim().ToLowerInvariant() + ":" + f.Fid;
+                    if (delFids.TryGetValue(fk, out delTs))
+                    {
+                        if (delTs > maxValid) delTs = maxValid;
+                        if (delTs > 0 && delTs >= effectiveTs) tombCount++;
+                    }
+                }
+                if (checkedCount > 0 && tombCount == checkedCount) return true;
+            }
+            return false;
         }
 
         private static MediaItem ParseSyncMediaItem(Dictionary<string, object> d, AppStore store)

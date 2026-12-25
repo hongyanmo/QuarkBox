@@ -199,6 +199,47 @@ namespace QuarkBoxNative
             cookieBtn.Margin = new Thickness(10, 0, 0, 0);
             btnRow.Children.Add(refreshBtn);
             btnRow.Children.Add(cookieBtn);
+
+            string selectedChannel = "web";
+            Action loadQr = null;
+            var channelRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 0, 0, 12) };
+            var chButtons = new Dictionary<string, Button>();
+            Action updateChannelUi = delegate
+            {
+                foreach (var kv in chButtons)
+                {
+                    bool act = string.Equals(kv.Key, selectedChannel, StringComparison.OrdinalIgnoreCase);
+                    kv.Value.Background = act ? CinemaTheme.AccentBrush : CinemaTheme.GlassLightBrush;
+                    var tb = kv.Value.Content as TextBlock;
+                    if (tb != null) tb.Foreground = act ? CinemaTheme.DarkTextBrush : CinemaTheme.MutedBrush;
+                }
+            };
+            string[][] channels = new string[][] { new[] { "web", "网页端" }, new[] { "tv", "电视端" }, new[] { "alipaymini", "小程序" }, new[] { "qandroid", "安卓端" } };
+            foreach (var ch in channels)
+            {
+                string code = ch[0];
+                var b = new Button
+                {
+                    Content = new TextBlock { Text = ch[1], FontSize = 11.5, FontWeight = FontWeights.SemiBold },
+                    Height = 26,
+                    Padding = new Thickness(10, 0, 10, 0),
+                    Margin = new Thickness(3, 0, 3, 0),
+                    BorderThickness = new Thickness(0),
+                    Cursor = Cursors.Hand,
+                    Template = CinemaTheme.RoundedButtonTemplate(13)
+                };
+                b.Click += delegate
+                {
+                    if (selectedChannel == code) return;
+                    selectedChannel = code;
+                    updateChannelUi();
+                    if (loadQr != null) loadQr();
+                };
+                chButtons[code] = b;
+                channelRow.Children.Add(b);
+            }
+            updateChannelUi();
+            stack.Children.Add(channelRow);
             stack.Children.Add(btnRow);
 
             Qr115SessionInfo sess = null;
@@ -208,7 +249,7 @@ namespace QuarkBoxNative
             int qrLoadGen = 0;
             var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1800) };
 
-            Action loadQr = async delegate
+            loadQr = async delegate
             {
                 int gen = ++qrLoadGen;
                 timer.Stop();
@@ -217,7 +258,7 @@ namespace QuarkBoxNative
                 statusTb.Text = "正在获取 115 二维码…";
                 try
                 {
-                    var newSess = await net115.StartQrLoginAsync();
+                    var newSess = await net115.StartQrLoginAsync(selectedChannel);
                     if (disposed || gen != qrLoadGen) return;
                     sess = newSess;
                     qrImg.Source = QrCodeEncoder.RenderToBitmap(sess.QrUrl, 6, 2);

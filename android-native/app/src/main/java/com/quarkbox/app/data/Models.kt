@@ -98,8 +98,33 @@ data class AppConfig(
     val lastCloudSyncAt: Long = 0L,
     val duplicatePlatformChoices: Map<String, String> = emptyMap(),
     val customFolders: List<CustomFolder> = emptyList(),
-    val deletedCustomFolders: Map<String, Long> = emptyMap()
+    val deletedCustomFolders: Map<String, Long> = emptyMap(),
+    val deletedMediaItems: Map<String, Long> = emptyMap(),
+    val deletedMediaFids: Map<String, Long> = emptyMap(),
+    val mediaSkipRules: Map<String, MediaSkipRule> = emptyMap()
 )
+
+data class MediaSkipRule(
+    val introSec: Int = -1, // -1=inherit, 0=disabled, >0=intro end seconds
+    val outroSec: Int = -1, // -1=inherit, 0=disabled, >0=outro length from end seconds
+    val updatedAt: Long = 0L
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("introSec", introSec)
+        put("outroSec", outroSec)
+        put("updatedAt", updatedAt)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject?): MediaSkipRule? {
+            if (o == null) return null
+            val intro = o.optInt("introSec", -1).coerceIn(-1, 600)
+            val outro = o.optInt("outroSec", -1).coerceIn(-1, 600)
+            val ts = o.optLong("updatedAt", 0L).coerceAtLeast(0L)
+            return MediaSkipRule(introSec = intro, outroSec = outro, updatedAt = ts)
+        }
+    }
+}
 
 data class CustomFolder(
     val id: String,
@@ -576,7 +601,11 @@ data class PlayerPrefs(
     val stereoDownmix: Boolean = true,
     val stereoDownmixUserSet: Boolean = false,
     val subtitleOffsetXFrac: Float = 0f,
-    val subtitleOffsetYFrac: Float = 0f
+    val subtitleOffsetYFrac: Float = 0f,
+    val skipIntroPrompt: Boolean = true,
+    val autoSkipIntroOutro: Boolean = false,
+    val defaultIntroSeconds: Int = 90,
+    val defaultOutroSeconds: Int = 120
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("preferredResolution", preferredResolution)
@@ -592,6 +621,10 @@ data class PlayerPrefs(
         put("audioPassthrough", audioPassthrough)
         put("stereoDownmix", stereoDownmix)
         put("stereoDownmixUserSet", stereoDownmixUserSet)
+        put("skipIntroPrompt", skipIntroPrompt)
+        put("autoSkipIntroOutro", autoSkipIntroOutro)
+        put("defaultIntroSeconds", defaultIntroSeconds.coerceIn(0, 300))
+        put("defaultOutroSeconds", defaultOutroSeconds.coerceIn(0, 300))
         if (externalPlayerPackage.isNotBlank()) put("externalPlayerPackage", externalPlayerPackage)
     }
 
@@ -618,7 +651,11 @@ data class PlayerPrefs(
                 // Default ON when upgrading from older builds that defaulted stereoDownmix=false
                 // (fixes silent DTS / 5.1 / 7.1 original streams on Snapdragon 8E5 & phone speakers).
                 stereoDownmix = if (userSetDownmix) o.optBoolean("stereoDownmix", true) else true,
-                stereoDownmixUserSet = userSetDownmix
+                stereoDownmixUserSet = userSetDownmix,
+                skipIntroPrompt = o.optBoolean("skipIntroPrompt", true),
+                autoSkipIntroOutro = o.optBoolean("autoSkipIntroOutro", false),
+                defaultIntroSeconds = o.optInt("defaultIntroSeconds", 90).coerceIn(0, 300),
+                defaultOutroSeconds = o.optInt("defaultOutroSeconds", 120).coerceIn(0, 300)
             )
         }
     }

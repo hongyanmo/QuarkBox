@@ -24,6 +24,7 @@ namespace QuarkBoxNative
         public string Sign = "";
         public long Time;
         public string QrUrl = "";
+        public string App = "web";
         public long ExpiresAt;
     }
 
@@ -236,11 +237,13 @@ namespace QuarkBoxNative
     public class Netdisk115Client
     {
         public const string UA_115_BROWSER = "Mozilla/5.0 115Browser/27.0.5.7";
+        public const string UA_CHROME = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
         public const string REFERER_115 = "https://115.com/";
         public const string ORIGIN_115 = "https://115.com";
 
         private readonly AppStore _store;
         private readonly HttpClient _http;
+        private readonly HttpClient _qrPollHttp;
         private readonly JavaScriptSerializer _json;
         private readonly object _cacheLock = new object();
         private readonly Dictionary<string, PlayStreamInfo> _streamCache = new Dictionary<string, PlayStreamInfo>();
@@ -262,13 +265,20 @@ namespace QuarkBoxNative
                 UseCookies = false
             };
             _http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
+
+            var pollHandler = new HttpClientHandler
+            {
+                AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+                UseCookies = false
+            };
+            _qrPollHttp = new HttpClient(pollHandler) { Timeout = TimeSpan.FromSeconds(45) };
         }
 
         public bool HasCookie()
         {
             if (string.IsNullOrWhiteSpace(Cookie)) return false;
             var map = ParseCookieMap(Cookie);
-            return map.ContainsKey("UID") && map.ContainsKey("CID") && map.ContainsKey("SEID");
+            return map.ContainsKey("UID") && (map.ContainsKey("CID") || map.ContainsKey("SEID") || map.ContainsKey("KID"));
         }
 
         public void SetCookie(string raw, bool save = true)
@@ -295,7 +305,54 @@ namespace QuarkBoxNative
         private static string NormalizeCookie(string raw)
         {
             if (string.IsNullOrWhiteSpace(raw)) return "";
-            return raw.Replace("\r", "").Replace("\n", "").Trim();
+            string c = raw.Replace("\r", "").Replace("\n", "").Trim();
+            if (c.StartsWith("Cookie:", StringComparison.OrdinalIgnoreCase))
+                c = c.Substring(7).Trim();
+            c = c.Trim('"', '\'');
+            return c;
+        }
+
+        public static string NormalizeQrApp(string app)
+        {
+            string a = (app ?? "web").Trim().ToLowerInvariant();
+            if (a == "tv" || a == "alipaymini" || a == "wechatmini" || a == "qandroid" || a == "android" || a == "ios" || a == "linux" || a == "mac")
+                return a;
+            return "web";
+        }
+
+        public static string ExtractQrLoginCookies(Dictionary<string, object> loginDict, IEnumerable<string> setCookies)
+        {
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (setCookies != null)
+            {
+                foreach (var sc in setCookies)
+                {
+                    if (string.IsNullOrEmpty(sc)) continue;
+                    string first = sc.Split(';')[0];
+                    int eq = first.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string k = first.Substring(0, eq).Trim();
+                    string v = first.Substring(eq + 1).Trim();
+                    if (k.Length > 0 && v.Length > 0 && v != "deleted") map[k] = v;
+                }
+            }
+            var ldata = JsonHelper.Dict(loginDict, "data");
+            var ck = JsonHelper.Dict(ldata, "cookie");
+            if (ck != null)
+            {
+                foreach (var kv in ck)
+                {
+                    string v = kv.Value == null ? "" : Convert.ToString(kv.Value).Trim();
+                    if (!string.IsNullOrEmpty(kv.Key) && !string.IsNullOrEmpty(v)) map[kv.Key] = v;
+                }
+            }
+            var sb = new StringBuilder();
+            foreach (var kv in map)
+            {
+                if (sb.Length > 0) sb.Append("; ");
+                sb.Append(kv.Key).Append('=').Append(kv.Value);
+            }
+            return sb.ToString();
         }
 
         private static Dictionary<string, string> ParseCookieMap(string raw)
@@ -391,16 +448,25 @@ namespace QuarkBoxNative
 
         /* ==================== QR Code Login ==================== */
 
-        public async Task<Qr115SessionInfo> StartQrLoginAsync(CancellationToken ct = default(CancellationToken))
+        public Task<Qr115SessionInfo> StartQrLoginAsync(CancellationToken ct = default(CancellationToken))
         {
-            var dict = await GetJsonAsync("https://qrcodeapi.115.com/api/1.0/web/1.0/token", UA_115_BROWSER, false, ct).ConfigureAwait(false);
-            if (JsonHelper.Int(dict, "state") != 1)
-                throw new Exception(JsonHelper.Str(dict, "message", "获取 115 二维码失败"));
+            return StartQrLoginAsync("web", ct);
+        }
+
+        public async Task<Qr115SessionInfo> StartQrLoginAsync(string app, CancellationToken ct = default(CancellationToken))
+        {
+            string channel = NormalizeQrApp(app);
+            string tokenUrl = "https://qrcodeapi.115.com/api/1.0/" + channel + "/1.0/token";
+            var dict = await GetJsonAsync(tokenUrl, UA_CHROME, false, ct).ConfigureAwait(false);
+            if (!JsonHelper.Bool(dict, "state", false))
+                throw new Exception(JsonHelper.Str(dict, "message", JsonHelper.Str(dict, "error", "获取 115 二维码失败")));
             var data = JsonHelper.Dict(dict, "data");
             string uid = JsonHelper.Str(data, "uid");
             string sign = JsonHelper.Str(data, "sign");
             long time = JsonHelper.Long(data, "time");
             string qrcode = JsonHelper.Str(data, "qrcode");
+            if (string.IsNullOrEmpty(qrcode) && !string.IsNullOrEmpty(uid))
+                qrcode = "https://115.com/scan/dg-" + uid;
             if (string.IsNullOrEmpty(uid) || string.IsNullOrEmpty(qrcode))
                 throw new Exception("115 二维码响应缺少 uid 或内容");
             return new Qr115SessionInfo
@@ -409,6 +475,7 @@ namespace QuarkBoxNative
                 Sign = sign,
                 Time = time,
                 QrUrl = qrcode,
+                App = channel,
                 ExpiresAt = JsonHelper.NowMs() + 4 * 60 * 1000
             };
         }
@@ -418,6 +485,7 @@ namespace QuarkBoxNative
             if (session == null || string.IsNullOrEmpty(session.Uid))
                 return new QrPollResult { Status = "expired", Message = "二维码已失效，请刷新" };
 
+            string channel = NormalizeQrApp(session.App);
             string url = "https://qrcodeapi.115.com/get/status/?uid=" + Uri.EscapeDataString(session.Uid) +
                 "&time=" + session.Time +
                 "&sign=" + Uri.EscapeDataString(session.Sign) +
@@ -426,22 +494,38 @@ namespace QuarkBoxNative
             Dictionary<string, object> dict;
             try
             {
-                dict = await GetJsonAsync(url, UA_115_BROWSER, false, ct).ConfigureAwait(false);
+                using (var req = new HttpRequestMessage(HttpMethod.Get, url))
+                {
+                    req.Headers.TryAddWithoutValidation("User-Agent", UA_CHROME);
+                    req.Headers.TryAddWithoutValidation("Referer", REFERER_115);
+                    req.Headers.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
+                    using (var res = await _qrPollHttp.SendAsync(req, ct).ConfigureAwait(false))
+                    {
+                        string txt = await res.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        dict = _json.DeserializeObject(txt) as Dictionary<string, object>;
+                    }
+                }
             }
             catch
             {
                 return new QrPollResult { Status = "waiting", Message = "等待 115 App 扫码…" };
             }
 
-            if (JsonHelper.Int(dict, "state") != 1)
+            if (dict == null)
+                return new QrPollResult { Status = "waiting", Message = "等待 115 App 扫码…" };
+
+            if (!JsonHelper.Bool(dict, "state", false))
             {
-                int code = JsonHelper.Int(dict, "code");
+                int code = JsonHelper.Int(dict, "code", JsonHelper.Int(dict, "errno"));
                 if (code == 40199002)
                     return new QrPollResult { Status = "expired", Message = "二维码已过期，请刷新" };
                 return new QrPollResult { Status = "waiting", Message = "等待扫码…" };
             }
 
             var data = JsonHelper.Dict(dict, "data");
+            if (data == null)
+                return new QrPollResult { Status = "waiting", Message = "等待 115 App 扫码…" };
+
             int st = JsonHelper.Int(data, "status", 0);
             if (st == 1)
                 return new QrPollResult { Status = "waiting", Message = "已扫码，请在手机 115 App 点击确认登录" };
@@ -453,30 +537,31 @@ namespace QuarkBoxNative
             {
                 try
                 {
-                    using (var req = new HttpRequestMessage(HttpMethod.Post, "https://passportapi.115.com/app/1.0/web/1.0/login/qrcode"))
+                    string loginUrl = "https://passportapi.115.com/app/1.0/" + channel + "/1.0/login/qrcode";
+                    using (var req = new HttpRequestMessage(HttpMethod.Post, loginUrl))
                     {
-                        req.Headers.TryAddWithoutValidation("User-Agent", UA_115_BROWSER);
+                        req.Headers.TryAddWithoutValidation("User-Agent", UA_CHROME);
                         req.Headers.TryAddWithoutValidation("Referer", REFERER_115);
                         req.Content = new FormUrlEncodedContent(new[]
                         {
                             new KeyValuePair<string, string>("account", session.Uid),
-                            new KeyValuePair<string, string>("app", "web")
+                            new KeyValuePair<string, string>("app", channel)
                         });
                         using (var res = await _http.SendAsync(req, ct).ConfigureAwait(false))
                         {
                             string txt = await res.Content.ReadAsStringAsync().ConfigureAwait(false);
                             var loginDict = _json.DeserializeObject(txt) as Dictionary<string, object>;
-                            if (JsonHelper.Int(loginDict, "state") != 1)
-                                return new QrPollResult { Status = "failed", Message = JsonHelper.Str(loginDict, "message", "115 登录确认失败") };
-                            var ldata = JsonHelper.Dict(loginDict, "data");
-                            var ck = JsonHelper.Dict(ldata, "cookie");
-                            string uid = JsonHelper.Str(ck, "UID");
-                            string cid = JsonHelper.Str(ck, "CID");
-                            string seid = JsonHelper.Str(ck, "SEID");
-                            string kid = JsonHelper.Str(ck, "KID");
-                            if (string.IsNullOrEmpty(uid) || string.IsNullOrEmpty(cid) || string.IsNullOrEmpty(seid))
-                                return new QrPollResult { Status = "failed", Message = "未获取到完整的 115 登录凭据" };
-                            string cookieStr = "UID=" + uid + "; CID=" + cid + "; SEID=" + seid + (string.IsNullOrEmpty(kid) ? "" : "; KID=" + kid);
+                            if (!JsonHelper.Bool(loginDict, "state", false))
+                            {
+                                string err = JsonHelper.Str(loginDict, "message", JsonHelper.Str(loginDict, "error", "115 登录确认失败"));
+                                return new QrPollResult { Status = "failed", Message = err + "（可尝试切换上方登录通道）" };
+                            }
+                            IEnumerable<string> setCookies = null;
+                            res.Headers.TryGetValues("Set-Cookie", out setCookies);
+                            string cookieStr = ExtractQrLoginCookies(loginDict, setCookies);
+                            var ckMap = ParseCookieMap(cookieStr);
+                            if (!ckMap.ContainsKey("UID") || (!ckMap.ContainsKey("CID") && !ckMap.ContainsKey("SEID") && !ckMap.ContainsKey("KID")))
+                                return new QrPollResult { Status = "failed", Message = "未获取到完整的 115 登录凭据，请切换登录通道或改用 Cookie" };
                             SetCookie(cookieStr, true);
                             await ValidateAndSaveAsync(ct).ConfigureAwait(false);
                             return new QrPollResult { Status = "success", Message = "115 登录成功" };
@@ -495,15 +580,55 @@ namespace QuarkBoxNative
 
         public async Task<QuarkUser> ValidateAndSaveAsync(CancellationToken ct = default(CancellationToken))
         {
-            var nav = await GetJsonAsync("https://my.115.com/?ct=ajax&ac=nav&_=" + (JsonHelper.NowMs() / 1000), UA_115_BROWSER, true, ct).ConfigureAwait(false);
-            if (!JsonHelper.Bool(nav, "state", false))
+            string nick = "115 用户";
+            string face = "";
+            int vip = 0;
+            bool forever = false;
+            bool ok = false;
+
+            try
+            {
+                var nav = await GetJsonAsync("https://my.115.com/?ct=ajax&ac=nav&_=" + (JsonHelper.NowMs() / 1000), UA_115_BROWSER, true, ct).ConfigureAwait(false);
+                if (JsonHelper.Bool(nav, "state", false))
+                {
+                    var data = JsonHelper.Dict(nav, "data");
+                    nick = JsonHelper.Str(data, "user_name", nick);
+                    face = JsonHelper.Str(data, "face");
+                    vip = JsonHelper.Int(data, "vip", 0);
+                    forever = JsonHelper.Int(data, "forever", 0) != 0;
+                    ok = true;
+                }
+            }
+            catch { }
+
+            if (!ok)
+            {
+                try
+                {
+                    var uinfo = await GetJsonAsync("https://webapi.115.com/user/info?_=" + (JsonHelper.NowMs() / 1000), UA_115_BROWSER, true, ct).ConfigureAwait(false);
+                    if (JsonHelper.Bool(uinfo, "state", false))
+                    {
+                        var data = JsonHelper.Dict(uinfo, "data");
+                        nick = JsonHelper.Str(data, "user_name", JsonHelper.Str(data, "user_id", nick));
+                        face = JsonHelper.Str(data, "user_face_m", JsonHelper.Str(data, "user_face_l"));
+                        vip = JsonHelper.Int(data, "vip", 0);
+                        ok = true;
+                    }
+                }
+                catch { }
+            }
+
+            Dictionary<string, object> indexInfo = null;
+            try
+            {
+                indexInfo = await GetJsonAsync("https://webapi.115.com/files/index_info", UA_115_BROWSER, true, ct).ConfigureAwait(false);
+                if (!ok && JsonHelper.Bool(indexInfo, "state", false)) ok = true;
+            }
+            catch { }
+
+            if (!ok)
                 throw new Netdisk115AuthException("115 登录态已失效，请重新扫码或更新 Cookie");
 
-            var data = JsonHelper.Dict(nav, "data");
-            string nick = JsonHelper.Str(data, "user_name", "115 用户");
-            string face = JsonHelper.Str(data, "face");
-            int vip = JsonHelper.Int(data, "vip", 0);
-            bool forever = JsonHelper.Int(data, "forever", 0) != 0;
             string memType = forever ? "115 永久 VIP" : (vip > 0 ? "115 VIP" : "115 普通用户");
 
             var user = new QuarkUser
@@ -517,13 +642,15 @@ namespace QuarkBoxNative
             var member = new QuarkMember { MemberType = memType };
             try
             {
-                var info = await GetJsonAsync("https://webapi.115.com/files/index_info", UA_115_BROWSER, true, ct).ConfigureAwait(false);
-                var idata = JsonHelper.Dict(info, "data");
-                var sp = JsonHelper.Dict(idata, "space_info");
-                var allTot = JsonHelper.Dict(sp, "all_total");
-                var allUse = JsonHelper.Dict(sp, "all_use");
-                member.TotalCapacity = (long)JsonHelper.Double(allTot, "size", 0);
-                member.UseCapacity = (long)JsonHelper.Double(allUse, "size", 0);
+                if (indexInfo != null)
+                {
+                    var idata = JsonHelper.Dict(indexInfo, "data");
+                    var sp = JsonHelper.Dict(idata, "space_info");
+                    var allTot = JsonHelper.Dict(sp, "all_total");
+                    var allUse = JsonHelper.Dict(sp, "all_use");
+                    member.TotalCapacity = (long)JsonHelper.Double(allTot, "size", 0);
+                    member.UseCapacity = (long)JsonHelper.Double(allUse, "size", 0);
+                }
             }
             catch { }
 
@@ -744,8 +871,11 @@ namespace QuarkBoxNative
                     int w = JsonHelper.Int(vdict, "width");
                     int h = JsonHelper.Int(vdict, "height");
                     double dur = JsonHelper.Double(vdict, "play_long");
-                    string mainUrl = JsonHelper.Str(vdict, "video_url");
-                    var vlist = JsonHelper.List(vdict, "video_url_list");
+                    object vuRaw = null;
+                    vdict.TryGetValue("video_url", out vuRaw);
+                    string mainUrl = (vuRaw is string) ? ((string)vuRaw).Trim() : "";
+                    var vlist = JsonHelper.List(vdict, "video_url");
+                    if (vlist.Count == 0) vlist = JsonHelper.List(vdict, "video_url_list");
                     if (vlist.Count == 0) vlist = JsonHelper.List(vdict, "list");
 
                     foreach (var obj in vlist)
@@ -753,23 +883,27 @@ namespace QuarkBoxNative
                         var vd = obj as Dictionary<string, object>;
                         if (vd == null) continue;
                         string u = JsonHelper.Str(vd, "url");
-                        if (string.IsNullOrEmpty(u)) continue;
+                        if (string.IsNullOrEmpty(u) || !u.StartsWith("http", StringComparison.OrdinalIgnoreCase)) continue;
                         int defn = JsonHelper.Int(vd, "definition");
-                        string resCode = Map115Def(defn);
-                        variants.Add(new VideoVariant
+                        int vh = JsonHelper.Int(vd, "height", 0);
+                        string resCode = Map115Def(defn, vh);
+                        if (!variants.Exists(delegate(VideoVariant x) { return string.Equals(x.Resolution, resCode, StringComparison.OrdinalIgnoreCase); }))
                         {
-                            Resolution = resCode,
-                            Url = u,
-                            Width = JsonHelper.Int(vd, "width", w),
-                            Height = JsonHelper.Int(vd, "height", h),
-                            Duration = dur,
-                            Format = "m3u8",
-                            UserAgent = UA_115_BROWSER,
-                            Cookie = Cookie,
-                            Referer = REFERER_115
-                        });
+                            variants.Add(new VideoVariant
+                            {
+                                Resolution = resCode,
+                                Url = u,
+                                Width = JsonHelper.Int(vd, "width", 0),
+                                Height = vh,
+                                Duration = dur,
+                                Format = "m3u8",
+                                UserAgent = UA_115_BROWSER,
+                                Cookie = Cookie,
+                                Referer = REFERER_115
+                            });
+                        }
                     }
-                    if (vlist.Count == 0 && !string.IsNullOrEmpty(mainUrl))
+                    if (vlist.Count == 0 && mainUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
                     {
                         variants.Add(new VideoVariant
                         {
@@ -817,29 +951,32 @@ namespace QuarkBoxNative
             return result;
         }
 
-        private static string Map115Def(int defn)
+        private static string Map115Def(int defn, int height)
         {
-            switch (defn)
-            {
-                case 5: return "4k";
-                case 4: return "2k";
-                case 3: return "super";
-                case 2: return "high";
-                case 1: return "normal";
-                default: return "high";
-            }
+            if (defn == 100) return "4k";
+            if (defn == 5) return "2k";
+            if (defn == 4 || defn == 3) return "super";
+            if (defn == 2) return "high";
+            if (defn == 1) return "normal";
+            if (height >= 2000) return "4k";
+            if (height >= 1400) return "2k";
+            if (height >= 1000) return "super";
+            if (height >= 700) return "high";
+            return "high";
         }
 
         public async Task<string> DownloadSubtitleToLocalAsync(SubtitleTrack sub, CancellationToken ct = default(CancellationToken))
         {
-            if (sub == null || string.IsNullOrEmpty(sub.Fid)) return null;
-            string cached = _store.GetCachedSubtitlePath("115_" + sub.Fid, sub.Name);
+            if (sub == null || (string.IsNullOrEmpty(sub.Fid) && string.IsNullOrEmpty(sub.PickCode))) return null;
+            string pc = !string.IsNullOrEmpty(sub.PickCode) ? sub.PickCode : sub.Fid;
+            string cacheKey = "115_" + (!string.IsNullOrEmpty(sub.Fid) ? sub.Fid : pc);
+            string cached = _store.GetCachedSubtitlePath(cacheKey, sub.Name);
             if (!string.IsNullOrEmpty(cached))
             {
                 sub.LocalPath = cached;
                 return cached;
             }
-            var dl = await GetDownloadUrlWithCookieAsync(sub.Fid, false, ct).ConfigureAwait(false);
+            var dl = await GetDownloadUrlWithCookieAsync(pc, false, ct).ConfigureAwait(false);
             using (var req = new HttpRequestMessage(HttpMethod.Get, dl.Item1))
             {
                 req.Headers.TryAddWithoutValidation("User-Agent", UA_115_BROWSER);
@@ -850,7 +987,7 @@ namespace QuarkBoxNative
                 {
                     if (!res.IsSuccessStatusCode) throw new Exception("115 字幕下载失败 HTTP " + (int)res.StatusCode);
                     byte[] bytes = await res.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
-                    string saved = _store.SaveSubtitleUtf8("115_" + sub.Fid, sub.Name, bytes);
+                    string saved = _store.SaveSubtitleUtf8(cacheKey, sub.Name, bytes);
                     sub.LocalPath = saved;
                     return saved;
                 }

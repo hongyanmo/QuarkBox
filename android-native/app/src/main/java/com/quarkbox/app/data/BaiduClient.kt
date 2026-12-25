@@ -60,12 +60,38 @@ class BaiduClient(private val store: AppStore) {
 
         fun asHeader(): String = jar.entries.joinToString("; ") { "${it.key}=${it.value}" }
 
+        fun seed(name: String, value: String) {
+            if (name.isNotBlank() && value.isNotBlank()) jar[name] = value
+        }
+
+        fun seedFromHeader(header: String) {
+            for (part in header.split(';')) {
+                val idx = part.indexOf('=')
+                if (idx > 0) seed(part.substring(0, idx).trim(), part.substring(idx + 1).trim())
+            }
+        }
+
         fun clear() = jar.clear()
     }
 
     val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    private val noRedirectClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
+    private val qrPollHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
@@ -118,19 +144,20 @@ class BaiduClient(private val store: AppStore) {
     /* ==================== QR Code Login (Baidu App) ==================== */
 
     suspend fun startQrLogin(): QrBaiduSessionInfo = withContext(Dispatchers.IO) {
-        val gid = "BAIDU_QR_" + System.currentTimeMillis().toString()
-        val tt = (System.currentTimeMillis() / 1000L).toString()
+        val gid = java.util.UUID.randomUUID().toString()
+        val tt = System.currentTimeMillis().toString()
         val url = "$PASSPORT_BASE/v2/api/getqrcode".toHttpUrl().newBuilder()
             .addQueryParameter("lp", "pc")
             .addQueryParameter("qrloginfrom", "pc")
             .addQueryParameter("gid", gid)
             .addQueryParameter("apiver", "v3")
             .addQueryParameter("tt", tt)
+            .addQueryParameter("tpl", "netdisk")
             .build()
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", UA_WEB)
-            .header("Referer", "$PASSPORT_BASE/")
+            .header("Referer", "$WEB_BASE/")
             .get()
             .build()
         httpClient.newCall(req).execute().use { resp ->
@@ -144,14 +171,17 @@ class BaiduClient(private val store: AppStore) {
             val sign = root.optString("sign")
             val imgUrl = root.optString("imgurl")
             if (sign.isBlank()) throw Exception("百度二维码数据不完整")
-            val qrImageUrl = if (imgUrl.startsWith("http")) imgUrl
-            else "$PASSPORT_BASE/v2/api/qrcode?sign=${java.net.URLEncoder.encode(sign, "UTF-8")}&lp=pc&qrloginfrom=pc"
+            val qrImageUrl = when {
+                imgUrl.startsWith("http://", true) || imgUrl.startsWith("https://", true) -> imgUrl
+                imgUrl.isNotBlank() -> "https://${imgUrl.trimStart('/')}"
+                else -> "$PASSPORT_BASE/v2/api/qrcode?sign=${java.net.URLEncoder.encode(sign, "UTF-8")}&lp=pc&qrloginfrom=pc"
+            }
             QrBaiduSessionInfo(
                 sign = sign,
                 gid = gid,
                 qrImageUrl = qrImageUrl,
-                qrUrl = "$PASSPORT_BASE/v2/api/qrcode?sign=$sign",
-                expiresAt = System.currentTimeMillis() + 5 * 60 * 1000L
+                qrUrl = "$PASSPORT_BASE/v2/api/qrcode?sign=$sign&lp=pc",
+                expiresAt = System.currentTimeMillis() + 4 * 60 * 1000L
             )
         }
     }
@@ -172,56 +202,72 @@ class BaiduClient(private val store: AppStore) {
     }
 
     suspend fun pollQrLogin(session: QrBaiduSessionInfo): QrPollResult = withContext(Dispatchers.IO) {
+        if (System.currentTimeMillis() > session.expiresAt) {
+            return@withContext QrPollResult("expired", "二维码已过期，请点击刷新")
+        }
         val url = "$PASSPORT_BASE/channel/unicast".toHttpUrl().newBuilder()
             .addQueryParameter("channel_id", session.sign)
+            .addQueryParameter("tpl", "netdisk")
             .addQueryParameter("gid", session.gid)
-            .addQueryParameter("_", System.currentTimeMillis().toString())
+            .addQueryParameter("apiver", "v3")
+            .addQueryParameter("tt", System.currentTimeMillis().toString())
+            .addQueryParameter("callback", "")
             .build()
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", UA_WEB)
-            .header("Referer", "$PASSPORT_BASE/")
+            .header("Referer", "$WEB_BASE/")
             .get()
             .build()
-        httpClient.newCall(req).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
-            val root = runCatching { JSONObject(text) }.getOrNull()
-                ?: return@withContext QrPollResult("waiting", "等待手机百度 App 扫码…")
-            val errno = root.optInt("errno", 0)
-            if (errno != 0) {
-                return@withContext QrPollResult("expired", root.optString("errmsg").ifBlank { "二维码已过期，请点击刷新" })
-            }
-            val channelV = root.optString("channel_v", "")
-            val vObj = runCatching { JSONObject(channelV) }.getOrNull()
-            val status = vObj?.optInt("status", 0) ?: 0
-            when (status) {
-                0 -> QrPollResult("waiting", "请打开手机「百度网盘 App」扫一扫")
-                1 -> {
-                    val bduss = vObj?.optString("v", "").orEmpty().ifBlank { vObj?.optString("bduss", "").orEmpty() }
-                    if (bduss.isBlank()) QrPollResult("waiting", "已扫码，请在百度 App 中点击「确认登录」")
-                    else {
-                        val ok = completeQrLogin(bduss)
-                        if (!ok) return@withContext QrPollResult("failed", "百度登录凭据交换失败，请重试")
-                        runCatching { validateAndSave() }
-                        QrPollResult("success", "百度网盘登录成功！")
-                    }
-                }
-                2 -> {
-                    val bduss = vObj?.optString("v", "").orEmpty().ifBlank { vObj?.optString("bduss", "").orEmpty() }
-                    if (bduss.isBlank()) return@withContext QrPollResult("waiting", "已确认，正在同步登录状态…")
-                    val ok = completeQrLogin(bduss)
-                    if (!ok) return@withContext QrPollResult("failed", "百度登录凭据交换失败，请重试")
+        val rawText = try {
+            qrPollHttpClient.newCall(req).execute().use { resp -> resp.body?.string().orEmpty() }
+        } catch (_: java.io.IOException) {
+            return@withContext QrPollResult("waiting", "等待手机百度 App 扫码…")
+        }
+        val clean = rawText.trim().let { t ->
+            if (!t.startsWith("{")) {
+                val lp = t.indexOf('(')
+                val rp = t.lastIndexOf(')')
+                if (lp >= 0 && rp > lp) t.substring(lp + 1, rp) else t
+            } else t
+        }
+        val root = runCatching { JSONObject(clean) }.getOrNull()
+            ?: return@withContext QrPollResult("waiting", "等待手机百度 App 扫码…")
+        val errno = root.optInt("errno", 0)
+        if (errno == 1) {
+            // errno=1 is Baidu's normal long-poll idle timeout; keep waiting!
+            return@withContext QrPollResult("waiting", "请打开手机「百度网盘 App」扫一扫")
+        }
+        if (errno == 2) {
+            return@withContext QrPollResult("expired", root.optString("errmsg").ifBlank { "二维码已过期，请点击刷新" })
+        }
+        val channelV = root.optString("channel_v", "")
+        if (channelV.isBlank()) return@withContext QrPollResult("waiting", "等待手机百度 App 扫码…")
+        val vObj = runCatching { JSONObject(channelV) }.getOrNull()
+            ?: runCatching { JSONObject(java.net.URLDecoder.decode(channelV, "UTF-8")) }.getOrNull()
+            ?: return@withContext QrPollResult("waiting", "等待手机百度 App 扫码…")
+        val status = vObj.optInt("status", 0)
+        when (status) {
+            1 -> QrPollResult("waiting", "已扫码，请在百度 App 中点击「确认登录」")
+            2 -> QrPollResult("expired", "已取消扫码登录，请刷新重试")
+            0 -> {
+                val token = vObj.optString("v", "").ifBlank { vObj.optString("bduss", "") }
+                if (token.isBlank()) {
+                    QrPollResult("waiting", "请打开手机「百度网盘 App」扫一扫")
+                } else {
+                    val ok = completeQrLogin(token)
+                    if (!ok) return@withContext QrPollResult("failed", "百度登录凭据交换失败，请重试或改用 Cookie 登录")
                     runCatching { validateAndSave() }
                     QrPollResult("success", "百度网盘登录成功！")
                 }
-                else -> QrPollResult("waiting", "等待扫码确认…")
             }
+            else -> QrPollResult("waiting", "等待扫码确认…")
         }
     }
 
     /**
-     * Exchanges the QR `bduss` via /v2/api/qrbdusslogin, then visits pan.baidu.com/disk/home with a shared
-     * cookie jar to collect BDUSS & STOKEN before validating and persisting.
+     * Exchanges the QR token via /v3/login/main/qrbdusslogin, then completes /v3/login/api/auth/
+     * (falling back to pan.baidu.com/disk/home) with a shared cookie jar to collect BDUSS & STOKEN.
      */
     private suspend fun completeQrLogin(bduss: String): Boolean {
         val jar = MemoryCookieJar()
@@ -234,54 +280,71 @@ class BaiduClient(private val store: AppStore) {
             .cookieJar(jar)
             .build()
 
-        val v = (System.currentTimeMillis() / 1000L).toString()
-        val loginUrl = "$PASSPORT_BASE/v2/api/qrbdusslogin".toHttpUrl().newBuilder()
+        val loginUrl = "$PASSPORT_BASE/v3/login/main/qrbdusslogin".toHttpUrl().newBuilder()
             .addQueryParameter("bduss", bduss)
-            .addQueryParameter("v", v)
-            .addQueryParameter("apiver", "v3")
+            .addQueryParameter("u", "$WEB_BASE/disk/home")
+            .addQueryParameter("loginVersion", "v4")
+            .addQueryParameter("qrcode", "1")
             .addQueryParameter("tpl", "netdisk")
-            .addQueryParameter("appname", "netdisk")
-            .addQueryParameter("longterm", "0")
+            .addQueryParameter("apiver", "v3")
+            .addQueryParameter("tt", System.currentTimeMillis().toString())
             .build()
         val loginReq = Request.Builder()
             .url(loginUrl)
             .header("User-Agent", UA_WEB)
-            .header("Referer", "$PASSPORT_BASE/")
+            .header("Referer", "$WEB_BASE/")
             .get()
             .build()
         runCatching {
             jarClient.newCall(loginReq).execute().use { resp ->
                 setCookies.addAll(resp.headers("Set-Cookie"))
-                if (!resp.isSuccessful) {
-                    throw BaiduAuthException("百度扫码登录失败 (${resp.code})")
-                }
                 val body = resp.body?.string().orEmpty()
-                val root = runCatching { JSONObject(body) }.getOrNull()
-                    ?: throw BaiduAuthException("百度扫码登录返回异常")
-                val code = root.optInt("code", 0)
-                if (code != 0) {
-                    val msg = root.optString("msg", "").orEmpty()
-                    throw BaiduAuthException(msg.ifBlank { "百度扫码登录失败 ($code)" })
+                // Baidu v3 qrbdusslogin returns non-strict JSON with single-quoted 'data': {...}; use regex fallback.
+                val bodyBduss = Regex("""(?:BDUSS|bduss)["']?\s*[:=]\s*["']?([^;"'&\s\\,]+)""")
+                    .find(body)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                if (bodyBduss.isNotBlank() && bodyBduss.length > 10) {
+                    setCookies.add("BDUSS=$bodyBduss")
+                    jar.seed("BDUSS", bodyBduss)
                 }
             }
-        }.onFailure { return false }
+        }
 
-        // Visit pan home to obtain STOKEN (and refresh BDUSS) through the shared cookie jar.
+        // Complete v3 netdisk auth redirect handshake to obtain BDUSS + STOKEN cleanly.
         runCatching {
-            val homeReq = Request.Builder()
-                .url("$WEB_BASE/disk/home")
+            val authUrl = "$PASSPORT_BASE/v3/login/api/auth/".toHttpUrl().newBuilder()
+                .addQueryParameter("return_type", "5")
+                .addQueryParameter("tpl", "netdisk")
+                .addQueryParameter("u", "$WEB_BASE/disk/home")
+                .build()
+            val authReq = Request.Builder()
+                .url(authUrl)
                 .header("User-Agent", UA_WEB)
-                .header("Referer", "$WEB_BASE/")
+                .header("Referer", "$PASSPORT_BASE/")
                 .get()
                 .build()
-            jarClient.newCall(homeReq).execute().use { resp ->
+            jarClient.newCall(authReq).execute().use { resp ->
                 setCookies.addAll(resp.headers("Set-Cookie"))
-                // Drain body so redirects + Set-Cookie headers are fully captured by the jar.
                 resp.body?.bytes()
             }
         }
 
-        val merged = mergeCookies(jar.asHeader(), setCookies)
+        var merged = mergeCookies(jar.asHeader(), setCookies)
+        if (!merged.contains("STOKEN=")) {
+            runCatching {
+                val homeReq = Request.Builder()
+                    .url("$WEB_BASE/disk/home")
+                    .header("User-Agent", UA_WEB)
+                    .header("Referer", "$WEB_BASE/")
+                    .get()
+                    .build()
+                jarClient.newCall(homeReq).execute().use { resp ->
+                    setCookies.addAll(resp.headers("Set-Cookie"))
+                    resp.body?.bytes()
+                }
+                merged = mergeCookies(jar.asHeader(), setCookies)
+            }
+        }
+
         if (!hasEssentialBaiduCookies(merged)) return false
         setCookie(merged, persist = true)
         return true
@@ -298,7 +361,8 @@ class BaiduClient(private val store: AppStore) {
         var totalCap = 0L
         var usedCap = 0L
 
-        // 1. Login status
+        // 1. Login status (accept both camelCase loginInfo and snake_case login_info, fallback to xpan uinfo)
+        var statusOk = false
         val loginUrl = "$WEB_BASE/api/loginStatus".toHttpUrl().newBuilder()
             .addQueryParameter("clienttype", "0")
             .addQueryParameter("app_id", APP_ID)
@@ -311,15 +375,25 @@ class BaiduClient(private val store: AppStore) {
             .header("Cookie", cookie)
             .get()
             .build()
-        httpClient.newCall(loginReq).execute().use { resp ->
-            val root = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
-            val errno = root?.optInt("errno", 0) ?: 0
-            val loginInfo = root?.optJSONObject("login_info")
-            val isLogin = root?.optBoolean("is_login", false) ?: false
-            if (errno != 0 || (!isLogin && loginInfo == null)) {
-                throw BaiduAuthException("百度登录已失效或 Cookie 无效，请重新登录")
+        runCatching {
+            httpClient.newCall(loginReq).execute().use { resp ->
+                val root = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
+                val errno = root?.optInt("errno", 0) ?: 0
+                val loginInfo = root?.optJSONObject("loginInfo") ?: root?.optJSONObject("login_info")
+                val isLogin = root?.optBoolean("is_login", false) ?: false
+                if (errno == 2 || errno == -6 || errno == 400002) {
+                    throw BaiduAuthException("百度登录已失效或 Cookie 无效，请重新登录")
+                }
+                if (loginInfo != null || isLogin) {
+                    nickname = loginInfo?.optString("uname").orEmpty()
+                        .ifBlank { loginInfo?.optString("username").orEmpty() }
+                        .ifBlank { nickname }
+                    avatar = loginInfo?.optString("avatarUrl").orEmpty()
+                        .ifBlank { loginInfo?.optString("avatar_url").orEmpty() }
+                    statusOk = true
+                }
             }
-        }
+        }.onFailure { if (it is BaiduAuthException) throw it }
 
         // 2. User info via xpan nas uinfo
         runCatching {
@@ -338,7 +412,7 @@ class BaiduClient(private val store: AppStore) {
                 .build()
             httpClient.newCall(req).execute().use { resp ->
                 val root = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull() ?: return@use
-                if (root.optInt("errno", 0) == 0) {
+                if (root.optInt("errno", -1) == 0) {
                     nickname = root.optString("baidu_name").ifBlank {
                         root.optString("netdisk_name").ifBlank { root.optString("uk", nickname) }
                     }
@@ -346,6 +420,28 @@ class BaiduClient(private val store: AppStore) {
                     if (root.optInt("vip_type", 0) > 0 || root.optInt("is_vip", 0) > 0) {
                         memberType = "百度网盘 VIP"
                     }
+                    statusOk = true
+                }
+            }
+        }
+
+        if (!statusOk) throw BaiduAuthException("百度登录已失效或 Cookie 无效，请重新登录")
+
+        // Ensure STOKEN is populated so /api/filemetas & /api/streaming work cleanly
+        if (!cookie.contains("STOKEN=")) {
+            runCatching {
+                val jar = MemoryCookieJar().apply { seedFromHeader(cookie) }
+                val jarClient = httpClient.newBuilder().cookieJar(jar).build()
+                val homeReq = Request.Builder()
+                    .url("$WEB_BASE/disk/home")
+                    .header("User-Agent", UA_WEB)
+                    .header("Referer", "$WEB_BASE/")
+                    .get()
+                    .build()
+                jarClient.newCall(homeReq).execute().use { resp ->
+                    val merged = mergeCookies(mergeCookies(cookie, listOf(jar.asHeader())), resp.headers("Set-Cookie"))
+                    if (merged.isNotBlank()) cookie = merged
+                    resp.body?.bytes()
                 }
             }
         }
@@ -458,32 +554,55 @@ class BaiduClient(private val store: AppStore) {
 
     /* ==================== Original Direct Link + Cloud HLS Playback ==================== */
 
-    private suspend fun fetchDlink(fid: String, force: Boolean = false): String {
-        val key = fid
+    private fun extractDlinkFromJson(root: JSONObject?): String {
+        if (root == null) return ""
+        val errno = root.optInt("errno", 0)
+        if (errno == -6 || errno == 6 || errno == 400002) throw BaiduAuthException("百度登录已过期，请重新登录")
+        if (errno != 0) return ""
+        root.optString("dlink").takeIf { it.isNotBlank() }?.let { return it }
+        root.optJSONArray("info")?.optJSONObject(0)?.optString("dlink")?.takeIf { it.isNotBlank() }?.let { return it }
+        root.optJSONArray("list")?.optJSONObject(0)?.optString("dlink")?.takeIf { it.isNotBlank() }?.let { return it }
+        return ""
+    }
+
+    private suspend fun fetchDlink(fid: String, filePath: String = "", force: Boolean = false): String {
+        val key = fid.ifBlank { filePath }
         synchronized(cacheLock) {
             val cached = dlinkCache[key]
             if (!force && cached != null && cached.second > System.currentTimeMillis()) return cached.first
         }
-        val url = "$WEB_BASE/api/filemetas".toHttpUrl().newBuilder()
-            .addQueryParameter("dlink", "1")
-            .addQueryParameter("fsids", "[$fid]")
-            .addQueryParameter("clienttype", "0")
-            .addQueryParameter("app_id", APP_ID)
-            .addQueryParameter("web", "1")
-            .build()
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", UA_WEB)
-            .header("Referer", REFERER_BAIDU)
-            .header("Cookie", cookie)
-            .get()
-            .build()
-        val dlink = httpClient.newCall(req).execute().use { resp ->
-            val root = JSONObject(resp.body?.string().orEmpty())
-            val errno = root.optInt("errno", 0)
-            if (errno == -6 || errno == 6) throw BaiduAuthException("百度登录已过期，请重新登录")
-            if (errno != 0) throw Exception(root.optString("errmsg").ifBlank { "百度获取文件信息失败 ($errno)" })
-            root.optJSONArray("list")?.optJSONObject(0)?.optString("dlink").orEmpty()
+        val normPath = filePath.trim().takeIf { it.startsWith("/") }.orEmpty()
+        var dlink = ""
+        if (fid.isNotBlank()) {
+            runCatching {
+                val url = "$WEB_BASE/api/filemetas".toHttpUrl().newBuilder()
+                    .addQueryParameter("dlink", "1")
+                    .addQueryParameter("fsids", "[$fid]")
+                    .addQueryParameter("clienttype", "0")
+                    .addQueryParameter("app_id", APP_ID)
+                    .addQueryParameter("web", "1")
+                    .build()
+                val req = Request.Builder().url(url).header("User-Agent", UA_WEB).header("Referer", REFERER_BAIDU).header("Cookie", cookie).get().build()
+                httpClient.newCall(req).execute().use { resp ->
+                    dlink = extractDlinkFromJson(runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull())
+                }
+            }.onFailure { if (it is BaiduAuthException) throw it }
+        }
+        if (dlink.isBlank() && normPath.isNotBlank()) {
+            runCatching {
+                val targetJson = JSONArray().put(normPath).toString()
+                val url = "$WEB_BASE/api/filemetas".toHttpUrl().newBuilder()
+                    .addQueryParameter("dlink", "1")
+                    .addQueryParameter("target", targetJson)
+                    .addQueryParameter("clienttype", "0")
+                    .addQueryParameter("app_id", APP_ID)
+                    .addQueryParameter("web", "1")
+                    .build()
+                val req = Request.Builder().url(url).header("User-Agent", UA_WEB).header("Referer", REFERER_BAIDU).header("Cookie", cookie).get().build()
+                httpClient.newCall(req).execute().use { resp ->
+                    dlink = extractDlinkFromJson(runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull())
+                }
+            }.onFailure { if (it is BaiduAuthException) throw it }
         }
         if (dlink.isBlank()) throw Exception("百度原画直链为空")
         synchronized(cacheLock) {
@@ -492,18 +611,116 @@ class BaiduClient(private val store: AppStore) {
         return dlink
     }
 
+    private suspend fun resolveOriginalDirectUrl(fid: String, filePath: String, force: Boolean): Pair<String, String>? {
+        val normPath = filePath.trim().takeIf { it.startsWith("/") }.orEmpty()
+
+        // Tier 1: PCS locatedownload v4
+        if (normPath.isNotBlank()) {
+            runCatching {
+                val url = "https://d.pcs.baidu.com/rest/2.0/pcs/file".toHttpUrl().newBuilder()
+                    .addQueryParameter("method", "locatedownload")
+                    .addQueryParameter("app_id", APP_ID)
+                    .addQueryParameter("ver", "4.0")
+                    .addQueryParameter("path", normPath)
+                    .addQueryParameter("dtype", "1")
+                    .addQueryParameter("esl", "1")
+                    .addQueryParameter("ehps", "0")
+                    .addQueryParameter("check_blue", "1")
+                    .addQueryParameter("clienttype", "17")
+                    .build()
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", UA_BAIDU_DOWNLOAD)
+                    .header("Referer", REFERER_BAIDU)
+                    .header("Cookie", cookie)
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    val merged = mergeCookies(cookie, resp.headers("Set-Cookie"))
+                    val root = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
+                    val urls = root?.optJSONArray("urls")
+                    if (urls != null) {
+                        for (i in 0 until urls.length()) {
+                            val cand = urls.optJSONObject(i)?.optString("url").orEmpty()
+                            if (!cand.startsWith("http")) continue
+                            val probed = runCatching { probeFinalRedirect(cand, merged) }.getOrNull()
+                            if (probed != null) return probed
+                        }
+                    }
+                }
+            }.onFailure { if (it is BaiduAuthException) throw it }
+
+            // Tier 2: Direct PCS method=download 302 resolve
+            runCatching {
+                val url = "https://d.pcs.baidu.com/rest/2.0/pcs/file".toHttpUrl().newBuilder()
+                    .addQueryParameter("method", "download")
+                    .addQueryParameter("app_id", APP_ID)
+                    .addQueryParameter("path", normPath)
+                    .build()
+                val probed = probeFinalRedirect(url.toString(), cookie)
+                return probed
+            }.onFailure { if (it is BaiduAuthException) throw it }
+        }
+
+        // Tier 3: Web /api/filemetas dlink + redirect probe
+        return runCatching {
+            val dlink = fetchDlink(fid, normPath, force)
+            probeFinalRedirect(dlink, cookie)
+        }.onFailure { if (it is BaiduAuthException) throw it }.getOrNull()
+    }
+
+    private suspend fun resolveStreamingM3u8Url(normPath: String, type: String): String? {
+        if (normPath.isBlank()) return null
+        var baseUrl = "$WEB_BASE/api/streaming".toHttpUrl().newBuilder()
+            .addQueryParameter("path", normPath)
+            .addQueryParameter("type", type)
+            .addQueryParameter("app_id", APP_ID)
+            .addQueryParameter("clienttype", "0")
+            .addQueryParameter("channel", "chunlei")
+            .addQueryParameter("web", "1")
+            .addQueryParameter("isplayer", "1")
+            .addQueryParameter("check_blue", "1")
+            .addQueryParameter("vip", "2")
+            .build()
+            .toString()
+        for (attempt in 0..1) {
+            val req = Request.Builder()
+                .url(baseUrl)
+                .header("User-Agent", UA_WEB)
+                .header("Referer", REFERER_BAIDU)
+                .header("Cookie", cookie)
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (body.contains("#EXTM3U", ignoreCase = true)) return baseUrl
+                val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
+                val errno = root.optInt("errno", 0)
+                if (errno == -6 || errno == 6 || errno == 400002) throw BaiduAuthException("百度登录已过期，请重新登录")
+                val explicit = root.optString("m3u8_url").ifBlank {
+                    root.optString("m3u8_link").ifBlank {
+                        root.optJSONObject("data")?.optString("m3u8_url").orEmpty()
+                            .ifBlank { root.optJSONObject("data")?.optString("m3u8_link").orEmpty() }
+                    }
+                }
+                if (explicit.startsWith("http")) return explicit
+                val adToken = root.optString("adToken")
+                if (attempt == 0 && adToken.isNotBlank()) {
+                    baseUrl = "$baseUrl&adToken=${java.net.URLEncoder.encode(adToken, "UTF-8")}"
+                } else {
+                    return null
+                }
+            }
+        }
+        return null
+    }
+
     /** Follows the 302 redirect chain (with the download UA + Cookie) to resolve the final playable URL. */
     private suspend fun probeFinalRedirect(
         dlink: String,
         mergedCookie: String,
         rangeHeader: String? = "bytes=0-0"
     ): Pair<String, String> {
-        val probeClient = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .build()
         var current = dlink
         var cookieForChain = mergedCookie
         var hops = 0
@@ -517,7 +734,7 @@ class BaiduClient(private val store: AppStore) {
             if (rangeHeader != null) builder.header("Range", rangeHeader)
             // Never leak Baidu cookies to third-party CDN hosts.
             if (isBaiduHost(current)) builder.header("Cookie", cookieForChain)
-            val resp = probeClient.newCall(builder.build()).execute()
+            val resp = noRedirectClient.newCall(builder.build()).execute()
             try {
                 cookieForChain = mergeCookies(cookieForChain, resp.headers("Set-Cookie"))
                 val location = resp.header("Location")
@@ -528,6 +745,10 @@ class BaiduClient(private val store: AppStore) {
                 }
                 if (resp.code !in 200..399) {
                     throw Exception("百度原画直链探测失败 (${resp.code})")
+                }
+                val ctype = resp.header("Content-Type").orEmpty().lowercase()
+                if (ctype.contains("text/html") || ctype.contains("application/json")) {
+                    throw Exception("百度直链返回错误页面 ($ctype)")
                 }
                 return current to cookieForChain
             } finally {
@@ -557,54 +778,37 @@ class BaiduClient(private val store: AppStore) {
         }
 
         val variants = ArrayList<VideoVariant>()
+        val normPath = filePath.trim().takeIf { it.startsWith("/") }.orEmpty()
 
-        // 1. Original direct stream via filemetas dlink + 302 redirect probe
+        // 1. Original direct stream via 3-tier resolver (locatedownload -> pcs download -> filemetas)
         runCatching {
-            val dlink = fetchDlink(fid, forceRefresh)
-            val (finalUrl, finalCookie) = probeFinalRedirect(dlink, cookie)
-            if (finalUrl.isNotBlank()) {
+            val resolved = resolveOriginalDirectUrl(fid, normPath, forceRefresh)
+            if (resolved != null && resolved.first.isNotBlank()) {
                 variants.add(
                     VideoVariant(
                         resolution = "original",
-                        url = finalUrl,
+                        url = resolved.first,
                         format = "direct",
                         userAgent = UA_BAIDU_DOWNLOAD,
-                        cookie = finalCookie,
+                        cookie = resolved.second,
                         referer = REFERER_BAIDU
                     )
                 )
             }
-        }
+        }.onFailure { if (it is BaiduAuthException) throw it }
 
-        // 2. Cloud HLS M3U8 transcode variants
-        runCatching {
-            val targetPath = filePath.ifBlank { fid }
-            val types = listOf(
-                "M3U8_AUTO_1080" to "super",
-                "M3U8_AUTO_720" to "high",
-                "M3U8_AUTO_480" to "normal"
-            )
-            for ((type, res) in types) {
-                val url = "$WEB_BASE/api/streaming".toHttpUrl().newBuilder()
-                    .addQueryParameter("path", targetPath)
-                    .addQueryParameter("type", type)
-                    .addQueryParameter("clienttype", "0")
-                    .addQueryParameter("app_id", APP_ID)
-                    .addQueryParameter("web", "1")
-                    .build()
-                val req = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", UA_WEB)
-                    .header("Referer", REFERER_BAIDU)
-                    .header("Cookie", cookie)
-                    .get()
-                    .build()
-                httpClient.newCall(req).execute().use { resp ->
-                    val root = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull() ?: return@use
-                    val m3u8 = root.optString("m3u8_link").ifBlank {
-                        root.optString("url").ifBlank { root.optJSONObject("data")?.optString("m3u8_link").orEmpty() }
-                    }
-                    if (m3u8.startsWith("http") && variants.none { it.resolution == res }) {
+        // 2. Cloud HLS M3U8 transcode variants (skip sequential probes when original is preferred & succeeded)
+        if (!(effectivePrefer.equals("original", true) && variants.any { it.resolution == "original" })) {
+            runCatching {
+                val types = listOf(
+                    "M3U8_AUTO_1080" to "super",
+                    "M3U8_AUTO_720" to "high",
+                    "M3U8_AUTO_480" to "normal",
+                    "M3U8_FLV_264_480" to "low"
+                )
+                for ((type, res) in types) {
+                    val m3u8 = resolveStreamingM3u8Url(normPath, type) ?: continue
+                    if (variants.none { it.resolution == res }) {
                         variants.add(
                             VideoVariant(
                                 resolution = res,
@@ -617,11 +821,11 @@ class BaiduClient(private val store: AppStore) {
                         )
                     }
                 }
-            }
+            }.onFailure { if (it is BaiduAuthException) throw it }
         }
 
         if (variants.isEmpty()) {
-            throw Exception("无法获取百度网盘视频播放地址，请确认已登录且具备播放权限")
+            throw Exception("无法获取百度网盘视频播放地址（请确认登录态包含有效 BDUSS/STOKEN 或重新扫码登录）")
         }
 
         val rank = mapOf(
@@ -658,8 +862,19 @@ class BaiduClient(private val store: AppStore) {
         if (!hasAuth()) throw BaiduAuthException("请先登录百度网盘")
         var lastCode = 0
         for (attempt in 0..1) {
-            val dlink = fetchDlink(track.fid, force = attempt > 0)
-            val (finalUrl, finalCookie) = probeFinalRedirect(dlink, cookie, rangeHeader = null)
+            val subPath = track.pickCode.takeIf { it.startsWith("/") } ?: track.path
+            val resolved = resolveOriginalDirectUrl(track.fid, subPath, force = attempt > 0)
+            val finalUrl: String
+            val finalCookie: String
+            if (resolved != null && resolved.first.isNotBlank()) {
+                finalUrl = resolved.first
+                finalCookie = resolved.second
+            } else {
+                val dlink = fetchDlink(track.fid, subPath, force = attempt > 0)
+                val p = probeFinalRedirect(dlink, cookie, rangeHeader = null)
+                finalUrl = p.first
+                finalCookie = p.second
+            }
             val builder = Request.Builder()
                 .url(finalUrl)
                 .header("User-Agent", UA_BAIDU_DOWNLOAD)
@@ -696,7 +911,7 @@ class BaiduClient(private val store: AppStore) {
     }
 
     private fun hasEssentialBaiduCookies(c: String): Boolean =
-        c.contains("BDUSS=") && c.contains("STOKEN=")
+        c.contains("BDUSS=")
 
     private fun mergeCookies(base: String, setCookies: List<String>): String {
         val map = LinkedHashMap<String, String>()

@@ -243,7 +243,8 @@ fun HomeLibraryScreen(
     onOpenDetail: (MediaItem) -> Unit,
     onPlayItem: (MediaItem, String?) -> Unit,
     onEditItem: (MediaItem) -> Unit = {},
-    onDeleteItem: (String) -> Unit = {}
+    onDeleteItem: (String) -> Unit = {},
+    onDeleteItems: (Set<String>) -> Unit = {}
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var searchExpanded by remember { mutableStateOf(false) }
@@ -254,6 +255,9 @@ fun HomeLibraryScreen(
     var activeCollectionId by remember { mutableStateOf<String?>(null) }
     var quickActionItem by remember { mutableStateOf<MediaItem?>(null) }
     var pendingDeleteItem by remember { mutableStateOf<MediaItem?>(null) }
+    var batchRemoveMode by remember { mutableStateOf(false) }
+    var selectedRemoveIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showBatchDeleteConfirm by remember { mutableStateOf(false) }
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var pendingCreateFolderForItem by remember { mutableStateOf<MediaItem?>(null) }
     var renameFolderTarget by remember { mutableStateOf<CustomFolder?>(null) }
@@ -275,6 +279,10 @@ fun HomeLibraryScreen(
         hoverFolderId = null
         hoverCollectionId = null
         hoverDockNewFolder = false
+        if (cinemaDesignMode) {
+            batchRemoveMode = false
+            selectedRemoveIds = emptySet()
+        }
         if (!cinemaDesignMode) {
             newFolderDockBounds = Rect.Zero
             dockFolderBounds.clear()
@@ -422,8 +430,17 @@ fun HomeLibraryScreen(
     LaunchedEffect(activeCollectionId, openedCol == null) {
         if (activeCollectionId != null && openedCol == null) closeCollection()
     }
-    BackHandler(enabled = isVisible && (openedCol != null || searchExpanded)) {
-        if (openedCol != null) {
+    LaunchedEffect(openedCol?.id) {
+        if (batchRemoveMode) {
+            batchRemoveMode = false
+            selectedRemoveIds = emptySet()
+        }
+    }
+    BackHandler(enabled = isVisible && (batchRemoveMode || openedCol != null || searchExpanded)) {
+        if (batchRemoveMode) {
+            batchRemoveMode = false
+            selectedRemoveIds = emptySet()
+        } else if (openedCol != null) {
             closeCollection()
         } else {
             searchQuery = ""
@@ -455,14 +472,40 @@ fun HomeLibraryScreen(
             onToggleCinemaDesignMode = onToggleCinemaDesignMode,
             onPlayItem = onPlayItem,
             onSelectMovie = { movie ->
-                if (cinemaDesignMode) {
+                if (batchRemoveMode) {
+                    selectedRemoveIds = if (movie.id in selectedRemoveIds) selectedRemoveIds - movie.id else selectedRemoveIds + movie.id
+                } else if (cinemaDesignMode) {
                     assignItemTarget = movie
                 } else {
                     lastOpenedColMovieId = movie.id
                     onOpenDetail(movie)
                 }
             },
-            onLongClickMovie = { movie -> quickActionItem = movie }
+            onLongClickMovie = { movie ->
+                if (!adaptive.isTv && !cinemaDesignMode) {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    batchRemoveMode = true
+                    selectedRemoveIds = selectedRemoveIds + movie.id
+                } else {
+                    quickActionItem = movie
+                }
+            },
+            batchRemoveMode = batchRemoveMode,
+            selectedRemoveIds = selectedRemoveIds,
+            onToggleSelectAllCol = {
+                val colIds = openedCol.items.map { it.id }.toSet()
+                selectedRemoveIds = if (colIds.all { it in selectedRemoveIds }) selectedRemoveIds - colIds else selectedRemoveIds + colIds
+            },
+            onConfirmBatchDelete = { if (selectedRemoveIds.isNotEmpty()) showBatchDeleteConfirm = true },
+            onExitBatchRemove = {
+                batchRemoveMode = false
+                selectedRemoveIds = emptySet()
+            },
+            onOpenSingleQuickAction = {
+                val singleId = selectedRemoveIds.firstOrNull()
+                val single = library.firstOrNull { it.id == singleId }
+                if (single != null) quickActionItem = single
+            }
         )
     } else {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -483,6 +526,8 @@ fun HomeLibraryScreen(
                         keyboardController?.hide()
                         hideSoftKeyboard(view, clearViewFocus = false)
                     }
+                    batchRemoveMode = false
+                    selectedRemoveIds = emptySet()
                     onToggleCinemaDesignMode()
                 },
                 onSearchQueryChange = { searchQuery = it },
@@ -512,7 +557,31 @@ fun HomeLibraryScreen(
                 onLoginClick = onLoginClick
             )
 
-            if (cinemaDesignMode) {
+            if (batchRemoveMode) {
+                val visibleItemIds = displayEntries.mapNotNull { it.item?.id }.toSet()
+                val allSelected = visibleItemIds.isNotEmpty() && visibleItemIds.all { it in selectedRemoveIds }
+                BatchRemoveActionBar(
+                    hPad = hPad,
+                    selectedCount = selectedRemoveIds.size,
+                    allSelected = allSelected,
+                    isCompact = adaptive.sizeClass == ScreenSizeClass.COMPACT,
+                    onToggleSelectAll = {
+                        selectedRemoveIds = if (allSelected) emptySet() else visibleItemIds
+                    },
+                    onMoreSingle = if (selectedRemoveIds.size == 1) {
+                        {
+                            val singleId = selectedRemoveIds.firstOrNull()
+                            val single = library.firstOrNull { it.id == singleId }
+                            if (single != null) quickActionItem = single
+                        }
+                    } else null,
+                    onDelete = { if (selectedRemoveIds.isNotEmpty()) showBatchDeleteConfirm = true },
+                    onCancel = {
+                        batchRemoveMode = false
+                        selectedRemoveIds = emptySet()
+                    }
+                )
+            } else if (cinemaDesignMode) {
                 StickyFolderDropDock(
                     hPad = hPad,
                     adaptive = adaptive,
@@ -837,20 +906,34 @@ fun HomeLibraryScreen(
                                     progress = progressMap[it.id],
                                     clickEnabled = !(cinemaDesignMode && !adaptive.isTv),
                                     designModeHint = cinemaDesignMode,
+                                    batchSelectMode = batchRemoveMode,
+                                    isSelected = it.id in selectedRemoveIds,
                                     onClick = {
                                         if (searchExpanded) {
                                             if (!adaptive.isTv) focusManager.clearFocus()
                                             keyboardController?.hide()
                                             hideSoftKeyboard(view, clearViewFocus = false)
                                         }
-                                        if (cinemaDesignMode) {
+                                        if (batchRemoveMode) {
+                                            selectedRemoveIds = if (it.id in selectedRemoveIds) selectedRemoveIds - it.id else selectedRemoveIds + it.id
+                                        } else if (cinemaDesignMode) {
                                             assignItemTarget = it
                                         } else {
                                             lastOpenedEntryKey = entry.key
                                             onOpenDetail(it)
                                         }
                                     },
-                                    onLongClick = if (cinemaDesignMode) null else { { quickActionItem = it } },
+                                    onLongClick = if (cinemaDesignMode) null else {
+                                        {
+                                            if (!adaptive.isTv) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                batchRemoveMode = true
+                                                selectedRemoveIds = selectedRemoveIds + it.id
+                                            } else {
+                                                quickActionItem = it
+                                            }
+                                        }
+                                    },
                                     modifier = dragModifier
                                         .optionalFocusRequester(
                                             if (entry.key == lastOpenedEntryKey) homeRestoreRequester else null
@@ -893,7 +976,12 @@ fun HomeLibraryScreen(
             onPlay = { quickActionItem = null; onPlayItem(qItem, progressMap[qItem.id]?.fid ?: qItem.defaultFid) },
             onAssignFolder = { quickActionItem = null; assignItemTarget = qItem },
             onEdit = { openFromQuickActions(onEditItem) },
-            onDelete = { quickActionItem = null; pendingDeleteItem = qItem }
+            onDelete = { quickActionItem = null; pendingDeleteItem = qItem },
+            onBatchRemove = {
+                quickActionItem = null
+                batchRemoveMode = true
+                selectedRemoveIds = selectedRemoveIds + qItem.id
+            }
         )
     }
 
@@ -1007,8 +1095,196 @@ fun HomeLibraryScreen(
         HomeDeleteConfirmDialog(
             item = dItem,
             onDismiss = { pendingDeleteItem = null },
-            onConfirm = { pendingDeleteItem = null; onDeleteItem(dItem.id) }
+            onConfirm = {
+                pendingDeleteItem = null
+                batchRemoveMode = false
+                selectedRemoveIds = emptySet()
+                onDeleteItem(dItem.id)
+            }
         )
+    }
+
+    if (showBatchDeleteConfirm && selectedRemoveIds.isNotEmpty()) {
+        val effectiveToDelete = if (openedCol != null) {
+            val colIds = openedCol.items.map { it.id }.toSet()
+            selectedRemoveIds.intersect(colIds)
+        } else {
+            selectedRemoveIds
+        }
+        val count = effectiveToDelete.size
+        if (count > 0) {
+        AlertDialog(
+            onDismissRequest = { showBatchDeleteConfirm = false },
+            containerColor = ObsidianColors.Surface,
+            title = { Text("批量从本地片库移除？", color = ObsidianColors.TextPrimary) },
+            text = {
+                Text(
+                    "将从本机片库移除所选 $count 部影片及播放记录，并同步到云端（下次同步不再重新导入），绝不会删除网盘原文件。",
+                    color = ObsidianColors.TextSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showBatchDeleteConfirm = false
+                        batchRemoveMode = false
+                        selectedRemoveIds = emptySet()
+                        onDeleteItems(effectiveToDelete)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Error, contentColor = Color.White),
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                ) { Text("确认移除 ($count)") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showBatchDeleteConfirm = false },
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                ) { Text("取消", color = ObsidianColors.TextSecondary) }
+            }
+        )
+        } else {
+            showBatchDeleteConfirm = false
+        }
+    }
+}
+
+@Composable
+private fun BatchRemoveActionBar(
+    hPad: androidx.compose.ui.unit.Dp,
+    selectedCount: Int,
+    allSelected: Boolean,
+    isCompact: Boolean = false,
+    onToggleSelectAll: () -> Unit,
+    onMoreSingle: (() -> Unit)?,
+    onDelete: () -> Unit,
+    onCancel: () -> Unit
+) {
+    Surface(
+        color = Color(0xFF1F1215),
+        border = BorderStroke(1.dp, ObsidianColors.Error.copy(alpha = 0.45f)),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = hPad, vertical = 6.dp)
+    ) {
+        if (isCompact) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "已选 $selectedCount 部",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = onCancel,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                    ) {
+                        Text("取消", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedButton(
+                        onClick = onToggleSelectAll,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, ObsidianColors.Border),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                    ) {
+                        Text(if (allSelected) "取消全选" else "全选", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                    }
+                    if (onMoreSingle != null) {
+                        OutlinedButton(
+                            onClick = onMoreSingle,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.6f)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                        ) {
+                            Text("更多", color = ObsidianColors.AmberBright, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Button(
+                        enabled = selectedCount > 0,
+                        onClick = onDelete,
+                        colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Error, contentColor = Color.White),
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                    ) {
+                        Text("移除 ($selectedCount)", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+        } else {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+        ) {
+            Text(
+                text = "已选 $selectedCount 部",
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedButton(
+                onClick = onToggleSelectAll,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, ObsidianColors.Border),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+            ) {
+                Text(if (allSelected) "取消全选" else "全选", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+            }
+            if (onMoreSingle != null) {
+                OutlinedButton(
+                    onClick = onMoreSingle,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.6f)),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                ) {
+                    Text("更多", color = ObsidianColors.AmberBright, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                }
+            }
+            Button(
+                enabled = selectedCount > 0,
+                onClick = onDelete,
+                colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Error, contentColor = Color.White),
+                shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+            ) {
+                Text("移除 ($selectedCount)", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+            }
+            TextButton(
+                onClick = onCancel,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+            ) {
+                Text("取消", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+            }
+        }
+        }
     }
 }
 
@@ -1029,7 +1305,13 @@ private fun HomeCollectionDrillDown(
     onToggleCinemaDesignMode: () -> Unit = {},
     onPlayItem: (MediaItem, String?) -> Unit,
     onSelectMovie: (MediaItem) -> Unit,
-    onLongClickMovie: (MediaItem) -> Unit
+    onLongClickMovie: (MediaItem) -> Unit,
+    batchRemoveMode: Boolean = false,
+    selectedRemoveIds: Set<String> = emptySet(),
+    onToggleSelectAllCol: () -> Unit = {},
+    onConfirmBatchDelete: () -> Unit = {},
+    onExitBatchRemove: () -> Unit = {},
+    onOpenSingleQuickAction: () -> Unit = {}
 ) {
     val hPad = adaptive.horizontalPadding
     val colTargetMovieId = remember(openedCol, lastOpenedColMovieId) {
@@ -1105,6 +1387,22 @@ private fun HomeCollectionDrillDown(
             }
         }
 
+        if (batchRemoveMode) {
+            val colIds = openedCol.items.map { it.id }.toSet()
+            val colSelected = selectedRemoveIds.intersect(colIds)
+            val allColSelected = colIds.isNotEmpty() && colIds.all { it in colSelected }
+            BatchRemoveActionBar(
+                hPad = hPad,
+                selectedCount = colSelected.size,
+                allSelected = allColSelected,
+                isCompact = adaptive.sizeClass == ScreenSizeClass.COMPACT,
+                onToggleSelectAll = onToggleSelectAllCol,
+                onMoreSingle = if (colSelected.size == 1) onOpenSingleQuickAction else null,
+                onDelete = onConfirmBatchDelete,
+                onCancel = onExitBatchRemove
+            )
+        }
+
         LazyVerticalGrid(
             columns = GridCells.Fixed(adaptive.posterColumns),
             contentPadding = PaddingValues(
@@ -1123,6 +1421,8 @@ private fun HomeCollectionDrillDown(
                     store = store,
                     progress = progressMap[movie.id],
                     designModeHint = cinemaDesignMode,
+                    batchSelectMode = batchRemoveMode,
+                    isSelected = movie.id in selectedRemoveIds,
                     onClick = { onSelectMovie(movie) },
                     onLongClick = if (cinemaDesignMode) null else { { onLongClickMovie(movie) } },
                     modifier = Modifier.optionalFocusRequester(
@@ -1503,7 +1803,8 @@ private fun HomeQuickActionDialog(
     onPlay: () -> Unit,
     onAssignFolder: () -> Unit = {},
     onEdit: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onBatchRemove: () -> Unit = {}
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1543,6 +1844,13 @@ private fun HomeQuickActionDialog(
                     modifier = Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(10.dp))
                 ) {
                     Text("从本地片库移除", color = ObsidianColors.Error)
+                }
+                OutlinedButton(
+                    onClick = onBatchRemove,
+                    border = BorderStroke(1.dp, ObsidianColors.Error.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(10.dp))
+                ) {
+                    Text("批量移除多部影片…", color = ObsidianColors.Error)
                 }
             }
         },
@@ -4125,6 +4433,29 @@ fun SettingsScreen(
                         )
                     }
                 }
+                if (config.deletedMediaFids.isNotEmpty() || config.deletedMediaItems.isNotEmpty()) {
+                    val delCount = maxOf(config.deletedMediaFids.size, config.deletedMediaItems.size)
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            pendingConfirm = Triple("重置已移除过滤记录？", "将清除 $delCount 条已移除过滤记录，下次扫描会重新导入网盘中的对应视频。") {
+                                QuarkBoxApp.instance.store.clearRemovedMediaHistory()
+                            }
+                        },
+                        border = BorderStroke(1.dp, ObsidianColors.Border),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().leftToSidebar().tvFocusHighlight(RoundedCornerShape(10.dp))
+                    ) {
+                        Icon(Icons.Rounded.Refresh, null, tint = ObsidianColors.TextSecondary, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            "重置已移除过滤记录 ($delCount 项)",
+                            color = ObsidianColors.TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
             }
 
             Spacer(Modifier.height(14.dp))
@@ -4437,6 +4768,78 @@ fun SettingsScreen(
                     onCheckedChange = { v -> onUpdatePrefs { it.copy(autoPlayNext = v) } },
                     leftFocusRequester = sidebarFocusRequester
                 )
+                SettingsToggleRow(
+                    title = "左下角弹出「是否跳过片头」提示",
+                    subtitle = "开始播放时在左下角询问是否跳过片头，支持一键开启自动跳过",
+                    checked = prefs.skipIntroPrompt,
+                    onCheckedChange = { v -> onUpdatePrefs { it.copy(skipIntroPrompt = v) } },
+                    leftFocusRequester = sidebarFocusRequester
+                )
+                SettingsToggleRow(
+                    title = "自动跳过片头片尾",
+                    subtitle = "剧集与动漫自动跳过片头并衔接下一集；单部电影按章节或本片自定义跳过",
+                    checked = prefs.autoSkipIntroOutro,
+                    onCheckedChange = { v -> onUpdatePrefs { it.copy(autoSkipIntroOutro = v) } },
+                    leftFocusRequester = sidebarFocusRequester
+                )
+                Spacer(Modifier.height(8.dp))
+                Text("默认跳过片头时长", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(6.dp))
+                val introPresets = listOf(0, 30, 60, 90, 120, 150, 180)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    itemsIndexed(introPresets) { idx, sec ->
+                        val sel = prefs.defaultIntroSeconds == sec
+                        FilterChip(
+                            selected = sel,
+                            onClick = { onUpdatePrefs { it.copy(defaultIntroSeconds = sec) } },
+                            label = { Text(if (sec == 0) "关闭" else "${sec}s") },
+                            modifier = Modifier
+                                .let { m -> if (idx == 0) m.leftToSidebar() else m }
+                                .tvFocusHighlight(RoundedCornerShape(8.dp)),
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = ObsidianColors.AmberDim,
+                                selectedLabelColor = ObsidianColors.AmberBright,
+                                containerColor = ObsidianColors.Card,
+                                labelColor = ObsidianColors.TextSecondary
+                            )
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("默认跳过片尾时长", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(6.dp))
+                val outroPresets = listOf(0, 60, 90, 120, 150, 180)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    itemsIndexed(outroPresets) { idx, sec ->
+                        val sel = prefs.defaultOutroSeconds == sec
+                        FilterChip(
+                            selected = sel,
+                            onClick = { onUpdatePrefs { it.copy(defaultOutroSeconds = sec) } },
+                            label = { Text(if (sec == 0) "关闭" else "${sec}s") },
+                            modifier = Modifier
+                                .let { m -> if (idx == 0) m.leftToSidebar() else m }
+                                .tvFocusHighlight(RoundedCornerShape(8.dp)),
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = ObsidianColors.AmberDim,
+                                selectedLabelColor = ObsidianColors.AmberBright,
+                                containerColor = ObsidianColors.Card,
+                                labelColor = ObsidianColors.TextSecondary
+                            )
+                        )
+                    }
+                }
+                if (config.mediaSkipRules.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { QuarkBoxApp.instance.store.clearAllMediaSkipRules() },
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, ObsidianColors.Border),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                    ) {
+                        Text("清除单剧自定义片头片尾 (${config.mediaSkipRules.size} 部)", color = ObsidianColors.TextPrimary)
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
                 SettingsToggleRow(
                     title = "手机进入播放页自动横屏",
                     subtitle = "平板端默认随设备当前方向自由旋转，手机端自动切换影院横屏",

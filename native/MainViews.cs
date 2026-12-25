@@ -89,7 +89,11 @@ namespace QuarkBoxNative
             Action<string> onRemoveFromCurrentFolder = null,
             string excludeFolderId = null,
             List<MovieCollection> availableCollections = null,
-            Action<string, MovieCollection> onAdoptCollectionWithItem = null)
+            Action<string, MovieCollection> onAdoptCollectionWithItem = null,
+            bool batchRemoveMode = false,
+            bool isBatchSelected = false,
+            Action<MediaItem> onLongPressBatchRemove = null,
+            Action<MediaItem> onToggleBatchSelect = null)
         {
             double height = Math.Round(width * 1.5);
             var resume = GetResume(item, store);
@@ -107,8 +111,10 @@ namespace QuarkBoxNative
                 Height = height,
                 CornerRadius = new CornerRadius(13),
                 Background = ImageCache.FallbackPosterBrush(item.DisplayTitle),
-                BorderBrush = cinemaDesignMode ? CinemaTheme.AccentBorderBrush : CinemaTheme.LineBrush,
-                BorderThickness = new Thickness(1),
+                BorderBrush = (batchRemoveMode && isBatchSelected)
+                    ? CinemaTheme.DangerBrush
+                    : (cinemaDesignMode ? CinemaTheme.AccentBorderBrush : CinemaTheme.LineBrush),
+                BorderThickness = new Thickness((batchRemoveMode && isBatchSelected) ? 2.5 : 1),
                 ClipToBounds = true
             };
 
@@ -246,6 +252,33 @@ namespace QuarkBoxNative
                     Child = new TextBlock { Text = "拖动/右键归类", FontSize = 9.5, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.Accent2Brush }
                 });
             }
+            if (batchRemoveMode)
+            {
+                artGrid.Children.Add(new Border
+                {
+                    Width = 24,
+                    Height = 24,
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    VerticalAlignment = VerticalAlignment.Top,
+                    Margin = new Thickness(8),
+                    CornerRadius = new CornerRadius(12),
+                    Background = isBatchSelected ? CinemaTheme.DangerBrush : new SolidColorBrush(Color.FromArgb(170, 9, 10, 15)),
+                    BorderBrush = isBatchSelected ? Brushes.White : new SolidColorBrush(Color.FromArgb(210, 255, 255, 255)),
+                    BorderThickness = new Thickness(1.5),
+                    IsHitTestVisible = false,
+                    Child = isBatchSelected
+                        ? (UIElement)new TextBlock
+                        {
+                            Text = "✓",
+                            FontSize = 13,
+                            FontWeight = FontWeights.ExtraBold,
+                            Foreground = Brushes.White,
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            VerticalAlignment = VerticalAlignment.Center
+                        }
+                        : null
+                });
+            }
             artGrid.Children.Add(topGrid);
 
             // Dual-cloud / 115 source pill badge (bottom-right)
@@ -346,7 +379,7 @@ namespace QuarkBoxNative
                 }
             };
             scrim.Children.Add(quickBar);
-            if (cinemaDesignMode) scrim.Visibility = Visibility.Collapsed;
+            if (cinemaDesignMode || batchRemoveMode) scrim.Visibility = Visibility.Collapsed;
             artGrid.Children.Add(scrim);
 
             // Progress bar
@@ -447,15 +480,70 @@ namespace QuarkBoxNative
                 cardShadow.Color = Colors.Black;
                 cardShadow.BeginAnimation(DropShadowEffect.BlurRadiusProperty, new DoubleAnimation(12.0, TimeSpan.FromMilliseconds(240)));
                 cardShadow.BeginAnimation(DropShadowEffect.OpacityProperty, new DoubleAnimation(0.32, TimeSpan.FromMilliseconds(240)));
-                artBorder.BorderBrush = cinemaDesignMode ? CinemaTheme.AccentBorderBrush : CinemaTheme.LineBrush;
+                artBorder.BorderBrush = (batchRemoveMode && isBatchSelected)
+                    ? CinemaTheme.DangerBrush
+                    : (cinemaDesignMode ? CinemaTheme.AccentBorderBrush : CinemaTheme.LineBrush);
                 titleTb.Foreground = CinemaTheme.TextBrush;
             };
             Point dragStart = new Point(0, 0);
             bool dragArmed = false;
             bool dragMoved = false;
+            bool longPressFired = false;
+            bool cardMouseDown = false;
+            DispatcherTimer longPressTimer = null;
+            if (!cinemaDesignMode && !batchRemoveMode && onLongPressBatchRemove != null)
+            {
+                Point pressPt = new Point(0, 0);
+                longPressTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(450) };
+                longPressTimer.Tick += delegate
+                {
+                    longPressTimer.Stop();
+                    if (Mouse.LeftButton == MouseButtonState.Pressed && !dragMoved)
+                    {
+                        longPressFired = true;
+                        onLongPressBatchRemove(item);
+                    }
+                };
+                root.PreviewMouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+                {
+                    pressPt = e.GetPosition(root);
+                    dragMoved = false;
+                    longPressFired = false;
+                    cardMouseDown = true;
+                    longPressTimer.Stop();
+                    longPressTimer.Start();
+                };
+                root.PreviewMouseMove += delegate(object s, MouseEventArgs e)
+                {
+                    if (!longPressTimer.IsEnabled) return;
+                    Point p = e.GetPosition(root);
+                    if (Math.Abs(p.X - pressPt.X) > 6 || Math.Abs(p.Y - pressPt.Y) > 6)
+                    {
+                        dragMoved = true;
+                        longPressTimer.Stop();
+                    }
+                };
+                root.PreviewMouseLeftButtonUp += delegate { longPressTimer.Stop(); };
+                root.MouseLeave += delegate { longPressTimer.Stop(); cardMouseDown = false; };
+                root.Unloaded += delegate { longPressTimer.Stop(); };
+            }
+            else
+            {
+                root.PreviewMouseLeftButtonDown += delegate { cardMouseDown = true; };
+                root.MouseLeave += delegate { cardMouseDown = false; };
+            }
             root.MouseLeftButtonUp += delegate
             {
+                bool hadDown = cardMouseDown;
+                cardMouseDown = false;
+                if (longPressFired) { longPressFired = false; return; }
                 if (dragMoved) { dragMoved = false; return; }
+                if (!hadDown) return;
+                if (batchRemoveMode)
+                {
+                    if (onToggleBatchSelect != null) onToggleBatchSelect(item);
+                    return;
+                }
                 if (cinemaDesignMode) return;
                 if (onOpen != null) onOpen(item);
             };
@@ -557,6 +645,12 @@ namespace QuarkBoxNative
                     var mDel = new MenuItem { Header = "从本地片库移除" };
                     mDel.Click += delegate { onDelete(item); };
                     ctx.Items.Add(mDel);
+                }
+                if (onLongPressBatchRemove != null)
+                {
+                    var mBatch = new MenuItem { Header = "批量选择并移除…" };
+                    mBatch.Click += delegate { onLongPressBatchRemove(item); };
+                    ctx.Items.Add(mBatch);
                 }
                 root.ContextMenu = ctx;
             }
@@ -1474,6 +1568,80 @@ namespace QuarkBoxNative
             return root;
         }
 
+        private static Border BuildBatchRemoveBar(
+            int selectedCount,
+            List<string> visibleIds,
+            Action<List<string>> onSelectAll,
+            Action onClearSelection,
+            Action onConfirmDelete,
+            Action onCancel)
+        {
+            var bar = new Border
+            {
+                CornerRadius = new CornerRadius(14),
+                Background = new SolidColorBrush(Color.FromArgb(235, 38, 16, 20)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(145, 244, 63, 94)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(16, 10, 16, 10),
+                Margin = new Thickness(0, 0, 0, 18)
+            };
+            var g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var left = new Grid { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
+            left.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            left.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var leftTitle = new TextBlock
+            {
+                Text = "批量移除模式",
+                FontSize = 14,
+                FontWeight = FontWeights.Bold,
+                Foreground = Brushes.White,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var leftHint = new TextBlock
+            {
+                Text = "  已选 " + selectedCount + " 部（点击海报切换选中，移除后下次同步不会重新导入）",
+                FontSize = 12.5,
+                Foreground = new SolidColorBrush(Color.FromRgb(253, 164, 175)),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            Grid.SetColumn(leftTitle, 0);
+            Grid.SetColumn(leftHint, 1);
+            left.Children.Add(leftTitle);
+            left.Children.Add(leftHint);
+            Grid.SetColumn(left, 0);
+            g.Children.Add(left);
+
+            var right = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var allBtn = CinemaTheme.CreateGlassButton("全选当前页", null, 32, 12.5);
+            allBtn.Click += delegate { if (onSelectAll != null) onSelectAll(visibleIds ?? new List<string>()); };
+            right.Children.Add(allBtn);
+
+            var clrBtn = CinemaTheme.CreateGlassButton("清空", null, 32, 12.5);
+            clrBtn.Margin = new Thickness(8, 0, 0, 0);
+            clrBtn.Click += delegate { if (onClearSelection != null) onClearSelection(); };
+            right.Children.Add(clrBtn);
+
+            var delBtn = CinemaTheme.CreateGlassButton("移除 (" + selectedCount + ")", "trash", 32, 12.5, true);
+            delBtn.Margin = new Thickness(8, 0, 0, 0);
+            delBtn.IsEnabled = selectedCount > 0;
+            delBtn.Click += delegate { if (onConfirmDelete != null) onConfirmDelete(); };
+            right.Children.Add(delBtn);
+
+            var cancelBtn = CinemaTheme.CreateGlassButton("取消", "close", 32, 12.5);
+            cancelBtn.Margin = new Thickness(8, 0, 0, 0);
+            cancelBtn.Click += delegate { if (onCancel != null) onCancel(); };
+            right.Children.Add(cancelBtn);
+
+            Grid.SetColumn(right, 1);
+            g.Children.Add(right);
+            bar.Child = g;
+            return bar;
+        }
+
         public static FrameworkElement BuildCollectionView(
             MovieCollection col,
             AppStore store,
@@ -1486,7 +1654,15 @@ namespace QuarkBoxNative
             bool cinemaDesignMode = false,
             Action<string, string> onMoveItemToFolder = null,
             Action<string> onNewFolderWithItem = null,
-            Action<string, MovieCollection> onAdoptCollectionWithItem = null)
+            Action<string, MovieCollection> onAdoptCollectionWithItem = null,
+            bool batchRemoveMode = false,
+            HashSet<string> batchSelectedIds = null,
+            Action<MediaItem> onLongPressBatchRemove = null,
+            Action<MediaItem> onToggleBatchSelect = null,
+            Action<List<string>> onBatchSelectAll = null,
+            Action onBatchClearSelection = null,
+            Action onBatchConfirmDelete = null,
+            Action onBatchCancel = null)
         {
             if (col == null) return new Grid();
             var root = new Grid();
@@ -1549,10 +1725,22 @@ namespace QuarkBoxNative
             }
             content.Children.Add(header);
 
+            if (batchRemoveMode)
+            {
+                var colIds = new List<string>();
+                foreach (var ci in col.Items) if (ci != null && !string.IsNullOrEmpty(ci.Id)) colIds.Add(ci.Id);
+                content.Children.Add(BuildBatchRemoveBar(
+                    batchSelectedIds != null ? batchSelectedIds.Count : 0,
+                    colIds, onBatchSelectAll, onBatchClearSelection, onBatchConfirmDelete, onBatchCancel));
+            }
             var grid = new WrapPanel();
             foreach (var it in col.Items)
+            {
+                bool sel = batchSelectedIds != null && batchSelectedIds.Contains(it.Id);
                 grid.Children.Add(CreatePosterCard(it, store, meta, onOpen, onPlay, 176, onRematch, onDelete,
-                    cinemaDesignMode, onMoveItemToFolder, onNewFolderWithItem, null, null, null, onAdoptCollectionWithItem));
+                    cinemaDesignMode, onMoveItemToFolder, onNewFolderWithItem, null, null, null, onAdoptCollectionWithItem,
+                    batchRemoveMode, sel, onLongPressBatchRemove, onToggleBatchSelect));
+            }
             content.Children.Add(grid);
 
             root.Children.Add(content);
@@ -1585,7 +1773,15 @@ namespace QuarkBoxNative
             Action<string, string> onMoveItemToFolder = null,
             Action<string> onNewFolderWithItem = null,
             Action<string, MovieCollection> onAdoptCollectionWithItem = null,
-            LibraryFilterState viewState = null)
+            LibraryFilterState viewState = null,
+            bool batchRemoveMode = false,
+            HashSet<string> batchSelectedIds = null,
+            Action<MediaItem> onLongPressBatchRemove = null,
+            Action<MediaItem> onToggleBatchSelect = null,
+            Action<List<string>> onBatchSelectAll = null,
+            Action onBatchClearSelection = null,
+            Action onBatchConfirmDelete = null,
+            Action onBatchCancel = null)
         {
             if (store.Library.Count == 0 &&
                 (store.Config == null || store.Config.CustomFolders == null || store.Config.CustomFolders.Count == 0) &&
@@ -1637,6 +1833,9 @@ namespace QuarkBoxNative
             toolbar.Children.Add(leftBar);
             toolbar.Children.Add(sortBar);
             root.Children.Add(toolbar);
+
+            var batchBarHost = new ContentControl();
+            root.Children.Add(batchBarHost);
 
             var gridPanel = new WrapPanel();
             var emptyAfterFoldersNote = new TextBlock
@@ -1897,6 +2096,20 @@ namespace QuarkBoxNative
                         folderCardCount++;
                     }
                 }
+                if (batchRemoveMode)
+                {
+                    var visIds = new List<string>();
+                    foreach (var ent in displayEntries)
+                        if (!ent.IsCollection && ent.Item != null && !string.IsNullOrEmpty(ent.Item.Id))
+                            visIds.Add(ent.Item.Id);
+                    batchBarHost.Content = BuildBatchRemoveBar(
+                        batchSelectedIds != null ? batchSelectedIds.Count : 0,
+                        visIds, onBatchSelectAll, onBatchClearSelection, onBatchConfirmDelete, onBatchCancel);
+                }
+                else
+                {
+                    batchBarHost.Content = null;
+                }
                 if (displayEntries.Count == 0)
                 {
                     if (folderCardCount > 0)
@@ -1918,8 +2131,12 @@ namespace QuarkBoxNative
                     if (ent.IsCollection && onOpenCollection != null)
                         gridPanel.Children.Add(CreateCollectionCard(ent.Collection, store, meta, onOpenCollection, 176, cinemaDesignMode, onAdoptCollectionWithItem));
                     else if (ent.Item != null)
+                    {
+                        bool sel = batchSelectedIds != null && batchSelectedIds.Contains(ent.Item.Id);
                         gridPanel.Children.Add(CreatePosterCard(ent.Item, store, meta, onOpen, onPlay, 176, onRematch, onDelete,
-                            cinemaDesignMode, onMoveItemToFolder, onNewFolderWithItem, null, null, availableCollections, onAdoptCollectionWithItem));
+                            cinemaDesignMode, onMoveItemToFolder, onNewFolderWithItem, null, null, availableCollections, onAdoptCollectionWithItem,
+                            batchRemoveMode, sel, onLongPressBatchRemove, onToggleBatchSelect));
+                    }
                 }
             };
 
@@ -2932,7 +3149,12 @@ namespace QuarkBoxNative
             Action onConnectBaidu = null,
             Action onDisconnectBaidu = null,
             Action onAddRootBaidu = null,
-            Action onClearDuplicateChoices = null)
+            Action onClearDuplicateChoices = null,
+            Action<bool> onToggleSkipIntroPrompt = null,
+            Action<bool> onToggleAutoSkipIntroOutro = null,
+            Action<int> onSetDefaultIntroSec = null,
+            Action<int> onSetDefaultOutroSec = null,
+            Action onClearMediaSkipRules = null)
         {
             var root = new StackPanel { MaxWidth = 980, Margin = new Thickness(44, 96, 44, 60) };
             root.Children.Add(new TextBlock { Text = "设置", FontSize = 30, FontWeight = FontWeights.ExtraBold, Foreground = CinemaTheme.TextBrush });
@@ -3094,6 +3316,26 @@ namespace QuarkBoxNative
             clrBtn.Margin = new Thickness(0, 18, 0, 0);
             clrBtn.Click += delegate { if (onClearLibrary != null) onClearLibrary(); };
             statStack.Children.Add(clrBtn);
+
+            int removedFilterCount = 0;
+            if (store.Config != null)
+            {
+                int fc = store.Config.DeletedMediaFids != null ? store.Config.DeletedMediaFids.Count : 0;
+                int ic = store.Config.DeletedMediaItems != null ? store.Config.DeletedMediaItems.Count : 0;
+                removedFilterCount = Math.Max(fc, ic);
+            }
+            if (removedFilterCount > 0)
+            {
+                var resetRemBtn = CinemaTheme.CreateGlassButton("重置已移除过滤记录 (" + removedFilterCount + " 项)", "refresh", 32, 12);
+                resetRemBtn.HorizontalAlignment = HorizontalAlignment.Left;
+                resetRemBtn.Margin = new Thickness(0, 10, 0, 0);
+                resetRemBtn.Click += delegate
+                {
+                    store.ClearRemovedMediaHistory();
+                    resetRemBtn.Visibility = Visibility.Collapsed;
+                };
+                statStack.Children.Add(resetRemBtn);
+            }
 
             Grid.SetColumn(statCard, 2);
             topGrid.Children.Add(statCard);
@@ -3329,6 +3571,78 @@ namespace QuarkBoxNative
             }
 
             root.Children.Add(scanCard);
+
+            /* ---- Card 3.2: Skip Intro & Outro Preferences ---- */
+            var skipCard = MakeSettingsCard("skipNext", "跳过片头片尾与播放偏好", null, null);
+            skipCard.Margin = new Thickness(0, 18, 0, 0);
+            var skipStack = (StackPanel)skipCard.Child;
+
+            var skipPromptChk = new CheckBox
+            {
+                Content = new TextBlock { Text = "播放开始时在左下角弹出「是否跳过片头」提示", FontSize = 13.5, Foreground = CinemaTheme.TextBrush, Margin = new Thickness(4, 0, 0, 0), TextWrapping = TextWrapping.Wrap },
+                IsChecked = store.Config.SkipIntroPrompt,
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+            skipPromptChk.Checked += delegate { if (onToggleSkipIntroPrompt != null) onToggleSkipIntroPrompt(true); };
+            skipPromptChk.Unchecked += delegate { if (onToggleSkipIntroPrompt != null) onToggleSkipIntroPrompt(false); };
+            skipStack.Children.Add(skipPromptChk);
+
+            var autoSkipChk = new CheckBox
+            {
+                Content = new TextBlock { Text = "自动跳过片头片尾（剧集与动漫自动跳过片头并衔接下一集；单部电影按章节或本片自定义跳过）", FontSize = 13, Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(4, 0, 0, 0), TextWrapping = TextWrapping.Wrap },
+                IsChecked = store.Config.AutoSkipIntroOutro,
+                Margin = new Thickness(0, 0, 0, 14)
+            };
+            autoSkipChk.Checked += delegate { if (onToggleAutoSkipIntroOutro != null) onToggleAutoSkipIntroOutro(true); };
+            autoSkipChk.Unchecked += delegate { if (onToggleAutoSkipIntroOutro != null) onToggleAutoSkipIntroOutro(false); };
+            skipStack.Children.Add(autoSkipChk);
+
+            skipStack.Children.Add(new TextBlock { Text = "默认片头时长（优先使用单剧自定义或视频内嵌章节）", FontSize = 12, Foreground = CinemaTheme.Muted2Brush, Margin = new Thickness(0, 0, 0, 6) });
+            var introWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 12) };
+            int[] introPresets = new int[] { 0, 30, 60, 90, 120, 150, 180 };
+            for (int i = 0; i < introPresets.Length; i++)
+            {
+                int secVal = introPresets[i];
+                string lbl = secVal == 0 ? "关闭 (0s)" : (secVal + "s");
+                bool active = store.Config.DefaultIntroSeconds == secVal;
+                var pb = active
+                    ? CinemaTheme.CreateIvoryButton(lbl, null, 30, 12)
+                    : CinemaTheme.CreateGlassButton(lbl, null, 30, 12);
+                pb.Margin = new Thickness(0, 0, 8, 6);
+                pb.Padding = new Thickness(12, 0, 12, 0);
+                pb.Click += delegate { if (onSetDefaultIntroSec != null) onSetDefaultIntroSec(secVal); };
+                introWrap.Children.Add(pb);
+            }
+            skipStack.Children.Add(introWrap);
+
+            skipStack.Children.Add(new TextBlock { Text = "默认片尾时长（倒计时自动或手动切换下一集）", FontSize = 12, Foreground = CinemaTheme.Muted2Brush, Margin = new Thickness(0, 0, 0, 6) });
+            var outroWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
+            int[] outroPresets = new int[] { 0, 60, 90, 120, 150, 180 };
+            for (int i = 0; i < outroPresets.Length; i++)
+            {
+                int secVal = outroPresets[i];
+                string lbl = secVal == 0 ? "关闭 (0s)" : (secVal + "s");
+                bool active = store.Config.DefaultOutroSeconds == secVal;
+                var pb = active
+                    ? CinemaTheme.CreateIvoryButton(lbl, null, 30, 12)
+                    : CinemaTheme.CreateGlassButton(lbl, null, 30, 12);
+                pb.Margin = new Thickness(0, 0, 8, 6);
+                pb.Padding = new Thickness(12, 0, 12, 0);
+                pb.Click += delegate { if (onSetDefaultOutroSec != null) onSetDefaultOutroSec(secVal); };
+                outroWrap.Children.Add(pb);
+            }
+            skipStack.Children.Add(outroWrap);
+
+            if (store.Config.MediaSkipRules != null && store.Config.MediaSkipRules.Count > 0 && onClearMediaSkipRules != null)
+            {
+                var clrSkipBtn = CinemaTheme.CreateGlassButton("清除单剧自定义片头片尾 (" + store.Config.MediaSkipRules.Count + " 部)", null, 34, 12.5);
+                clrSkipBtn.HorizontalAlignment = HorizontalAlignment.Left;
+                clrSkipBtn.Margin = new Thickness(0, 8, 0, 2);
+                clrSkipBtn.Click += delegate { onClearMediaSkipRules(); };
+                skipStack.Children.Add(clrSkipBtn);
+            }
+
+            root.Children.Add(skipCard);
 
             /* ---- Card 3.5: TMDB CN Optimizer ---- */
             var tmdbCard = MakeSettingsCard("search", "TMDB CN 优化刮削器（免 Host 国内直连）", null, null);

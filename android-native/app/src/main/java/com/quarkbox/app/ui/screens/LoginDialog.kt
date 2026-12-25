@@ -97,8 +97,10 @@ import com.quarkbox.app.ui.components.tvFocusHighlight
 import com.quarkbox.app.ui.theme.AdaptiveLayout
 import com.quarkbox.app.ui.theme.ObsidianColors
 import com.quarkbox.app.ui.theme.ScreenSizeClass
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal fun hideSoftKeyboard(view: View?, clearViewFocus: Boolean = false) {
     if (view == null) return
@@ -462,7 +464,7 @@ private fun WebLoginTab(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 240.dp, max = 450.dp)
-                .weight(1f, fill = false),
+                .weight(1f, fill = true),
             factory = { ctx ->
                 CookieManager.getInstance().setAcceptCookie(true)
                 WebView(ctx).apply {
@@ -545,7 +547,7 @@ private fun QrLoginTab(
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+        verticalArrangement = Arrangement.Top,
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
@@ -750,7 +752,14 @@ private fun Web115LoginTab(
 
     fun collect115Cookies(): String {
         val cm = CookieManager.getInstance()
-        val urls = listOf("https://115.com/", "https://webapi.115.com/", "https://my.115.com/")
+        runCatching { cm.flush() }
+        val urls = listOf(
+            "https://115.com/",
+            "https://passport.115.com/",
+            "https://webapi.115.com/",
+            "https://my.115.com/",
+            "https://proapi.115.com/"
+        )
         val merged = LinkedHashMap<String, String>()
         for (u in urls) {
             val raw = cm.getCookie(u).orEmpty()
@@ -836,14 +845,14 @@ private fun Web115LoginTab(
         }
 
         AndroidView(
-            modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp, max = 430.dp).weight(1f, fill = false),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp, max = 430.dp).weight(1f, fill = true),
             factory = { ctx ->
                 CookieManager.getInstance().setAcceptCookie(true)
                 WebView(ctx).apply {
                     CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
-                    settings.userAgentString = Netdisk115Client.UA_115_BROWSER
+                    settings.userAgentString = QuarkClient.WEB_UA
                     settings.useWideViewPort = true
                     settings.loadWithOverviewMode = true
                     settings.setSupportZoom(true)
@@ -881,20 +890,21 @@ private fun Qr115LoginTab(
     var isExpired by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
     var refreshKey by remember { mutableIntStateOf(0) }
+    var selectedApp by remember { mutableStateOf("web") }
 
-    LaunchedEffect(refreshKey) {
+    LaunchedEffect(refreshKey, selectedApp) {
         loading = true
         isExpired = false
         status = "正在生成 115 登录二维码…"
         session = null
         try {
-            val info = netdisk115Client.startQrLogin()
+            val info = netdisk115Client.startQrLogin(selectedApp)
             session = info
             loading = false
             status = "请使用手机「115 App」扫一扫登录"
             while (true) {
                 delay(2000L)
-                val poll = netdisk115Client.pollQrLogin(info)
+                val poll = runCatching { netdisk115Client.pollQrLogin(info) }.getOrNull() ?: continue
                 status = poll.message
                 when (poll.status) {
                     "success" -> {
@@ -916,12 +926,39 @@ private fun Qr115LoginTab(
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+        verticalArrangement = Arrangement.Top,
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
             .padding(24.dp)
     ) {
+        // Channel switcher so users can fall back if 115 restricts a single client channel
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(bottom = 14.dp)
+        ) {
+            val channels = listOf(
+                "web" to "网页端",
+                "tv" to "电视端",
+                "alipaymini" to "小程序",
+                "qandroid" to "安卓端"
+            )
+            items(channels.size) { idx ->
+                val (code, label) = channels[idx]
+                FilterChip(
+                    selected = selectedApp == code,
+                    onClick = { if (selectedApp != code) selectedApp = code },
+                    label = { Text(label, maxLines = 1, softWrap = false) },
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp)),
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = ObsidianColors.AmberDim,
+                        selectedLabelColor = ObsidianColors.AmberBright,
+                        containerColor = ObsidianColors.Card,
+                        labelColor = ObsidianColors.TextSecondary
+                    )
+                )
+            }
+        }
         if (loading) {
             Box(
                 modifier = Modifier.size(210.dp).clip(RoundedCornerShape(16.dp)).background(ObsidianColors.Card),
@@ -1135,15 +1172,18 @@ private fun QrBaiduLoginTab(
         }
     }
 
-    val decodedBitmap = remember(qrBytes) {
-        qrBytes?.let { bytes ->
-            runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+    var decodedBitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    LaunchedEffect(qrBytes) {
+        decodedBitmap = withContext(Dispatchers.IO) {
+            qrBytes?.let { bytes ->
+                runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+            }
         }
     }
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+        verticalArrangement = Arrangement.Top,
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
@@ -1157,7 +1197,8 @@ private fun QrBaiduLoginTab(
                 CircularProgressIndicator(color = ObsidianColors.Amber)
             }
         } else if (session != null) {
-            if (decodedBitmap != null) {
+            val bmp = decodedBitmap
+            if (bmp != null) {
                 Box(
                     modifier = Modifier
                         .size(220.dp)
@@ -1167,7 +1208,7 @@ private fun QrBaiduLoginTab(
                     contentAlignment = Alignment.Center
                 ) {
                     Image(
-                        bitmap = decodedBitmap.asImageBitmap(),
+                        bitmap = bmp.asImageBitmap(),
                         contentDescription = "百度扫码登录二维码",
                         alpha = if (isExpired) 0.15f else 1f,
                         modifier = Modifier.fillMaxSize()

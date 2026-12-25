@@ -17,9 +17,17 @@ namespace QuarkBoxNative
         public Dictionary<string, string> DuplicatePlatformChoices = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public List<CustomFolder> CustomFolders = new List<CustomFolder>();
         public Dictionary<string, long> DeletedCustomFolders = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, long> DeletedMediaItems = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, long> DeletedMediaFids = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        public long DeletedMediaClearedAt = 0;
         public List<ScanRoot> ScanRoots = new List<ScanRoot>();
         public bool AutoMatch = true;
         public bool PreferOriginalStream = false;
+        public bool SkipIntroPrompt = true;
+        public bool AutoSkipIntroOutro = false;
+        public int DefaultIntroSeconds = 90;
+        public int DefaultOutroSeconds = 120;
+        public Dictionary<string, MediaSkipRule> MediaSkipRules = new Dictionary<string, MediaSkipRule>(StringComparer.OrdinalIgnoreCase);
         public long LastScanAt;
         public string TmdbApiKey = "";
         public string TmdbApiBase = "https://api.tmdb.org/3";
@@ -43,6 +51,13 @@ namespace QuarkBoxNative
         public string MemberType = "";
         public long TotalCapacity;
         public long UseCapacity;
+    }
+
+    public class MediaSkipRule
+    {
+        public int IntroSec = -1; // -1=inherit, 0=disabled, >0=intro end seconds
+        public int OutroSec = -1; // -1=inherit, 0=disabled, >0=outro length from end seconds
+        public long UpdatedAt;
     }
 
     public class CustomFolder

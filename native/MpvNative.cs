@@ -635,6 +635,12 @@ namespace QuarkBoxNative
             return result;
         }
 
+        public List<VideoChapter> GetChapters()
+        {
+            string raw = GetString("chapter-list");
+            return SkipIntroHelper.ParseMpvChaptersJson(raw, GetDuration());
+        }
+
         public void Shutdown()
         {
             if (_mpv != IntPtr.Zero)

@@ -55,23 +55,25 @@ data class AdaptiveLayout(
     val isTv: Boolean = false
 ) {
     val useNavigationRail: Boolean get() = isTv || sizeClass != ScreenSizeClass.COMPACT
-    val useWideSidebar: Boolean get() = isTv || widthDp >= 1060.dp
+    val useWideSidebar: Boolean get() = (isTv && widthDp >= 840.dp) || widthDp >= 1060.dp
+    val contentWidthDp: Dp
+        get() = (widthDp - if (useWideSidebar) 204.dp else if (useNavigationRail) 80.dp else 0.dp).coerceAtLeast(200.dp)
     val horizontalPadding: Dp
         get() = when {
             isTv -> 38.dp // 5% overscan-safe margin for TV & Projectors
-            sizeClass == ScreenSizeClass.COMPACT -> 16.dp
-            sizeClass == ScreenSizeClass.MEDIUM -> 22.dp
+            contentWidthDp < 520.dp -> 16.dp
+            contentWidthDp < 760.dp -> 22.dp
             else -> 28.dp
         }
     val posterColumns: Int
         get() = when {
-            isTv && widthDp >= 1100.dp -> 6
+            isTv && contentWidthDp >= 900.dp -> 6
             isTv -> 5
-            widthDp < 420.dp -> 3
-            widthDp < 600.dp -> 3
-            widthDp < 760.dp -> 4
-            widthDp < 960.dp -> 5
-            widthDp < 1200.dp -> 6
+            contentWidthDp < 420.dp -> 3
+            contentWidthDp < 600.dp -> 3
+            contentWidthDp < 760.dp -> 4
+            contentWidthDp < 960.dp -> 5
+            contentWidthDp < 1200.dp -> 6
             else -> 7
         }
     val continueGridColumns: Int

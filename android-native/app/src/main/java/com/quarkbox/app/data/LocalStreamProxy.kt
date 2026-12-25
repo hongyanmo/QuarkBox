@@ -23,8 +23,11 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
@@ -47,15 +50,19 @@ object LocalStreamProxy {
     private const val MAX_ACTIVE_STREAMS = 4        // Keep concurrent player + external handoff streams alive
 
     private class ChunkStreamSink(
-        private val out: OutputStream,
         startOffset: Int,
         private val maxRelPos: Int
     ) {
         @Volatile var committedOffset: Int = startOffset
         @Volatile var active: Boolean = true
         @Volatile var aborted: Boolean = false
+        val queue = LinkedBlockingQueue<Pair<Int, ByteArray>>(12)
         private val lock = Any()
 
+        /**
+         * Non-blocking enqueue so upstream fetchPool threads NEVER deadlock when ExoPlayer pauses reading
+         * from the localhost TCP socket after filling its buffer!
+         */
         fun emit(chunkRelPos: Int, buf: ByteArray, count: Int) {
             if (!active || aborted || count <= 0 || chunkRelPos >= maxRelPos) return
             synchronized(lock) {
@@ -65,19 +72,36 @@ object LocalStreamProxy {
                 if (endAvail > committedOffset) {
                     val from = maxOf(chunkRelPos, committedOffset)
                     val writeCount = endAvail - from
-                    val bufOff = from
-                    if (writeCount > 0 && bufOff >= 0 && bufOff + writeCount <= buf.size) {
-                        try {
-                            out.write(buf, bufOff, writeCount)
-                            out.flush()
+                    if (writeCount > 0 && from >= 0 && from + writeCount <= buf.size) {
+                        val copy = buf.copyOfRange(from, from + writeCount)
+                        if (queue.offer(from to copy)) {
                             committedOffset = endAvail
-                        } catch (_: Exception) {
-                            aborted = true
+                        } else {
+                            // Player socket is backpressured; stop pass-through and let handleClient read from cache.
                             active = false
                         }
                     }
                 }
             }
+        }
+
+        fun drainTo(out: OutputStream, writtenRef: IntArray): Boolean {
+            while (true) {
+                val item = queue.poll() ?: break
+                val (from, bytes) = item
+                if (from == writtenRef[0]) {
+                    try {
+                        out.write(bytes)
+                        out.flush()
+                        writtenRef[0] = from + bytes.size
+                    } catch (_: Exception) {
+                        aborted = true
+                        active = false
+                        return false
+                    }
+                }
+            }
+            return !aborted
         }
 
         fun finish(): Int {
@@ -90,7 +114,7 @@ object LocalStreamProxy {
 
     private class InFlightItem {
         val aborted = AtomicBoolean(false)
-        var readers = 0
+        val readers = AtomicInteger(0)
         var independent = false
         @Volatile var isPriority: Boolean = false
         @Volatile var sink: ChunkStreamSink? = null
@@ -120,8 +144,12 @@ object LocalStreamProxy {
         val createdAtMs = System.currentTimeMillis()
         @Volatile var lastReadChunk = -1L
         var readerId = -1L
+        val isBaiduHost: Boolean = runCatching {
+            val h = java.net.URI(remoteUrl).host.orEmpty().lowercase()
+            h == "baidu.com" || h.endsWith(".baidu.com") || h == "baidupcs.com" || h.endsWith(".baidupcs.com")
+        }.getOrDefault(false)
         var prefetchAhead = if (totalSize > LARGE_STREAM) 192L else 96L
-        var activeConcurrency = if (totalSize > LARGE_STREAM) 8 else BASE_CONCURRENCY
+        var activeConcurrency = if (isBaiduHost) 3 else if (totalSize > LARGE_STREAM) 8 else BASE_CONCURRENCY
         var fastChunkStreak = 0
         @Volatile var backoffUntilMs = 0L
         @Volatile var retryAfterUntilMs = 0L
@@ -412,10 +440,13 @@ object LocalStreamProxy {
                     val off = (pos - chunkIdx * CHUNK_SIZE).toInt()
                     val chunkEndByte = minOf(total - 1L, chunkIdx * CHUNK_SIZE + (CHUNK_SIZE - 1L))
                     val maxRelPos = minOf(chunkEndByte - chunkIdx * CHUNK_SIZE + 1L, rangeEnd - chunkIdx * CHUNK_SIZE + 1L).toInt()
-                    val sink = ChunkStreamSink(out, off, maxRelPos)
+                    val sink = ChunkStreamSink(off, maxRelPos)
+                    val writtenRef = intArrayOf(off)
 
-                    val data = getOrFetchChunk(entry, chunkIdx, leading, sink)
-                    val writtenUpTo = sink.finish()
+                    val data = getOrFetchChunk(entry, chunkIdx, leading, sink, out, writtenRef)
+                    sink.drainTo(out, writtenRef)
+                    sink.finish()
+                    val writtenUpTo = writtenRef[0]
                     if (sink.aborted) break
 
                     if (data == null || data.isEmpty()) {
@@ -462,8 +493,24 @@ object LocalStreamProxy {
         }
     }
 
+    private fun isAuthHostForOrigin(url: String, origin: String): Boolean {
+        val host = runCatching { java.net.URI(url).host.orEmpty().lowercase() }.getOrDefault("")
+        if (host.isBlank()) return false
+        val orig = origin.lowercase()
+        return when {
+            orig.contains("baidu.com") ->
+                host == "baidu.com" || host.endsWith(".baidu.com") || host == "baidupcs.com" || host.endsWith(".baidupcs.com")
+            orig.contains("115.com") ->
+                host == "115.com" || host.endsWith(".115.com") || host == "115cdn.net" || host.endsWith(".115cdn.net")
+            orig.contains("quark.cn") ->
+                host == "quark.cn" || host.endsWith(".quark.cn")
+            else -> false
+        }
+    }
+
     private fun buildRequest(entry: StreamEntry, start: Long, end: Long): Request =
         synchronized(entry.lock) {
+            val allowAuth = isAuthHostForOrigin(entry.remoteUrl, entry.origin)
             Request.Builder()
                 .url(entry.remoteUrl)
                 .tag(Long::class.javaObjectType, entry.authVersion)
@@ -472,8 +519,8 @@ object LocalStreamProxy {
                 .header("User-Agent", entry.userAgent)
                 .header("Referer", entry.referer)
                 .apply {
-                    if (entry.origin.isNotBlank()) header("Origin", entry.origin)
-                    if (entry.cookie.isNotBlank()) header("Cookie", entry.cookie)
+                    if (allowAuth && entry.origin.isNotBlank()) header("Origin", entry.origin)
+                    if (allowAuth && entry.cookie.isNotBlank()) header("Cookie", entry.cookie)
                 }.build()
         }
 
@@ -510,10 +557,12 @@ object LocalStreamProxy {
     }
 
     private fun waitForRetry(entry: StreamEntry, item: InFlightItem, attempt: Int): Boolean {
-        val delay = if (attempt == 0) 0L else retryDelays[attempt - 1] + Random.nextLong(0L, 180L)
-        val until = System.currentTimeMillis() + delay
+        val delay = if (attempt == 0) 0L else retryDelays[minOf(attempt - 1, retryDelays.lastIndex)] + Random.nextLong(0L, 180L)
+        val rawUntil = maxOf(System.currentTimeMillis() + delay, entry.retryAfterUntilMs)
+        val maxWait = if (item.isPriority) 4500L else 12_000L
+        val until = minOf(rawUntil, System.currentTimeMillis() + maxWait)
         while (!entry.cancelled.get() && !item.aborted.get() && !Thread.currentThread().isInterrupted) {
-            val left = maxOf(until, entry.retryAfterUntilMs) - System.currentTimeMillis()
+            val left = until - System.currentTimeMillis()
             if (left <= 0L) return true
             Thread.sleep(minOf(100L, left))
         }
@@ -548,12 +597,12 @@ object LocalStreamProxy {
                     res.header("Content-Type")?.takeIf { it.isNotBlank() }?.let { entry.contentType = it }
                     if (size > LARGE_STREAM) {
                         entry.prefetchAhead = 192L
-                        if (System.currentTimeMillis() >= entry.backoffUntilMs) entry.activeConcurrency = 8
+                        if (!entry.isBaiduHost && System.currentTimeMillis() >= entry.backoffUntilMs) entry.activeConcurrency = 8
                     }
                     entry.totalSize = size
                     return true
                 }
-                if (status == 403 || status == 410 || (status == 429 && previous429)) refresh(entry, req)
+                if (status == 401 || status == 403 || status == 410 || (status == 429 && previous429)) refresh(entry, req)
             }
             previous429 = status == 429
         }
@@ -576,7 +625,7 @@ object LocalStreamProxy {
                 val iterator = entry.inFlight.iterator()
                 while (iterator.hasNext()) {
                     val (key, item) = iterator.next()
-                    if (key !in idx..idx + entry.prefetchAhead && item.readers <= 1 && !item.independent) {
+                    if (key !in idx..idx + entry.prefetchAhead && item.readers.get() <= 1 && !item.independent) {
                         iterator.remove()
                         stale.add(item)
                     }
@@ -683,7 +732,14 @@ object LocalStreamProxy {
         return item
     }
 
-    private fun getOrFetchChunk(entry: StreamEntry, idx: Long, leading: Boolean, sink: ChunkStreamSink): ByteArray? {
+    private fun getOrFetchChunk(
+        entry: StreamEntry,
+        idx: Long,
+        leading: Boolean,
+        sink: ChunkStreamSink,
+        out: OutputStream,
+        writtenRef: IntArray
+    ): ByteArray? {
         val size = synchronized(entry.lock) {
             if (entry.cancelled.get()) return null
             entry.chunks[idx]?.let {
@@ -712,18 +768,53 @@ object LocalStreamProxy {
             entry.chunks[idx]?.let { return it }
             val task = entry.inFlight[idx] ?: scheduleFetchLocked(entry, idx, sink)
             task.isPriority = true
-            task.readers++
+            task.readers.incrementAndGet()
             if (!leading) task.independent = true
-            if (task.sink == null) task.sink = sink
+            if (task.sink == null || task.sink?.aborted == true) task.sink = sink
             if (leading) triggerPrefetch(entry, idx)
             task
         }
         return try {
-            item.future?.get()
+            val fut = item.future ?: return null
+            val deadline = System.currentTimeMillis() + 45_000L
+            while (!fut.isDone && !entry.cancelled.get() && !sink.aborted) {
+                if (System.currentTimeMillis() > deadline) {
+                    item.cancelNow()
+                    synchronized(entry.lock) {
+                        if (entry.inFlight[idx] === item) entry.inFlight.remove(idx)
+                    }
+                    return null
+                }
+                if (!sink.drainTo(out, writtenRef)) break
+                val first = sink.queue.poll(150, TimeUnit.MILLISECONDS)
+                if (first != null) {
+                    val (from, bytes) = first
+                    if (from == writtenRef[0]) {
+                        try {
+                            out.write(bytes)
+                            out.flush()
+                            writtenRef[0] = from + bytes.size
+                        } catch (_: Exception) {
+                            sink.aborted = true
+                            sink.active = false
+                            break
+                        }
+                    }
+                }
+            }
+            if (sink.aborted) return null
+            val remMs = (deadline - System.currentTimeMillis()).coerceAtLeast(1_000L)
+            fut.get(remMs, TimeUnit.MILLISECONDS)
+        } catch (_: TimeoutException) {
+            item.cancelNow()
+            synchronized(entry.lock) {
+                if (entry.inFlight[idx] === item) entry.inFlight.remove(idx)
+            }
+            null
         } catch (_: Exception) {
             null
         } finally {
-            synchronized(entry.lock) { item.readers-- }
+            item.readers.decrementAndGet()
         }
     }
 
@@ -751,8 +842,11 @@ object LocalStreamProxy {
                 val data = ByteArray((end - start + 1).toInt())
                 var offset = 0
                 while (offset < data.size) {
-                    if (item.aborted.get() || entry.cancelled.get() || call.isCanceled() ||
-                        (item.sink?.aborted == true && item.readers <= 1)) return Attempt()
+                    if (item.aborted.get() || entry.cancelled.get() || call.isCanceled()) return Attempt()
+                    if (item.sink?.aborted == true && item.readers.get() <= 1) {
+                        if (item.isPriority && !entry.cancelled.get()) item.aborted.set(true)
+                        return Attempt()
+                    }
                     val n = body.read(data, offset, minOf(65536, data.size - offset))
                     if (n <= 0) return Attempt()
                     progressed.set(true)
@@ -807,7 +901,7 @@ object LocalStreamProxy {
                     pending--
                     val result = done.get()
                     consecutive429 = if (result.status == 429) consecutive429 + 1 else 0
-                    if (result.status == 403 || result.status == 410 || consecutive429 >= 2) renew = true
+                    if (result.status == 401 || result.status == 403 || result.status == 410 || consecutive429 >= 2) renew = true
                     synchronized(entry.lock) {
                         if (result.data != null && now - started < 2000L && now >= entry.backoffUntilMs) {
                             if (++entry.fastChunkStreak >= 4) {
@@ -907,7 +1001,8 @@ object ExternalPlayerLauncher {
         ext: String = "mkv",
         isDirectRaw: Boolean = true,
         preferredPackage: String = "",
-        subtitleUrl: String = ""
+        subtitleUrl: String = "",
+        refreshAuth: (suspend () -> Pair<String, String>?)? = null
     ): Result<Unit> = runCatching {
         val playUrl = if (isDirectRaw) {
             LocalStreamProxy.registerStream(
@@ -918,7 +1013,8 @@ object ExternalPlayerLauncher {
                 origin = origin,
                 knownSize = knownSize,
                 ext = ext,
-                isExternal = true
+                isExternal = true,
+                refreshAuth = refreshAuth
             )
         } else remoteUrl
 

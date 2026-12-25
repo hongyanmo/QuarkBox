@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v2.2.1-F5B547?style=flat-square" alt="v2.2.1" />
+  <img src="https://img.shields.io/badge/Version-v2.3.0-F5B547?style=flat-square" alt="v2.3.0" />
   <img src="https://img.shields.io/badge/Windows-WPF%20%2B%20libmpv-0078D6?style=flat-square&logo=windows" alt="Windows" />
   <img src="https://img.shields.io/badge/macOS-SwiftUI%20%2B%20libmpv%20(arm64)-000000?style=flat-square&logo=apple" alt="macOS" />
   <img src="https://img.shields.io/badge/Android%20%2F%20TV-Compose%20%2B%20Media3-3DDC84?style=flat-square&logo=android" alt="Android / TV" />
@@ -15,11 +15,19 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/hongyanmo/QuarkBox/releases/tag/v2.2.1">下载 v2.2.1 正式版</a> ·
-  <a href="CHANGELOG.md">完整更新日志 (v2.2.0 → v2.2.1)</a>
+  <a href="https://github.com/hongyanmo/QuarkBox/releases/tag/v2.3.0">下载 v2.3.0 正式版</a> ·
+  <a href="CHANGELOG.md">完整更新日志 (v2.2.1 → v2.3.0)</a>
 </p>
 
 ---
+
+## v2.3.0 重大更新（跳过片头片尾 / 批量移除与墓碑 / Y700 平板修复 / 115 & 百度协议重构）
+
+- **全新跳过片头片尾引擎**：左下角「是否跳过片头？」提示弹窗 + 自动跳过开关（Windows `S` 键、TV 确认键跳过）；三层优先级规则（单剧自定义云同步 → 内嵌章节/中文 `片头/片尾/OP1/ED2` 识别 → 全局默认），自带单部电影安全守卫、5s 撤销与 3s 片尾倒计时。
+- **长按批量移除与同步墓碑**：支持长按海报批量从本地片库移除并同步过滤墓碑（删除后再同步不会重新导入）；强化 `ManualLocked` 手动标题/海报永久保护。
+- **115 & 百度网盘登录播放修复**：百度升级 `v3` 登录握手 + 302 `STOKEN` 捕获 + 三层原画直链 + 原始 `#EXTM3U`/`adToken`；115 升级多通道扫码与 Chrome UA 网页登录，修复 `video_url` 数组解析、转码清晰度折叠及 `PickCode` 优先播放。
+- **联想 Y700 等 600–1060dp 平板修复**：修复 `NavigationRail` 撑满全屏黑屏及 `HeroCarousel` `Cannot round NaN value` 闪退，兼容竖屏/横屏手机与 TV 遥控器布局。
+- **18 项播放/显示稳定性修复**：修复 Windows 切集 EOF 级联跳转与代理超时写入冲突；修复 Android 预加载卡顿、代理并发/域名隔离、在线字幕闭包过期、立体声下混运行时开关失效与竖屏溢出遮挡；Android `v2.3.0` 延续正式签名（`versionCode=31`），可直接覆盖升级。
 
 ## v2.2.1 稳定性修复更新（解决 Issue #1 / #2 / #3 & 自动更新升级）
 
@@ -52,13 +60,13 @@
 
 ## 核心特性总览
 
-### 1. 全平台纯原生架构（Windows / Android & TV 升级至 `v2.2.1`）
+### 1. 全平台纯原生架构（Windows / Android & TV 升级至 `v2.3.0`）
 彻底告别 Electron、WebView 与后台常驻服务，四端全部采用操作系统原生 UI 与硬件解码管线：
 
 | 平台 | 技术栈 | 视频解码与加速引擎 | 当前版本 |
 |---|---|---|---|
-| **Windows (x64)** | C# WPF (DirectX) | 原生 `libmpv-2.dll`（`gpu-next`/`libplacebo` + `512MiB` 缓存 + `LocalStreamProxy` `384MB` 磁盘池） | `v2.2.1` |
-| **Android / Android TV & 投影仪** | Kotlin + Jetpack Compose | Media3 + `FFmpegAudioRenderer` + `LocalStreamProxy` `288MB` 磁盘池 + `TvFocusComponents` | `v2.2.1` |
+| **Windows (x64)** | C# WPF (DirectX) | 原生 `libmpv-2.dll`（`gpu-next`/`libplacebo` + `512MiB` 缓存 + `LocalStreamProxy` `384MB` 磁盘池） | `v2.3.0` |
+| **Android / Android TV & 投影仪** | Kotlin + Jetpack Compose | Media3 + `FFmpegAudioRenderer` + `LocalStreamProxy` `288MB` 磁盘池 + `TvFocusComponents` | `v2.3.0` |
 | **macOS (Apple Silicon M1–M4)** | SwiftUI + AppKit + `QuarkBoxCore` | 原生 `libmpv.2.dylib`（VideoToolbox 硬解 + `LocalStreamProxy` `384MB` 磁盘池） | `v2.1.0` |
 | **iOS / iPadOS (16+)** | SwiftUI + AVKit + `QuarkBoxCore` | Apple VideoToolbox (`AVPlayer`) + `LocalStreamProxy` + Infuse/VidHub/VLC 代理唤起 | `v2.1.0` |
 
@@ -88,14 +96,14 @@
 
 ---
 
-## 下载安装（v2.2.1）
+## 下载安装（v2.3.0）
 
-请前往 [GitHub Releases v2.2.1](https://github.com/hongyanmo/QuarkBox/releases/tag/v2.2.1) 获取最新版客户端（Apple 端暂保持 [`v2.1.0`](https://github.com/hongyanmo/QuarkBox/releases/tag/v2.1.0)）：
+请前往 [GitHub Releases v2.3.0](https://github.com/hongyanmo/QuarkBox/releases/tag/v2.3.0) 获取最新版客户端（Apple 端暂保持 [`v2.1.0`](https://github.com/hongyanmo/QuarkBox/releases/tag/v2.1.0)）：
 
 | 平台 | 发布包 / 格式 | 获取方式与说明 |
 |---|---|---|
-| **Windows (x64)** | `QuarkBox-Windows-x64-Native-v2.2.1.zip` | **v2.2.1 最新版**，解压即用（支持多镜像应用内自动更新） |
-| **Android / Android TV** | `QuarkBox-Android-TV-Native-v2.2.1.apk` | **v2.2.1 最新版**，已签名通用 APK（`v2.1.0` / `v2.2.0` 可直接覆盖升级） |
+| **Windows (x64)** | `QuarkBox-Windows-x64-Native-v2.3.0.zip` | **v2.3.0 最新版**，解压即用（支持多镜像应用内自动更新） |
+| **Android / Android TV** | `QuarkBox-Android-TV-Native-v2.3.0.apk` | **v2.3.0 最新版**，已签名通用 APK（`v2.1.0` / `v2.2.0` / `v2.2.1` 可直接覆盖升级） |
 | **iOS / iPadOS (16+)** | `QuarkBox-iOS-Native-v2.1.0.ipa` | 暂保持 `v2.1.0`，需在 macOS + Xcode 环境下构建或侧载 |
 | **macOS (Apple Silicon)** | `QuarkBox-macOS-arm64-Native-v2.1.0.dmg` | 暂保持 `v2.1.0`，需在 Apple Silicon Mac 上运行 `./build-macos.sh` 构建 |
 
@@ -131,7 +139,7 @@ QuarkBox/
 │   ├── pack-mac-native-src.cjs # macOS 源码打包脚本（保留 Unix LF 与可执行权限）
 │   ├── pack-ios-native-src.cjs # iOS 源码打包脚本（保留 Unix LF 与可执行权限）
 │   └── mac-zip.cjs
-├── release-manifest.json       # 应用内更新清单（v2.2.1 多端下载源、大小与 SHA-256 索引）
+├── release-manifest.json       # 应用内更新清单（v2.3.0 多端下载源、大小与 SHA-256 索引）
 ├── CHANGELOG.md                # 完整版本更新日志（含 v2.1.0 → v2.2.0）
 └── LICENSE
 ```
@@ -147,7 +155,7 @@ QuarkBox/
    ```bash
    node scripts/build-native.cjs
    ```
-3. 构建产物位于 `release/QuarkBox-Native/QuarkBox.exe` 与纯净分发包 `release/QuarkBox-2.2.1-win-x64-native.zip`。
+3. 构建产物位于 `release/QuarkBox-Native/QuarkBox.exe` 与纯净分发包 `release/QuarkBox-2.3.0-win-x64-native.zip`。
 
 ### macOS（Apple Silicon M1–M4）
 在 Mac 上安装 Xcode Command Line Tools 与 Homebrew 后，直接双击 `macos/一键编译打包 QuarkBox.command`，或在终端运行：
@@ -188,6 +196,7 @@ chmod +x build-ios.sh
 | `↑` / `↓` / 滚轮 | 调节音量 |
 | `M` | 静音切换 |
 | `I` | 显示 / 隐藏视频参数与实时码率 HUD |
+| `S` | 跳过片头 / 片尾（提示弹窗出现时） |
 | `F` / 双击画面 | 进入 / 退出全屏 |
 | `Esc` | 关闭弹层 / 退出全屏 / 返回片库 |
 | `⌘K` (macOS) | 全局搜索片库 |

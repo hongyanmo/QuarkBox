@@ -20,6 +20,8 @@ namespace QuarkBoxNative
         private readonly Action<string> _onCookieClick;
 
         private string _provider = "quark"; // "quark" | "115" | "baidu"
+        private string _channel115 = "web";
+        private readonly StackPanel _channel115Row;
         private readonly Button _tabQuark;
         private readonly Button _tab115;
         private readonly Button _tabBaidu;
@@ -228,9 +230,54 @@ namespace QuarkBoxNative
                 TextWrapping = TextWrapping.Wrap,
                 TextAlignment = TextAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 0, 0, 20)
+                Margin = new Thickness(0, 0, 0, 14)
             };
             cardStack.Children.Add(_cardSub);
+
+            _channel115Row = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 0, 0, 14),
+                Visibility = Visibility.Collapsed
+            };
+            var ch115Btns = new System.Collections.Generic.Dictionary<string, Button>();
+            Action updateCh115Ui = delegate
+            {
+                foreach (var kv in ch115Btns)
+                {
+                    bool act = string.Equals(kv.Key, _channel115, StringComparison.OrdinalIgnoreCase);
+                    kv.Value.Background = act ? CinemaTheme.AccentBrush : CinemaTheme.GlassLightBrush;
+                    var tb = kv.Value.Content as TextBlock;
+                    if (tb != null) tb.Foreground = act ? CinemaTheme.DarkTextBrush : CinemaTheme.MutedBrush;
+                }
+            };
+            string[][] chs = new string[][] { new[] { "web", "网页端" }, new[] { "tv", "电视端" }, new[] { "alipaymini", "小程序" }, new[] { "qandroid", "安卓端" } };
+            foreach (var ch in chs)
+            {
+                string code = ch[0];
+                var b = new Button
+                {
+                    Content = new TextBlock { Text = ch[1], FontSize = 11, FontWeight = FontWeights.SemiBold },
+                    Height = 24,
+                    Padding = new Thickness(9, 0, 9, 0),
+                    Margin = new Thickness(3, 0, 3, 0),
+                    BorderThickness = new Thickness(0),
+                    Cursor = System.Windows.Input.Cursors.Hand,
+                    Template = CinemaTheme.RoundedButtonTemplate(12)
+                };
+                b.Click += delegate
+                {
+                    if (_channel115 == code) return;
+                    _channel115 = code;
+                    updateCh115Ui();
+                    if (_provider == "115") LoadQrAsync();
+                };
+                ch115Btns[code] = b;
+                _channel115Row.Children.Add(b);
+            }
+            updateCh115Ui();
+            cardStack.Children.Add(_channel115Row);
 
             _tabQuark.Click += delegate { SwitchProvider("quark"); };
             _tab115.Click += delegate { SwitchProvider("115"); };
@@ -425,6 +472,8 @@ namespace QuarkBoxNative
                 _tabBaidu.Background = isBaidu ? CinemaTheme.AccentBrush : Brushes.Transparent;
                 ((TextBlock)_tabBaidu.Content).Foreground = isBaidu ? CinemaTheme.DarkTextBrush : CinemaTheme.MutedBrush;
             }
+            if (_channel115Row != null)
+                _channel115Row.Visibility = is115 ? Visibility.Visible : Visibility.Collapsed;
             if (is115)
             {
                 _cardTitle.Text = "115 网盘扫码登录";
@@ -462,7 +511,7 @@ namespace QuarkBoxNative
             {
                 if (targetProv == "115" && _net115 != null)
                 {
-                    var sess115 = await _net115.StartQrLoginAsync();
+                    var sess115 = await _net115.StartQrLoginAsync(_channel115);
                     if (_disposed || gen != _qrLoadGen || _provider != "115") return;
                     _session115 = sess115;
                     _qrImage.Source = QrCodeEncoder.RenderToBitmap(sess115.QrUrl, 6, 2);

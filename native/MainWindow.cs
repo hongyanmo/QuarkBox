@@ -67,6 +67,8 @@ namespace QuarkBoxNative
 
         private string _route = "home"; // home | movies | tv | search | detail | collection | custom_folder | settings
         private bool _cinemaDesignMode;
+        private bool _batchRemoveMode;
+        private readonly HashSet<string> _batchSelectedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private string _activeCustomFolderId = "";
         private string _customFolderPrevRoute = "movies";
         private string _lastRenderedRoute = "";
@@ -856,6 +858,8 @@ namespace QuarkBoxNative
         public void Navigate(string route)
         {
             if (route != "detail") _prevRoute = _route;
+            _batchRemoveMode = false;
+            _batchSelectedIds.Clear();
             _route = route;
             if (route == "movies")
             {
@@ -880,6 +884,8 @@ namespace QuarkBoxNative
         private void OpenCollection(MovieCollection col)
         {
             if (col == null) return;
+            _batchRemoveMode = false;
+            _batchSelectedIds.Clear();
             _collectionPrevRoute = (_route == "detail" || _route == "collection") ? _collectionPrevRoute : _route;
             _activeCollection = col;
             _prevRoute = _route;
@@ -994,7 +1000,10 @@ namespace QuarkBoxNative
                     DoRematch, DoDeleteItem,
                     _cinemaDesignMode, ToggleCinemaDesignMode,
                     NewCustomFolder, OpenCustomFolder, RenameCustomFolder, DeleteCustomFolder,
-                    MoveItemToFolder, NewFolderWithItem, AdoptCollectionWithItem, _libFilterState);
+                    MoveItemToFolder, NewFolderWithItem, AdoptCollectionWithItem, _libFilterState,
+                    _batchRemoveMode, _batchSelectedIds,
+                    EnterBatchRemoveMode, ToggleBatchSelectItem, BatchSelectAll,
+                    BatchClearSelection, DoBatchDeleteSelected, ExitBatchRemoveMode);
             }
             else if (_route == "custom_folder")
             {
@@ -1018,7 +1027,10 @@ namespace QuarkBoxNative
                     _activeCollection, _store, _meta,
                     delegate { Navigate(string.IsNullOrEmpty(_collectionPrevRoute) ? "movies" : _collectionPrevRoute); },
                     OpenDetail, OpenPlayer, DoRematch, DoDeleteItem,
-                    _cinemaDesignMode, MoveItemToFolder, NewFolderWithItem, AdoptCollectionWithItem);
+                    _cinemaDesignMode, MoveItemToFolder, NewFolderWithItem, AdoptCollectionWithItem,
+                    _batchRemoveMode, _batchSelectedIds,
+                    EnterBatchRemoveMode, ToggleBatchSelectItem, BatchSelectAll,
+                    BatchClearSelection, DoBatchDeleteSelected, ExitBatchRemoveMode);
             }
             else if (_route == "detail")
             {
@@ -1044,7 +1056,8 @@ namespace QuarkBoxNative
                     _availableUpdate,
                     DoSaveTmdbConfig, DoTestTmdbConnectionAsync, DoSaveExternalPlayerPath, DoPickExternalPlayerPath,
                     DoShowLanSync, DoExportSyncJson, DoImportSyncJson, ToggleAutoCloudSync, DoCloudSyncNow,
-                    DoConnectBaidu, DoDisconnectBaidu, AddScanRootBaidu, DoClearDuplicateChoices);
+                    DoConnectBaidu, DoDisconnectBaidu, AddScanRootBaidu, DoClearDuplicateChoices,
+                    ToggleSkipIntroPrompt, ToggleAutoSkipIntroOutro, SetDefaultIntroSeconds, SetDefaultOutroSeconds, DoClearMediaSkipRules);
             }
             UpdateDesignDockBar();
             if (keepScrollOffset > 0 && _pageScroll != null)
@@ -1540,6 +1553,11 @@ namespace QuarkBoxNative
         private void ToggleCinemaDesignMode()
         {
             _cinemaDesignMode = !_cinemaDesignMode;
+            if (_cinemaDesignMode)
+            {
+                _batchRemoveMode = false;
+                _batchSelectedIds.Clear();
+            }
             bool switchedRoute = false;
             if (_cinemaDesignMode)
             {
@@ -1601,6 +1619,8 @@ namespace QuarkBoxNative
         private void OpenCustomFolder(CustomFolder folder)
         {
             if (folder == null) return;
+            _batchRemoveMode = false;
+            _batchSelectedIds.Clear();
             if (_route != "custom_folder" && _route != "detail") _customFolderPrevRoute = _route;
             _activeCustomFolderId = folder.Id;
             _route = "custom_folder";
@@ -1685,6 +1705,50 @@ namespace QuarkBoxNative
             _store.Config.PreferOriginalStream = val;
             _store.SaveConfig();
             ShowToast(val ? "已设为默认优先「原画直链」播放" : "已恢复默认自动选择最佳清晰度");
+        }
+
+        private void ToggleSkipIntroPrompt(bool val)
+        {
+            _store.Config.SkipIntroPrompt = val;
+            _store.SaveConfig();
+            ShowToast(val ? "已开启左下角「是否跳过片头」提示" : "已关闭左下角跳过片头提示");
+        }
+
+        private void ToggleAutoSkipIntroOutro(bool val)
+        {
+            _store.Config.AutoSkipIntroOutro = val;
+            _store.SaveConfig();
+            ShowToast(val ? "已开启自动跳过片头片尾" : "已关闭自动跳过片头片尾");
+        }
+
+        private void SetDefaultIntroSeconds(int sec)
+        {
+            int clamped = Math.Max(0, Math.Min(300, sec));
+            _store.Config.DefaultIntroSeconds = clamped;
+            _store.SaveConfig();
+            ShowToast(clamped == 0 ? "已关闭默认片头跳过" : ("默认片头时长设为 " + clamped + " 秒"));
+            RenderCurrentView(false);
+        }
+
+        private void SetDefaultOutroSeconds(int sec)
+        {
+            int clamped = Math.Max(0, Math.Min(300, sec));
+            _store.Config.DefaultOutroSeconds = clamped;
+            _store.SaveConfig();
+            ShowToast(clamped == 0 ? "已关闭默认片尾跳过" : ("默认片尾时长设为 " + clamped + " 秒"));
+            RenderCurrentView(false);
+        }
+
+        private void DoClearMediaSkipRules()
+        {
+            int count = _store.Config.MediaSkipRules != null ? _store.Config.MediaSkipRules.Count : 0;
+            _store.ClearAllMediaSkipRules();
+            if (_store.Config.AutoCloudSync && _quark.HasCookie())
+            {
+                var unusedSkipPush = LibrarySyncService.PushToQuarkCloudAsync(_store, _quark, false);
+            }
+            ShowToast("已清除 " + count + " 部单剧自定义片头片尾规则");
+            RenderCurrentView(false);
         }
 
         private void DoConnect115()
@@ -1833,7 +1897,12 @@ namespace QuarkBoxNative
                 if (!string.IsNullOrEmpty(customRel))
                 {
                     item.Cover = customRel;
-                    if (item.Meta != null) item.Meta.Cover = customRel;
+                    item.CoverRemote = "";
+                    if (item.Meta != null)
+                    {
+                        item.Meta.Cover = customRel;
+                        item.Meta.CoverRemote = "";
+                    }
                 }
                 item.ManualLocked = true;
                 item.UpdatedAt = JsonHelper.NowMs();
@@ -1855,7 +1924,12 @@ namespace QuarkBoxNative
                 if (!string.IsNullOrEmpty(customRel))
                 {
                     item.Cover = customRel;
-                    if (item.Meta != null) item.Meta.Cover = customRel;
+                    item.CoverRemote = "";
+                    if (item.Meta != null)
+                    {
+                        item.Meta.Cover = customRel;
+                        item.Meta.CoverRemote = "";
+                    }
                 }
                 item.ManualLocked = true;
                 item.UpdatedAt = JsonHelper.NowMs();
@@ -1873,17 +1947,94 @@ namespace QuarkBoxNative
             }
         }
 
+        private void EnterBatchRemoveMode(MediaItem initialItem)
+        {
+            _cinemaDesignMode = false;
+            _batchRemoveMode = true;
+            if (initialItem != null && !string.IsNullOrEmpty(initialItem.Id))
+                _batchSelectedIds.Add(initialItem.Id);
+            BuildNavBar();
+            RenderCurrentView();
+            ShowToast("已进入批量移除模式，点击海报即可勾选多部影片");
+        }
+
+        private void ExitBatchRemoveMode()
+        {
+            _batchRemoveMode = false;
+            _batchSelectedIds.Clear();
+            RenderCurrentView();
+        }
+
+        private void ToggleBatchSelectItem(MediaItem item)
+        {
+            if (item == null || string.IsNullOrEmpty(item.Id)) return;
+            if (_batchSelectedIds.Contains(item.Id)) _batchSelectedIds.Remove(item.Id);
+            else _batchSelectedIds.Add(item.Id);
+            RenderCurrentView();
+        }
+
+        private void BatchSelectAll(List<string> ids)
+        {
+            if (ids != null)
+            {
+                foreach (var id in ids) if (!string.IsNullOrEmpty(id)) _batchSelectedIds.Add(id);
+            }
+            RenderCurrentView();
+        }
+
+        private void BatchClearSelection()
+        {
+            _batchSelectedIds.Clear();
+            RenderCurrentView();
+        }
+
+        private void DoBatchDeleteSelected()
+        {
+            if (_batchSelectedIds.Count == 0) return;
+            int n = _batchSelectedIds.Count;
+            if (!Dialogs.ShowConfirm(this, "批量从本地片库移除？", "将从本机片库移除所选 " + n + " 部影片及播放记录，并同步到云端（下次同步不再重新导入），绝不会删除网盘原文件。", "确认移除 (" + n + ")", true))
+                return;
+            var toRemove = new List<string>(_batchSelectedIds);
+            var toRemoveSet = new HashSet<string>(toRemove, StringComparer.OrdinalIgnoreCase);
+            int removed = _store.RemoveMediaItems(toRemove);
+            _batchSelectedIds.Clear();
+            _batchRemoveMode = false;
+            var unusedBatchPush = LibrarySyncService.PushToQuarkCloudAsync(_store, _quark, false, true);
+            BuildNavBar();
+            if (_route == "collection" && _activeCollection != null && _activeCollection.Items != null)
+            {
+                _activeCollection.Items.RemoveAll(delegate(MediaItem x) { return x != null && !string.IsNullOrEmpty(x.Id) && toRemoveSet.Contains(x.Id); });
+                if (_activeCollection.Items.Count == 0)
+                {
+                    Navigate(string.IsNullOrEmpty(_collectionPrevRoute) ? "movies" : _collectionPrevRoute);
+                    ShowToast("已批量移除 " + removed + " 部影片并同步过滤记录");
+                    return;
+                }
+            }
+            RenderCurrentView();
+            ShowToast("已批量移除 " + removed + " 部影片并同步过滤记录");
+        }
+
         private void DoDeleteItem(MediaItem item)
         {
             if (item == null) return;
-            if (!Dialogs.ShowConfirm(this, "从本地片库移除？", "将从本机片库移除《" + item.DisplayTitle + "》及播放记录，绝不会删除网盘原文件。", "确认移除", true))
+            if (!Dialogs.ShowConfirm(this, "从本地片库移除？", "将从本机片库移除《" + item.DisplayTitle + "》及播放记录，并同步到云端（下次同步不再重新导入），绝不会删除网盘原文件。", "确认移除", true))
                 return;
-            lock (_store.LibraryLock) { _store.RemoveMediaItem(item.Id); }
+            _store.RemoveMediaItem(item.Id);
+            var unusedDelPush = LibrarySyncService.PushToQuarkCloudAsync(_store, _quark, false, true);
             BuildNavBar();
             if (_route == "detail" && _detailItemId == item.Id)
             {
                 string back = string.IsNullOrEmpty(_prevRoute) || _prevRoute == "detail" ? "home" : _prevRoute;
                 Navigate(back);
+            }
+            else if (_route == "collection" && _activeCollection != null && _activeCollection.Items != null)
+            {
+                _activeCollection.Items.RemoveAll(delegate(MediaItem x) { return x != null && string.Equals(x.Id, item.Id, StringComparison.OrdinalIgnoreCase); });
+                if (_activeCollection.Items.Count == 0)
+                    Navigate(string.IsNullOrEmpty(_collectionPrevRoute) ? "movies" : _collectionPrevRoute);
+                else
+                    RenderCurrentView();
             }
             else
             {
@@ -2043,13 +2194,9 @@ namespace QuarkBoxNative
 
         private void DoClearLibrary()
         {
-            if (!Dialogs.ShowConfirm(this, "清空当前片库？", "只会清除本机索引，不会删除夸克网盘里的任何视频文件。", "确认清空", true))
+            if (!Dialogs.ShowConfirm(this, "清空当前片库？", "只会清除本机索引与已移除过滤记录，不会删除网盘里的任何视频文件。", "确认清空", true))
                 return;
-            lock (_store.LibraryLock)
-            {
-                _store.Library.Clear();
-                _store.SaveLibrary();
-            }
+            _store.ClearLibrary();
             BuildNavBar();
             Navigate("home");
             ShowToast("片库已清空");

@@ -1,27 +1,27 @@
 {
-    "tag_name":  "v2.2.1",
-    "name":  "QuarkBox v2.2.1 — 修复 115 非法字符崩溃、高通 8E5 DTS 无声、内嵌字幕可移动与多镜像直连更新",
-    "html_url":  "https://github.com/hongyanmo/QuarkBox/releases/tag/v2.2.1",
-    "body":  "QuarkBox v2.2.1 维护更新（Windows x64 & Android / Android TV）：修复 115 网盘含控制/非法字符文件名导致的扫描崩溃（Issue #3）；修复安卓高通 8E5 等设备原画直连 DTS 音频丢失（Issue #2，PCM_FLOAT+16BIT 立体声下混默认开启并兜底注册 FFmpeg 音频解码器）；内嵌文字字幕同步支持移动定位（Issue #1，TV 端保持关闭）；升级应用内更新为 GitHub 直连 + 多加速镜像容错下载与 SHA-256/包完整性校验，授权后自动拉起安装；Android 正式签名与 v2.1.0/v2.2.0 完全一致（versionCode=30），可直接覆盖更新无需卸载。",
+    "tag_name":  "v2.3.0",
+    "name":  "QuarkBox v2.3.0 — 跳过片头片尾、长按批量移除与同步墓碑、Y700 平板修复与 115/百度协议重构",
+    "html_url":  "https://github.com/hongyanmo/QuarkBox/releases/tag/v2.3.0",
+    "body":  "QuarkBox v2.3.0 重大更新（Windows x64 & Android / Android TV）：新增智能跳过片头片尾引擎（左下角提示弹窗、自动跳过、三层规则：单剧自定义云同步→内嵌章节/中文OP·ED识别→全局默认、电影安全守卫、5s撤销与3s片尾倒计时）；新增片库长按批量移除与云端删除墓碑过滤（删除后再同步不会重新导入）；加固 ManualLocked 手动标题与海报保护；深度修复 115 与百度网盘登录/播放协议（百度 v3 登录握手+302 STOKEN 捕获+三层原画直链+原始 #EXTM3U/adToken；115 多通道扫码/Chrome UA/video_url 数组解析/清晰度去重/PickCode 优先）；修复联想 Y700 等 600–1060dp 平板全屏黑屏与 HeroCarousel NaN 闪退；修复预加载卡顿与 18 项播放/代理/显示/TV遥控器细节缺陷；Android 正式签名与 v2.1.0/v2.2.0/v2.2.1 完全一致（versionCode=31），可直接覆盖升级无需卸载。",
     "draft":  false,
     "prerelease":  false,
-    "published_at":  "2026-12-21T03:05:10Z",
+    "published_at":  "2026-12-25T07:10:49Z",
     "assets":  [
                    {
-                       "name":  "QuarkBox-Windows-x64-Native-v2.2.1.zip",
-                       "browser_download_url":  "https://github.com/hongyanmo/QuarkBox/releases/download/v2.2.1/QuarkBox-Windows-x64-Native-v2.2.1.zip",
-                       "size":  47786221,
-                       "sha256":  "b5231825db7727c77151401cbb996dfa37f3558c1c4989e4477e4f29cfbf9445"
+                       "name":  "QuarkBox-Windows-x64-Native-v2.3.0.zip",
+                       "browser_download_url":  "https://github.com/hongyanmo/QuarkBox/releases/download/v2.3.0/QuarkBox-Windows-x64-Native-v2.3.0.zip",
+                       "size":  47808631,
+                       "sha256":  "61bdcb2fa2e93b5568ceeef1711c354a08f324c50403de0f4a93e35410d42a99"
                    },
                    {
-                       "name":  "QuarkBox-Android-TV-Native-v2.2.1.apk",
-                       "browser_download_url":  "https://github.com/hongyanmo/QuarkBox/releases/download/v2.2.1/QuarkBox-Android-TV-Native-v2.2.1.apk",
-                       "size":  9885712,
-                       "sha256":  "e1499be6c215b33fc4a55586054478722c531ec342cbfba2a4fd7bfb6bfae8a2"
+                       "name":  "QuarkBox-Android-TV-Native-v2.3.0.apk",
+                       "browser_download_url":  "https://github.com/hongyanmo/QuarkBox/releases/download/v2.3.0/QuarkBox-Android-TV-Native-v2.3.0.apk",
+                       "size":  9951256,
+                       "sha256":  "84facd233bcdf1eaac9b9f625ed2c252a20aa68497f3832ea7c1a6a9fa458599"
                    },
                    {
                        "name":  "SHA256SUMS.txt",
-                       "browser_download_url":  "https://github.com/hongyanmo/QuarkBox/releases/download/v2.2.1/SHA256SUMS.txt",
+                       "browser_download_url":  "https://github.com/hongyanmo/QuarkBox/releases/download/v2.3.0/SHA256SUMS.txt",
                        "size":  209
                    }
                ]

@@ -28,6 +28,8 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -45,6 +47,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.DragIndicator
@@ -52,6 +55,7 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.Button
@@ -68,7 +72,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
@@ -363,7 +374,9 @@ fun PosterCard(
     onLongClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     clickEnabled: Boolean = true,
-    designModeHint: Boolean = false
+    designModeHint: Boolean = false,
+    batchSelectMode: Boolean = false,
+    isSelected: Boolean = false
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -408,6 +421,7 @@ fun PosterCard(
     )
     val borderColor by animateColorAsState(
         targetValue = when {
+            batchSelectMode && isSelected -> ObsidianColors.Error
             focused -> TvFocusRingColor
             designModeHint -> ObsidianColors.Amber.copy(alpha = 0.78f)
             active -> ObsidianColors.Amber.copy(alpha = 0.92f)
@@ -418,6 +432,7 @@ fun PosterCard(
     )
     val borderWidth by animateDpAsState(
         targetValue = when {
+            batchSelectMode && isSelected -> 2.5.dp
             focused -> 3.dp
             designModeHint -> 1.5.dp
             active -> 1.8.dp
@@ -523,7 +538,7 @@ fun PosterCard(
             val hasCover = remember(item.coverLocal, item.coverRemote, item.meta?.coverLocal, item.meta?.coverUrl) {
                 store.resolveCoverModel(item) != null
             }
-            if (hasCover && playReveal > 0.02f && !designModeHint) {
+            if (hasCover && playReveal > 0.02f && !designModeHint && !batchSelectMode) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.Center)
@@ -544,6 +559,25 @@ fun PosterCard(
                         contentDescription = "播放",
                         tint = ObsidianColors.OnAmber,
                         modifier = Modifier.size(26.dp)
+                    )
+                }
+            }
+
+            if (batchSelectMode) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(7.dp)
+                        .size(24.dp)
+                        .clip(CircleShape)
+                        .background(if (isSelected) ObsidianColors.Error else Color(0x9906070A)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                        contentDescription = if (isSelected) "已选中" else "未选中",
+                        tint = if (isSelected) Color.White else Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(20.dp)
                     )
                 }
             }
@@ -575,14 +609,14 @@ fun PosterCard(
                 }
             }
 
-            // Top-left quality badge (4K / 2K / HDR)
+            // Top-left quality badge (4K / 2K / HDR) — hidden while batch checkbox is active
             val qLabel = when {
                 item.has4K && item.hasHdr -> "4K HDR"
                 item.has4K -> "4K"
                 item.bestQuality.resolution.isNotBlank() -> item.bestQuality.resolution
                 else -> ""
             }
-            if (qLabel.isNotBlank()) {
+            if (qLabel.isNotBlank() && !batchSelectMode) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopStart)
@@ -932,15 +966,21 @@ fun HeroCarousel(
 ) {
     if (items.isEmpty()) return
     val pagerState = rememberPagerState(pageCount = { items.size })
+    val pagerScope = rememberCoroutineScope()
     var heroHasFocus by remember { mutableStateOf(false) }
 
     LaunchedEffect(items.size, heroHasFocus) {
         if (items.size > 1 && !heroHasFocus) {
             while (true) {
                 delay(6500L)
-                if (!pagerState.isScrollInProgress && !heroHasFocus) {
+                if (!pagerState.isScrollInProgress && !heroHasFocus && pagerState.layoutInfo.pageSize > 0) {
                     val next = (pagerState.currentPage + 1) % items.size
-                    pagerState.animateScrollToPage(next)
+                    try {
+                        pagerState.animateScrollToPage(next)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                    }
                 }
             }
         }
@@ -952,7 +992,33 @@ fun HeroCarousel(
         ScreenSizeClass.EXPANDED -> 370.dp
     }
 
-    Column(modifier = modifier.onFocusChanged { heroHasFocus = it.hasFocus }) {
+    Column(
+        modifier = modifier
+            .onFocusChanged { heroHasFocus = it.hasFocus }
+            .onPreviewKeyEvent { ev ->
+                if (!adaptive.isTv || items.size <= 1 || ev.type != KeyEventType.KeyDown) {
+                    false
+                } else when (ev.key) {
+                    Key.DirectionRight -> {
+                        if (pagerState.currentPage < items.lastIndex && pagerState.layoutInfo.pageSize > 0) {
+                            pagerScope.launch {
+                                runCatching { pagerState.animateScrollToPage(pagerState.currentPage + 1) }
+                            }
+                            true
+                        } else false
+                    }
+                    Key.DirectionLeft -> {
+                        if (pagerState.currentPage > 0 && pagerState.layoutInfo.pageSize > 0) {
+                            pagerScope.launch {
+                                runCatching { pagerState.animateScrollToPage(pagerState.currentPage - 1) }
+                            }
+                            true
+                        } else false
+                    }
+                    else -> false
+                }
+            }
+    ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1013,6 +1079,7 @@ fun HeroCarousel(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HeroSlide(
     item: MediaItem,
@@ -1106,9 +1173,9 @@ private fun HeroSlide(
                 verticalArrangement = Arrangement.Bottom
             ) {
                 // Metadata badges row
-                Row(
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     if (item.rating > 0.1) {
                         Row(

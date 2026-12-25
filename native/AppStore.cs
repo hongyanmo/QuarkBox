@@ -326,6 +326,32 @@ namespace QuarkBoxNative
             cfg.CookiesBaidu = JsonHelper.Str(d, "cookiesBaidu");
             cfg.LastScanAt = JsonHelper.Long(d, "lastScanAt");
             cfg.PreferOriginalStream = JsonHelper.Bool(d, "preferOriginalStream", false);
+            cfg.SkipIntroPrompt = JsonHelper.Bool(d, "skipIntroPrompt", true);
+            cfg.AutoSkipIntroOutro = JsonHelper.Bool(d, "autoSkipIntroOutro", false);
+            cfg.DefaultIntroSeconds = Math.Max(0, Math.Min(300, JsonHelper.Int(d, "defaultIntroSeconds", 90)));
+            cfg.DefaultOutroSeconds = Math.Max(0, Math.Min(300, JsonHelper.Int(d, "defaultOutroSeconds", 120)));
+            var skipRules = JsonHelper.Dict(d, "mediaSkipRules");
+            if (skipRules != null)
+            {
+                foreach (var kv in skipRules)
+                {
+                    if (string.IsNullOrEmpty(kv.Key)) continue;
+                    var rd = kv.Value as Dictionary<string, object>;
+                    if (rd == null) continue;
+                    int intro = JsonHelper.Int(rd, "introSec", -1);
+                    int outro = JsonHelper.Int(rd, "outroSec", -1);
+                    if (intro > 600) intro = 600;
+                    if (intro < -1) intro = -1;
+                    if (outro > 600) outro = 600;
+                    if (outro < -1) outro = -1;
+                    cfg.MediaSkipRules[kv.Key] = new MediaSkipRule
+                    {
+                        IntroSec = intro,
+                        OutroSec = outro,
+                        UpdatedAt = JsonHelper.Long(rd, "updatedAt", 0)
+                    };
+                }
+            }
             cfg.TmdbApiKey = JsonHelper.Str(d, "tmdbApiKey");
             string tApi = JsonHelper.Str(d, "tmdbApiBase");
             if (!string.IsNullOrEmpty(tApi)) cfg.TmdbApiBase = tApi;
@@ -343,6 +369,27 @@ namespace QuarkBoxNative
                 {
                     if (!string.IsNullOrEmpty(kv.Key))
                         cfg.DeletedCustomFolders[kv.Key] = kv.Value == null ? 0 : JsonHelper.Long(delFolders, kv.Key);
+                }
+            }
+
+            var delItems = JsonHelper.Dict(d, "deletedMediaItems");
+            if (delItems != null)
+            {
+                foreach (var kv in delItems)
+                {
+                    if (!string.IsNullOrEmpty(kv.Key))
+                        cfg.DeletedMediaItems[kv.Key] = kv.Value == null ? 0 : JsonHelper.Long(delItems, kv.Key);
+                }
+            }
+
+            var delFids = JsonHelper.Dict(d, "deletedMediaFids");
+            cfg.DeletedMediaClearedAt = JsonHelper.Long(d, "deletedMediaClearedAt", 0);
+            if (delFids != null)
+            {
+                foreach (var kv in delFids)
+                {
+                    if (!string.IsNullOrEmpty(kv.Key))
+                        cfg.DeletedMediaFids[kv.Key] = kv.Value == null ? 0 : JsonHelper.Long(delFids, kv.Key);
                 }
             }
 
@@ -503,6 +550,10 @@ namespace QuarkBoxNative
                 { "scanRoots", roots },
                 { "autoMatch", Config.AutoMatch },
                 { "preferOriginalStream", Config.PreferOriginalStream },
+                { "skipIntroPrompt", Config.SkipIntroPrompt },
+                { "autoSkipIntroOutro", Config.AutoSkipIntroOutro },
+                { "defaultIntroSeconds", Math.Max(0, Math.Min(300, Config.DefaultIntroSeconds)) },
+                { "defaultOutroSeconds", Math.Max(0, Math.Min(300, Config.DefaultOutroSeconds)) },
                 { "lastScanAt", Config.LastScanAt },
                 { "tmdbApiKey", Config.TmdbApiKey ?? "" },
                 { "tmdbApiBase", string.IsNullOrEmpty(Config.TmdbApiBase) ? "https://api.tmdb.org/3" : Config.TmdbApiBase },
@@ -608,6 +659,43 @@ namespace QuarkBoxNative
                 }
             }
             payload["deletedCustomFolders"] = deletedOut;
+
+            var delItemsOut = new Dictionary<string, object>();
+            if (Config.DeletedMediaItems != null)
+            {
+                foreach (var kv in Config.DeletedMediaItems)
+                {
+                    if (!string.IsNullOrEmpty(kv.Key)) delItemsOut[kv.Key] = kv.Value;
+                }
+            }
+            payload["deletedMediaItems"] = delItemsOut;
+
+            var delFidsOut = new Dictionary<string, object>();
+            if (Config.DeletedMediaFids != null)
+            {
+                foreach (var kv in Config.DeletedMediaFids)
+                {
+                    if (!string.IsNullOrEmpty(kv.Key)) delFidsOut[kv.Key] = kv.Value;
+                }
+            }
+            payload["deletedMediaFids"] = delFidsOut;
+            payload["deletedMediaClearedAt"] = Config.DeletedMediaClearedAt;
+
+            var skipRulesOut = new Dictionary<string, object>();
+            if (Config.MediaSkipRules != null)
+            {
+                foreach (var kv in Config.MediaSkipRules)
+                {
+                    if (string.IsNullOrEmpty(kv.Key) || kv.Value == null) continue;
+                    skipRulesOut[kv.Key] = new Dictionary<string, object>
+                    {
+                        { "introSec", kv.Value.IntroSec },
+                        { "outroSec", kv.Value.OutroSec },
+                        { "updatedAt", kv.Value.UpdatedAt }
+                    };
+                }
+            }
+            payload["mediaSkipRules"] = skipRulesOut;
 
             WriteJsonAtomic(Path.Combine(DataDir, "config.json"), payload);
         }
@@ -847,47 +935,212 @@ namespace QuarkBoxNative
         public bool RemoveMediaItem(string itemId)
         {
             if (string.IsNullOrEmpty(itemId)) return false;
+            return RemoveMediaItems(new[] { itemId }) > 0;
+        }
+
+        public int RemoveMediaItems(IEnumerable<string> itemIds)
+        {
+            if (itemIds == null) return 0;
+            var idSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var raw in itemIds)
+            {
+                if (!string.IsNullOrEmpty(raw)) idSet.Add(raw);
+            }
+            if (idSet.Count == 0) return 0;
+
             int removed = 0;
-            bool foldersChanged = false;
+            var candidateCustomCovers = new List<string>();
+            long now = JsonHelper.NowMs();
             lock (LibraryLock)
             {
-                for (int i = Library.Count - 1; i >= 0; i--)
+                lock (ConfigLock)
                 {
-                    if (Library[i].Id == itemId)
+                    if (Config != null)
                     {
+                        if (Config.DeletedMediaItems == null)
+                            Config.DeletedMediaItems = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+                        if (Config.DeletedMediaFids == null)
+                            Config.DeletedMediaFids = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+                    }
+
+                    for (int i = Library.Count - 1; i >= 0; i--)
+                    {
+                        var it = Library[i];
+                        if (it == null || !idSet.Contains(it.Id)) continue;
+
+                        if (Config != null)
+                        {
+                            Config.DeletedMediaItems[it.Id] = now;
+                            if (!string.IsNullOrWhiteSpace(it.Key))
+                                Config.DeletedMediaItems["key:" + it.Key.Trim().ToLowerInvariant()] = now;
+                            if (it.Files != null)
+                            {
+                                foreach (var f in it.Files)
+                                {
+                                    if (f == null || string.IsNullOrEmpty(f.Fid)) continue;
+                                    string prov = string.IsNullOrEmpty(f.Provider)
+                                        ? (string.IsNullOrEmpty(it.Provider) ? "quark" : it.Provider)
+                                        : f.Provider;
+                                    Config.DeletedMediaFids[prov.Trim().ToLowerInvariant() + ":" + f.Fid] = now;
+                                }
+                            }
+                        }
+
+                        string localCov = ResolveCoverLocalPath(it);
+                        if (!string.IsNullOrEmpty(localCov))
+                        {
+                            string fn = Path.GetFileName(localCov);
+                            if (fn.StartsWith("custom_", StringComparison.OrdinalIgnoreCase))
+                                candidateCustomCovers.Add(localCov);
+                        }
+
+                        Progress.Remove(it.Id);
                         Library.RemoveAt(i);
                         removed++;
                     }
-                }
-                if (removed > 0)
-                {
-                    Progress.Remove(itemId);
-                    if (Config != null && Config.CustomFolders != null)
+
+                    if (removed > 0 && Config != null && Config.CustomFolders != null)
                     {
-                        long now = JsonHelper.NowMs();
                         foreach (var f in Config.CustomFolders)
                         {
                             if (f == null || f.ItemIds == null) continue;
                             int pruned = f.ItemIds.RemoveAll(delegate(string x)
                             {
-                                return string.Equals(x, itemId, StringComparison.OrdinalIgnoreCase);
+                                return !string.IsNullOrEmpty(x) && idSet.Contains(x);
                             });
-                            if (pruned > 0)
-                            {
-                                f.UpdatedAt = now;
-                                foldersChanged = true;
-                            }
+                            if (pruned > 0) f.UpdatedAt = now;
                         }
                     }
                 }
             }
+
             if (removed > 0)
             {
+                if (candidateCustomCovers.Count > 0)
+                {
+                    var liveCovers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    lock (LibraryLock)
+                    {
+                        foreach (var remain in Library)
+                        {
+                            string p = ResolveCoverLocalPath(remain);
+                            if (!string.IsNullOrEmpty(p)) liveCovers.Add(p);
+                        }
+                    }
+                    foreach (var orphan in candidateCustomCovers)
+                    {
+                        if (!liveCovers.Contains(orphan))
+                        {
+                            try { if (File.Exists(orphan)) File.Delete(orphan); } catch { }
+                        }
+                    }
+                }
                 SaveLibrary();
                 SaveProgressSnapshot();
-                if (foldersChanged) SaveConfig();
+                SaveConfig();
             }
-            return removed > 0;
+            return removed;
+        }
+
+        public void ClearRemovedMediaHistory()
+        {
+            lock (ConfigLock)
+            {
+                if (Config == null) return;
+                if (Config.DeletedMediaItems != null) Config.DeletedMediaItems.Clear();
+                if (Config.DeletedMediaFids != null) Config.DeletedMediaFids.Clear();
+                Config.DeletedMediaClearedAt = JsonHelper.NowMs();
+            }
+            SaveConfig();
+        }
+
+        public MediaSkipRule GetMediaSkipRule(string itemId)
+        {
+            if (string.IsNullOrEmpty(itemId)) return null;
+            lock (ConfigLock)
+            {
+                if (Config == null || Config.MediaSkipRules == null) return null;
+                MediaSkipRule rule;
+                if (Config.MediaSkipRules.TryGetValue(itemId, out rule) && rule != null)
+                {
+                    return new MediaSkipRule
+                    {
+                        IntroSec = rule.IntroSec,
+                        OutroSec = rule.OutroSec,
+                        UpdatedAt = rule.UpdatedAt
+                    };
+                }
+                return null;
+            }
+        }
+
+        public void SetMediaSkipRule(string itemId, int introSec, int outroSec)
+        {
+            if (string.IsNullOrEmpty(itemId)) return;
+            if (introSec > 600) introSec = 600;
+            if (introSec < -1) introSec = -1;
+            if (outroSec > 600) outroSec = 600;
+            if (outroSec < -1) outroSec = -1;
+            lock (ConfigLock)
+            {
+                if (Config == null) return;
+                if (Config.MediaSkipRules == null)
+                    Config.MediaSkipRules = new Dictionary<string, MediaSkipRule>(StringComparer.OrdinalIgnoreCase);
+                if (introSec < 0 && outroSec < 0)
+                {
+                    Config.MediaSkipRules.Remove(itemId);
+                }
+                else
+                {
+                    Config.MediaSkipRules[itemId] = new MediaSkipRule
+                    {
+                        IntroSec = introSec,
+                        OutroSec = outroSec,
+                        UpdatedAt = JsonHelper.NowMs()
+                    };
+                }
+            }
+            SaveConfig();
+        }
+
+        public void ClearMediaSkipRule(string itemId)
+        {
+            if (string.IsNullOrEmpty(itemId)) return;
+            lock (ConfigLock)
+            {
+                if (Config == null || Config.MediaSkipRules == null) return;
+                Config.MediaSkipRules.Remove(itemId);
+            }
+            SaveConfig();
+        }
+
+        public void ClearAllMediaSkipRules()
+        {
+            lock (ConfigLock)
+            {
+                if (Config == null || Config.MediaSkipRules == null) return;
+                Config.MediaSkipRules.Clear();
+            }
+            SaveConfig();
+        }
+
+        public void ClearLibrary()
+        {
+            lock (LibraryLock)
+            {
+                Library.Clear();
+                lock (ConfigLock)
+                {
+                    if (Config != null)
+                    {
+                        if (Config.DeletedMediaItems != null) Config.DeletedMediaItems.Clear();
+                        if (Config.DeletedMediaFids != null) Config.DeletedMediaFids.Clear();
+                        Config.DeletedMediaClearedAt = JsonHelper.NowMs();
+                    }
+                }
+            }
+            SaveLibrary();
+            SaveConfig();
         }
 
         public void SaveProgressSnapshot()

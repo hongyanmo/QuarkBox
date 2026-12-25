@@ -22,7 +22,9 @@ $suites = @(
     'test_update_service.ps1',
     'test_folder_scrape.ps1',
     'test_community_residuals.ps1',
-    'test_v221_issues.ps1'
+    'test_v221_issues.ps1',
+    'test_v222_fixes.ps1',
+    'test_skip_intro_outro.ps1'
 )
 
 $totalSuites = 0

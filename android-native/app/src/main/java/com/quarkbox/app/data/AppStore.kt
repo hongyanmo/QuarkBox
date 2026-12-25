@@ -94,28 +94,114 @@ class AppStore(context: Context) {
 
     fun removeMediaItem(itemId: String) {
         if (itemId.isBlank()) return
+        removeMediaItems(listOf(itemId))
+    }
+
+    fun removeMediaItems(itemIds: Collection<String>): Int {
+        val idSet = itemIds.filter { it.isNotBlank() }.toSet()
+        if (idSet.isEmpty()) return 0
+        val orphanCustomCovers = ArrayList<File>()
+        var removedCount = 0
         synchronized(lock) {
-            val next = _library.value.filterNot { it.id == itemId }
+            val now = System.currentTimeMillis()
+            val toRemove = _library.value.filter { it.id in idSet }
+            if (toRemove.isEmpty()) return 0
+            removedCount = toRemove.size
+            val nextDelItems = LinkedHashMap(_config.value.deletedMediaItems)
+            val nextDelFids = LinkedHashMap(_config.value.deletedMediaFids)
+            for (it in toRemove) {
+                nextDelItems[it.id] = now
+                if (it.key.isNotBlank()) nextDelItems["key:${it.key.trim().lowercase()}"] = now
+                for (f in it.files) {
+                    if (f.fid.isBlank()) continue
+                    val prov = f.provider.ifBlank { it.provider.ifBlank { "quark" } }.trim().lowercase()
+                    nextDelFids["$prov:${f.fid}"] = now
+                }
+                val lp = it.coverLocal.ifBlank { it.meta?.coverLocal.orEmpty() }
+                if (lp.isNotBlank()) {
+                    val cf = File(lp)
+                    if (cf.name.startsWith("custom_", ignoreCase = true)) orphanCustomCovers.add(cf)
+                }
+            }
+
+            val next = _library.value.filterNot { it.id in idSet }
             _library.value = next
             saveLibrary(next)
-            if (_progress.value.containsKey(itemId)) {
-                val pNext = _progress.value.toMutableMap()
-                pNext.remove(itemId)
+
+            val liveCovers = next.flatMap { listOfNotNull(it.coverLocal.takeIf { s -> s.isNotBlank() }, it.meta?.coverLocal?.takeIf { s -> s.isNotBlank() }) }.toSet()
+            for (cf in orphanCustomCovers) {
+                if (cf.absolutePath !in liveCovers) runCatching { if (cf.exists()) cf.delete() }
+            }
+
+            val pNext = _progress.value.toMutableMap()
+            var progChanged = false
+            for (id in idSet) {
+                if (pNext.remove(id) != null) progChanged = true
+            }
+            if (progChanged) {
                 _progress.value = pNext
                 writeProgress(pNext)
             }
-            // Prune customFolders inside the SAME lock to eliminate TOCTOU with concurrent updates.
-            val now = System.currentTimeMillis()
+
             val cfg = _config.value
-            if (cfg.customFolders.any { it.itemIds.contains(itemId) }) {
-                val nextCfg = cfg.copy(customFolders = cfg.customFolders.map { folder ->
-                    if (!folder.itemIds.contains(itemId)) folder
-                    else folder.copy(itemIds = folder.itemIds.filterNot { it == itemId }, updatedAt = now)
-                })
-                _config.value = nextCfg
-                writeConfigUnlocked(nextCfg)
+            val nextFolders = cfg.customFolders.map { folder ->
+                val remaining = folder.itemIds.filterNot { it in idSet }
+                if (remaining.size == folder.itemIds.size) folder
+                else folder.copy(itemIds = remaining, updatedAt = now)
+            }
+            val nextCfg = cfg.copy(
+                customFolders = nextFolders,
+                deletedMediaItems = nextDelItems,
+                deletedMediaFids = nextDelFids
+            )
+            _config.value = nextCfg
+            writeConfigUnlocked(nextCfg)
+        }
+        return removedCount
+    }
+
+    fun clearRemovedMediaHistory() {
+        updateConfig { it.copy(deletedMediaItems = emptyMap(), deletedMediaFids = emptyMap()) }
+    }
+
+    fun getMediaSkipRule(itemId: String): MediaSkipRule? {
+        if (itemId.isBlank()) return null
+        return _config.value.mediaSkipRules[itemId]
+    }
+
+    fun setMediaSkipRule(itemId: String, introSec: Int, outroSec: Int) {
+        if (itemId.isBlank()) return
+        val intro = introSec.coerceIn(-1, 600)
+        val outro = outroSec.coerceIn(-1, 600)
+        updateConfig { cfg ->
+            val next = LinkedHashMap(cfg.mediaSkipRules)
+            if (intro < 0 && outro < 0) {
+                next.remove(itemId)
+            } else {
+                next[itemId] = MediaSkipRule(
+                    introSec = intro,
+                    outroSec = outro,
+                    updatedAt = System.currentTimeMillis()
+                )
+            }
+            cfg.copy(mediaSkipRules = next)
+        }
+    }
+
+    fun clearMediaSkipRule(itemId: String) {
+        if (itemId.isBlank()) return
+        updateConfig { cfg ->
+            if (!cfg.mediaSkipRules.containsKey(itemId)) cfg
+            else {
+                val next = LinkedHashMap(cfg.mediaSkipRules)
+                next.remove(itemId)
+                cfg.copy(mediaSkipRules = next)
             }
         }
+    }
+
+    fun clearAllMediaSkipRules() {
+        updateConfig { it.copy(mediaSkipRules = emptyMap()) }
     }
 
     /** Must be called while holding [lock]. */
@@ -259,6 +345,9 @@ class AppStore(context: Context) {
         synchronized(lock) {
             _library.value = emptyList()
             saveLibrary(emptyList())
+            val nextCfg = _config.value.copy(deletedMediaItems = emptyMap(), deletedMediaFids = emptyMap())
+            _config.value = nextCfg
+            writeConfigUnlocked(nextCfg)
         }
     }
 
@@ -344,8 +433,24 @@ class AppStore(context: Context) {
             lastCloudSyncAt = o.optLong("lastCloudSyncAt", 0L),
             duplicatePlatformChoices = readStringMap(o.optJSONObject("duplicatePlatformChoices")),
             customFolders = readCustomFolders(o.optJSONArray("customFolders")),
-            deletedCustomFolders = readLongMap(o.optJSONObject("deletedCustomFolders"))
+            deletedCustomFolders = readLongMap(o.optJSONObject("deletedCustomFolders")),
+            deletedMediaItems = readLongMap(o.optJSONObject("deletedMediaItems")),
+            deletedMediaFids = readLongMap(o.optJSONObject("deletedMediaFids")),
+            mediaSkipRules = readMediaSkipRules(o.optJSONObject("mediaSkipRules"))
         )
+    }
+
+    private fun readMediaSkipRules(o: JSONObject?): Map<String, MediaSkipRule> {
+        if (o == null) return emptyMap()
+        val out = LinkedHashMap<String, MediaSkipRule>()
+        val keys = o.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            if (k.isBlank()) continue
+            val r = MediaSkipRule.fromJson(o.optJSONObject(k))
+            if (r != null) out[k] = r
+        }
+        return out
     }
 
     private fun readLongMap(o: JSONObject?): Map<String, Long> {
@@ -409,6 +514,15 @@ class AppStore(context: Context) {
             put("customFolders", JSONArray().apply { cfg.customFolders.forEach { put(it.toJson()) } })
             put("deletedCustomFolders", JSONObject().apply {
                 cfg.deletedCustomFolders.forEach { (k, v) -> put(k, v) }
+            })
+            put("deletedMediaItems", JSONObject().apply {
+                cfg.deletedMediaItems.forEach { (k, v) -> put(k, v) }
+            })
+            put("deletedMediaFids", JSONObject().apply {
+                cfg.deletedMediaFids.forEach { (k, v) -> put(k, v) }
+            })
+            put("mediaSkipRules", JSONObject().apply {
+                cfg.mediaSkipRules.forEach { (k, v) -> put(k, v.toJson()) }
             })
         }
         writeAtomic(configFile, o.toString())

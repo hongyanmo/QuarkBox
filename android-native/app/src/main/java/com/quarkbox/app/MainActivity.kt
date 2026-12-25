@@ -48,6 +48,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -793,7 +795,17 @@ private fun QuarkBoxRootApp(remoteDetected: Boolean = false) {
                                         },
                                         onDeleteItem = { id ->
                                             store.removeMediaItem(id)
-                                            scope.launch { snackbarHostState.showSnackbar("已从本地片库移除") }
+                                            if (quarkLoggedIn && store.config.autoCloudSync) {
+                                                scope.launch { LibrarySyncService.pushToQuarkCloud(store, quark, forceIfEmpty = true) }
+                                            }
+                                            scope.launch { snackbarHostState.showSnackbar("已从本地片库移除并同步过滤记录") }
+                                        },
+                                        onDeleteItems = { ids ->
+                                            val n = store.removeMediaItems(ids)
+                                            if (n > 0 && quarkLoggedIn && store.config.autoCloudSync) {
+                                                scope.launch { LibrarySyncService.pushToQuarkCloud(store, quark, forceIfEmpty = true) }
+                                            }
+                                            scope.launch { snackbarHostState.showSnackbar("已批量移除 $n 部影片并同步过滤记录") }
                                         }
                                     )
 
@@ -1096,10 +1108,13 @@ private fun QuarkBoxRootApp(remoteDetected: Boolean = false) {
                                     },
                                     onDeleteItem = { id ->
                                         store.removeMediaItem(id)
+                                        if (quarkLoggedIn && store.config.autoCloudSync) {
+                                            scope.launch { LibrarySyncService.pushToQuarkCloud(store, quark, forceIfEmpty = true) }
+                                        }
                                         openRematchOnDetail = false
                                         selectedDetailId = null
                                         homeFocusRestoreToken++
-                                        scope.launch { snackbarHostState.showSnackbar("已从本地片库移除") }
+                                        scope.launch { snackbarHostState.showSnackbar("已从本地片库移除并同步过滤记录") }
                                     }
                                 )
                             }
@@ -1261,7 +1276,7 @@ private fun TabletNavigationChrome(
                 .width(204.dp)
                 .fillMaxHeight()
                 .background(ObsidianColors.Surface)
-                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 14.dp, vertical = 18.dp)
                 .onFocusChanged { onSidebarFocusChanged(it.hasFocus) }
                 .focusProperties {
@@ -1434,7 +1449,7 @@ private fun TabletNavigationChrome(
         NavigationRail(
             containerColor = ObsidianColors.Surface,
             modifier = Modifier
-                .navigationBarsPadding()
+                .width(80.dp)
                 .onFocusChanged { onSidebarFocusChanged(it.hasFocus) }
                 .focusProperties {
                     enter = { tabFocusRequesters[currentTab] ?: FocusRequester.Default }
@@ -1453,6 +1468,13 @@ private fun TabletNavigationChrome(
                 }
             }
         ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .weight(1f, fill = true)
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 10.dp)
+            ) {
             Spacer(Modifier.height(6.dp))
             AppTab.entries.forEach { tab ->
                 val selected = currentTab == tab
@@ -1503,7 +1525,7 @@ private fun TabletNavigationChrome(
                 border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.75f)),
                 modifier = Modifier
                     .padding(horizontal = 6.dp)
-                    .fillMaxWidth()
+                    .width(68.dp)
                     .tvFocusHighlight(RoundedCornerShape(12.dp), focusedScale = 1.03f)
             ) {
                 Column(
@@ -1524,6 +1546,7 @@ private fun TabletNavigationChrome(
                         maxLines = 1
                     )
                 }
+            }
             }
         }
     }

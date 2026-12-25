@@ -49,6 +49,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -58,6 +60,7 @@ import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -71,6 +74,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -126,6 +130,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -180,6 +185,8 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem as Media3Item
+import androidx.media3.common.Metadata
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -193,6 +200,8 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.extractor.metadata.id3.ChapterFrame
+import androidx.media3.extractor.metadata.id3.TextInformationFrame
 import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
@@ -212,16 +221,20 @@ import com.quarkbox.app.data.LocalStreamProxy
 import com.quarkbox.app.data.MediaFile
 import com.quarkbox.app.data.MediaItem
 import com.quarkbox.app.data.MediaParser
+import com.quarkbox.app.data.MediaSkipRule
 import com.quarkbox.app.data.Netdisk115Client
 import com.quarkbox.app.data.OnlineSubtitleCandidate
 import com.quarkbox.app.data.OnlineSubtitleService
 import com.quarkbox.app.data.RawVideoFrame
+import com.quarkbox.app.data.ResolvedSkipPlan
 import com.quarkbox.app.data.PlayStreamInfo
 import com.quarkbox.app.data.QuarkClient
+import com.quarkbox.app.data.SkipIntroHelper
 import com.quarkbox.app.data.SubtitleCue
 import com.quarkbox.app.data.SubtitleDecoder
 import com.quarkbox.app.data.SubtitleSpan
 import com.quarkbox.app.data.SubtitleTrack
+import com.quarkbox.app.data.VideoChapter
 import com.quarkbox.app.data.VideoVariant
 import com.quarkbox.app.data.WatchProgress
 import com.quarkbox.app.data.formatDurationMs
@@ -698,6 +711,21 @@ private fun CinemaPlayerRoot(
     // Resume prompt & Next episode countdown
     var resumeBannerText by remember { mutableStateOf("") }
     var nextEpCountdown by remember { mutableIntStateOf(-1) }
+    var skipIntroPrompt by remember { mutableStateOf(store.prefs.skipIntroPrompt) }
+    var autoSkipIntroOutro by remember { mutableStateOf(store.prefs.autoSkipIntroOutro) }
+    var defaultIntroSec by remember { mutableIntStateOf(store.prefs.defaultIntroSeconds) }
+    var defaultOutroSec by remember { mutableIntStateOf(store.prefs.defaultOutroSeconds) }
+    var customSkipRule by remember { mutableStateOf(mediaItem?.let { store.getMediaSkipRule(it.id) }) }
+    val detectedChapters = remember { mutableStateListOf<VideoChapter>() }
+    var introHandled by remember { mutableStateOf(false) }
+    var outroHandled by remember { mutableStateOf(false) }
+    var startedPastIntro by remember { mutableStateOf(false) }
+    var skipPromptMode by remember { mutableStateOf("") } // "" | "intro" | "undo" | "outro"
+    var skipPromptShownAtMs by remember { mutableLongStateOf(0L) }
+    var skipUndoExpiresAtMs by remember { mutableLongStateOf(0L) }
+    var outroSkipCountdown by remember { mutableIntStateOf(-1) }
+    var outroSkipTickMs by remember { mutableLongStateOf(0L) }
+    var activeSkipPlan by remember { mutableStateOf<ResolvedSkipPlan?>(null) }
     var retryToken by remember { mutableIntStateOf(0) }
     var loadGeneration by remember { mutableIntStateOf(0) }
     var subtitleRevision by remember { mutableIntStateOf(0) }
@@ -827,7 +855,8 @@ private fun CinemaPlayerRoot(
             "115" -> net115.getPlayStream(latestCurrentPickCode.ifBlank { latestCurrentFid }, prefer, forceRefresh)
             "baidu" -> baidu.getPlayStream(
                 latestCurrentFid,
-                latestCurrentFile?.path.orEmpty().ifBlank { latestCurrentPickCode },
+                latestCurrentFile?.pickCode?.takeIf { it.startsWith("/") }
+                    ?: latestCurrentFile?.path.orEmpty().ifBlank { latestCurrentPickCode },
                 prefer,
                 forceRefresh
             )
@@ -844,12 +873,13 @@ private fun CinemaPlayerRoot(
 
     lateinit var selectOnlineSubtitleFn: (OnlineSubtitleCandidate, Boolean) -> Unit
     lateinit var ensureOnlineSubtitleFallbackFn: (Boolean, Boolean) -> Unit
+    val ensureOnlineSubtitleFallbackRef = remember { AtomicReference<(Boolean, Boolean) -> Unit>({ _, _ -> }) }
 
     fun selectOnlineSubtitle(sub: OnlineSubtitleCandidate, silent: Boolean = false) =
         selectOnlineSubtitleFn(sub, silent)
 
     fun ensureOnlineSubtitleFallback(autoAttach: Boolean, forceRefresh: Boolean = false) =
-        ensureOnlineSubtitleFallbackFn(autoAttach, forceRefresh)
+        ensureOnlineSubtitleFallbackRef.get().invoke(autoAttach, forceRefresh)
 
     // Build ExoPlayer with FFmpeg Audio FIRST for raw AC3/EAC3/DTS/TrueHD/FLAC (video stays hardware MediaCodec!)
     val exoPlayer = remember {
@@ -859,9 +889,27 @@ private fun CinemaPlayerRoot(
             .writeTimeout(20, TimeUnit.SECONDS)
             .followRedirects(true)
             .addInterceptor { chain ->
-                val b = chain.request().newBuilder()
-                for ((k, v) in activeStreamHeaders.get()) {
-                    if (v.isNotBlank()) b.header(k, v)
+                val req = chain.request()
+                val reqHost = req.url.host.lowercase()
+                val headers = activeStreamHeaders.get()
+                val originHint = headers["Origin"].orEmpty().lowercase()
+                val isLocal = reqHost == "127.0.0.1" || reqHost == "localhost"
+                val allowAuthHeaders = isLocal || when {
+                    originHint.contains("baidu.com") ->
+                        reqHost == "baidu.com" || reqHost.endsWith(".baidu.com") || reqHost == "baidupcs.com" || reqHost.endsWith(".baidupcs.com")
+                    originHint.contains("115.com") ->
+                        reqHost == "115.com" || reqHost.endsWith(".115.com") || reqHost == "115cdn.net" || reqHost.endsWith(".115cdn.net")
+                    originHint.contains("quark.cn") ->
+                        reqHost == "quark.cn" || reqHost.endsWith(".quark.cn")
+                    else -> false
+                }
+                val b = req.newBuilder()
+                for ((k, v) in headers) {
+                    if (v.isBlank()) continue
+                    if (!allowAuthHeaders && (k.equals("Cookie", ignoreCase = true) || k.equals("Origin", ignoreCase = true))) {
+                        continue
+                    }
+                    b.header(k, v)
                 }
                 chain.proceed(b.build())
             }
@@ -945,7 +993,14 @@ private fun CinemaPlayerRoot(
     fun setPlayableVariant(variant: VideoVariant) {
         applyHeadersForVariant(variant, latestCurrentProvider)
         val uri = resolvePlayableUrl(variant, latestCurrentProvider, latestCurrentFile)
-        exoPlayer.setMediaItem(Media3Item.Builder().setUri(uri).setMediaId(latestCurrentFid).build())
+        val builder = Media3Item.Builder().setUri(uri).setMediaId(latestCurrentFid)
+        if (variant.format.equals("m3u8", ignoreCase = true) ||
+            uri.contains(".m3u8", ignoreCase = true) ||
+            uri.contains("/api/streaming", ignoreCase = true)
+        ) {
+            builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        }
+        exoPlayer.setMediaItem(builder.build())
     }
 
     fun persistProgressNow() {
@@ -984,6 +1039,8 @@ private fun CinemaPlayerRoot(
                     durationMs = exoPlayer.duration.coerceAtLeast(0L)
                 }
                 if (state == Player.STATE_ENDED) {
+                    skipPromptMode = ""
+                    outroSkipCountdown = -1
                     persistProgressNow()
                     if (mediaItem?.isTv == true && store.prefs.autoPlayNext && currentFileIndex + 1 < files.size) {
                         nextEpCountdown = 5
@@ -1113,6 +1170,40 @@ private fun CinemaPlayerRoot(
                     }
                     exoPlayer.playbackState == Player.STATE_READY && durationMs > 0L && activeSubId == "auto" && subs.isEmpty() && externalCues.isEmpty() && !onlineSubSearched && !onlineSubSearching -> {
                         ensureOnlineSubtitleFallback(autoAttach = true)
+                    }
+                }
+            }
+
+            override fun onMetadata(metadata: Metadata) {
+                if (exoPlayer.currentMediaItem?.mediaId != latestCurrentFid) return
+                runCatching {
+                    var added = false
+                    for (i in 0 until metadata.length()) {
+                        val entry = metadata.get(i)
+                        if (entry is ChapterFrame) {
+                            val start = (entry.startTimeMs.toLong() and 0xFFFFFFFFL) / 1000.0
+                            val end = (entry.endTimeMs.toLong() and 0xFFFFFFFFL) / 1000.0
+                            if (end > start && start >= 0.0) {
+                                var title = ""
+                                for (j in 0 until entry.subFrameCount) {
+                                    val sub = entry.getSubFrame(j)
+                                    if (sub is TextInformationFrame) {
+                                        title = sub.values.firstOrNull().orEmpty().trim()
+                                        if (title.isNotBlank()) break
+                                    }
+                                }
+                                val exists = detectedChapters.any { abs(it.startSec - start) < 0.5 && abs(it.endSec - end) < 0.5 }
+                                if (!exists) {
+                                    detectedChapters.add(VideoChapter(title = title, startSec = start, endSec = end))
+                                    added = true
+                                }
+                            }
+                        }
+                    }
+                    if (added && detectedChapters.size > 1) {
+                        val sorted = detectedChapters.sortedBy { it.startSec }
+                        detectedChapters.clear()
+                        detectedChapters.addAll(sorted)
                     }
                 }
             }
@@ -1287,6 +1378,26 @@ private fun CinemaPlayerRoot(
         }
         val knownSize = if (v.size > 0L) v.size else (currentFile?.size ?: 0L)
         val ext = currentFile?.ext?.ifBlank { "mkv" } ?: "mkv"
+        val fidSnap = latestCurrentFid
+        val pcSnap = latestCurrentPickCode
+        val fileSnap = latestCurrentFile
+        val extRefreshCb: (suspend () -> Pair<String, String>?)? = if (isDirect && (fidSnap.isNotBlank() || pcSnap.isNotBlank())) {
+            {
+                when (kind) {
+                    "115" -> net115.getDownloadUrlWithCookie(pcSnap.ifBlank { fidSnap }, force = true).let { (url, ck) ->
+                        url to ck.ifBlank { net115.cookie }
+                    }
+                    "baidu" -> {
+                        val info = baidu.getPlayStream(fidSnap, fileSnap?.path.orEmpty().ifBlank { pcSnap }, "original", forceRefresh = true)
+                        val direct = info.all.firstOrNull {
+                            it.resolution.equals("original", true) || it.resolution.equals("raw", true) || it.format.equals("direct", true)
+                        }
+                        direct?.let { it.url to it.cookie.ifBlank { baidu.cookie } }
+                    }
+                    else -> quark.getDownloadUrl(fidSnap, force = true) to quark.cookie
+                }
+            }
+        } else null
         scope.launch {
             // Refresh the stream URL first so stale (>5 min) links don't 403 inside the external player.
             var launchUrl = v.url
@@ -1312,7 +1423,8 @@ private fun CinemaPlayerRoot(
                 knownSize = knownSize,
                 ext = ext,
                 isDirectRaw = isDirect,
-                preferredPackage = preferredPkg
+                preferredPackage = preferredPkg,
+                refreshAuth = extRefreshCb
             ).onFailure {
                 subStatusToast = "未找到外部播放器（推荐安装芝杜 / Kodi / Nova / MX / VLC）"
             }
@@ -1375,10 +1487,38 @@ private fun CinemaPlayerRoot(
                     true
                 }
                 KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_BUTTON_A -> {
+                    val hasErr = errorMsg.isNotBlank() && !isInPip && activeDrawer == DrawerType.NONE
                     if (isLocked) {
                         isLocked = false
                         controlsVisible = true
                         hudAutoHideTrigger++
+                        true
+                    } else if (hasErr) {
+                        false
+                    } else if (skipPromptMode.isNotBlank() && !controlsVisible && activeDrawer == DrawerType.NONE) {
+                        val plan = activeSkipPlan
+                        when (skipPromptMode) {
+                            "intro" -> if (plan != null) {
+                                introHandled = true
+                                skipPromptMode = ""
+                                exoPlayer.seekTo((plan.introEndSec * 1000.0).toLong())
+                                subStatusToast = "已跳过片头 (${SkipIntroHelper.formatDurationSec(plan.introEndSec)})"
+                            }
+                            "undo" -> if (plan != null) {
+                                introHandled = true
+                                skipPromptMode = ""
+                                exoPlayer.seekTo((plan.introStartSec * 1000.0).toLong())
+                            }
+                            "outro" -> {
+                                outroHandled = true
+                                outroSkipCountdown = -1
+                                skipPromptMode = ""
+                                if (currentFileIndex + 1 < files.size) {
+                                    persistProgressNow()
+                                    currentFileIndex++
+                                }
+                            }
+                        }
                         true
                     } else if (!controlsVisible && activeDrawer == DrawerType.NONE) {
                         controlsVisible = true
@@ -1494,6 +1634,17 @@ private fun CinemaPlayerRoot(
         loadingStream = true
         errorMsg = ""
         nextEpCountdown = -1
+        customSkipRule = mediaItem?.let { store.getMediaSkipRule(it.id) }
+        detectedChapters.clear()
+        introHandled = false
+        outroHandled = false
+        startedPastIntro = false
+        skipPromptMode = ""
+        skipPromptShownAtMs = 0L
+        skipUndoExpiresAtMs = 0L
+        outroSkipCountdown = -1
+        outroSkipTickMs = 0L
+        activeSkipPlan = null
         externalCues = emptyList()
         onlineSubs = emptyList()
         onlineSubSearched = false
@@ -1633,6 +1784,97 @@ private fun CinemaPlayerRoot(
             if (tick % 20 == 0 && exoPlayer.isPlaying) {
                 persistProgressNow()
             }
+
+            // Skip Intro / Outro engine
+            val durSec = durationMs / 1000.0
+            val posSec = positionMs / 1000.0
+            if (durSec > 10.0 && errorMsg.isBlank() && nextEpCountdown < 0) {
+                val isSeriesItem = mediaItem?.isTv == true
+                val plan = SkipIntroHelper.resolvePlan(
+                    durationSec = durSec,
+                    isSeries = isSeriesItem,
+                    customRule = customSkipRule,
+                    chapters = detectedChapters.toList(),
+                    defaultIntroSec = defaultIntroSec,
+                    defaultOutroSec = defaultOutroSec
+                )
+                activeSkipPlan = plan
+                val canTickSkip = exoPlayer.playbackState == Player.STATE_READY &&
+                    exoPlayer.isPlaying && !buffering && !isScrubbing &&
+                    activeDrawer == DrawerType.NONE && !isInPip && !isLocked
+                val nowMs = System.currentTimeMillis()
+                if (!canTickSkip) {
+                    if (skipPromptMode == "intro") skipPromptShownAtMs += 250L
+                    else if (skipPromptMode == "undo") skipUndoExpiresAtMs += 250L
+                    else if (skipPromptMode == "outro" && outroSkipCountdown >= 0) outroSkipTickMs += 250L
+                } else {
+                    if (plan.introEndSec > 0.0 && posSec > plan.introEndSec + 2.0) {
+                        startedPastIntro = true
+                    }
+                    when (skipPromptMode) {
+                        "undo" -> {
+                            if (nowMs >= skipUndoExpiresAtMs) skipPromptMode = ""
+                        }
+                        "intro" -> {
+                            if (posSec >= plan.introEndSec - 1.0 || nowMs - skipPromptShownAtMs >= 15_000L) {
+                                introHandled = true
+                                skipPromptMode = ""
+                            }
+                        }
+                        "outro" -> {
+                            if (posSec < plan.outroStartSec - 2.0) {
+                                outroSkipCountdown = -1
+                                skipPromptMode = ""
+                            } else if (outroSkipCountdown >= 0 && (!autoSkipIntroOutro || !plan.allowAutoSkipOutro)) {
+                                outroSkipCountdown = -1
+                            } else if (outroSkipCountdown >= 0 && nowMs - outroSkipTickMs >= 1000L) {
+                                outroSkipCountdown--
+                                outroSkipTickMs = nowMs
+                                if (outroSkipCountdown <= 0) {
+                                    outroHandled = true
+                                    outroSkipCountdown = -1
+                                    skipPromptMode = ""
+                                    if (currentFileIndex + 1 < files.size) {
+                                        persistProgressNow()
+                                        currentFileIndex++
+                                    }
+                                }
+                            }
+                        }
+                        else -> {
+                            if (SkipIntroHelper.shouldAutoSkipIntro(autoSkipIntroOutro, plan, introHandled, startedPastIntro, posSec, durSec)) {
+                                introHandled = true
+                                exoPlayer.seekTo((plan.introEndSec * 1000.0).toLong())
+                                positionMs = (plan.introEndSec * 1000.0).toLong()
+                                skipPromptMode = "undo"
+                                skipUndoExpiresAtMs = nowMs + 5000L
+                            } else if (SkipIntroHelper.shouldShowIntroPrompt(skipIntroPrompt, autoSkipIntroOutro, plan, introHandled, startedPastIntro, posSec, durSec)) {
+                                skipPromptMode = "intro"
+                                skipPromptShownAtMs = nowMs
+                                outroSkipCountdown = -1
+                                if (effectiveTvMode && activeDrawer == DrawerType.NONE && errorMsg.isBlank()) {
+                                    controlsVisible = false
+                                }
+                            } else if (SkipIntroHelper.shouldTriggerOutro(autoSkipIntroOutro, skipIntroPrompt, currentFileIndex + 1 < files.size, plan, outroHandled, posSec, durSec)) {
+                                skipPromptMode = "outro"
+                                skipPromptShownAtMs = nowMs
+                                if (autoSkipIntroOutro && plan.allowAutoSkipOutro) {
+                                    outroSkipCountdown = 3
+                                    outroSkipTickMs = nowMs
+                                } else {
+                                    outroSkipCountdown = -1
+                                }
+                                if (effectiveTvMode && activeDrawer == DrawerType.NONE && errorMsg.isBlank()) {
+                                    controlsVisible = false
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (skipPromptMode.isNotBlank()) {
+                skipPromptMode = ""
+                outroSkipCountdown = -1
+            }
         }
     }
 
@@ -1705,6 +1947,16 @@ private fun CinemaPlayerRoot(
     BackHandler {
         when {
             activeDrawer != DrawerType.NONE -> activeDrawer = DrawerType.NONE
+            errorMsg.isNotBlank() && !isInPip -> {
+                persistProgressNow()
+                onExit()
+            }
+            skipPromptMode.isNotBlank() && !isLocked -> {
+                if (skipPromptMode == "intro") introHandled = true
+                else if (skipPromptMode == "outro") outroHandled = true
+                outroSkipCountdown = -1
+                skipPromptMode = ""
+            }
             isLocked -> {
                 isLocked = false
                 controlsVisible = true
@@ -1966,7 +2218,8 @@ private fun CinemaPlayerRoot(
 
     ensureOnlineSubtitleFallbackFn = { autoAttach: Boolean, forceRefresh: Boolean ->
         val item = mediaItem
-        val file = currentFile
+        val file = latestCurrentFile
+        val provKind = latestProviderKind
         if (item != null && file != null) {
             val gen = loadGeneration
             val subRev = subtitleRevision
@@ -1990,7 +2243,7 @@ private fun CinemaPlayerRoot(
                 if ((!onlineSubSearched || forceRefresh) && !onlineSubSearching) {
                     onlineSubSearching = true
                     val found = runCatching {
-                        OnlineSubtitleService.search(item, file, if (providerKind == "115") net115 else null, vidDurSec)
+                        OnlineSubtitleService.search(item, file, if (provKind == "115") net115 else null, vidDurSec)
                     }.getOrDefault(emptyList())
                     onlineSubSearching = false
                     if (gen != loadGeneration || subRev != subtitleRevision) return@launch
@@ -2046,6 +2299,7 @@ private fun CinemaPlayerRoot(
             }
         }
     }
+    ensureOnlineSubtitleFallbackRef.set(ensureOnlineSubtitleFallbackFn)
 
     fun selectCloudSubtitle(sub: SubtitleTrack) {
         val expectedGen = loadGeneration
@@ -2372,9 +2626,12 @@ private fun CinemaPlayerRoot(
         }
 
         // 3. Obsidian Cinema Subtitle Overlay (text + PGS/VobSub bitmap embedded subs, fullscreen & PiP!)
+        val skipVisible = !isInPip && !isLocked && skipPromptMode.isNotBlank() && activeDrawer == DrawerType.NONE
         val subtitleBottomPad = when {
             isInPip -> 8.dp
+            controlsVisible && !isLocked && skipVisible -> 182.dp
             controlsVisible && !isLocked -> 112.dp
+            skipVisible -> 96.dp
             else -> 28.dp
         }
         if (activeSubId != "off" && externalCues.isEmpty() && embeddedCaptionBitmaps.isNotEmpty()) {
@@ -2521,9 +2778,10 @@ private fun CinemaPlayerRoot(
             }
         }
 
-        // 6. Resume / Toast Pill
+        // 6. Resume / Toast Pill (shifted up cleanly when Skip Intro/Outro popup is visible)
         if (!isInPip && (resumeBannerText.isNotBlank() || subStatusToast.isNotBlank())) {
             val isResume = resumeBannerText.isNotBlank()
+            val toastBottomPad = (if (controlsVisible && !isLocked) 118 else 28) + (if (skipVisible) 74 else 0)
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = Color(0xDC111319),
@@ -2531,7 +2789,7 @@ private fun CinemaPlayerRoot(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .displayCutoutPadding()
-                    .padding(start = 20.dp, bottom = if (controlsVisible && !isLocked) 112.dp else 24.dp)
+                    .padding(start = 20.dp, end = 20.dp, bottom = toastBottomPad.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -2542,7 +2800,7 @@ private fun CinemaPlayerRoot(
                         color = ObsidianColors.TextPrimary,
                         style = MaterialTheme.typography.labelLarge
                     )
-                    if (isResume) {
+                    if (isResume && !isLocked) {
                         Spacer(Modifier.width(10.dp))
                         Text(
                             text = "从头播放",
@@ -2552,6 +2810,9 @@ private fun CinemaPlayerRoot(
                             modifier = Modifier.clickable {
                                 exoPlayer.seekTo(0L)
                                 positionMs = 0L
+                                startedPastIntro = false
+                                introHandled = false
+                                skipPromptMode = ""
                                 resumeBannerText = ""
                             }
                         )
@@ -2560,8 +2821,229 @@ private fun CinemaPlayerRoot(
             }
         }
 
+        // 6b. Bottom-Left Skip Intro / Outro Popup
+        AnimatedVisibility(
+            visible = skipVisible,
+            enter = fadeIn() + slideInVertically { it / 2 },
+            exit = fadeOut() + slideOutVertically { it / 2 },
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .displayCutoutPadding()
+                .padding(start = 20.dp, end = 20.dp, bottom = if (controlsVisible && !isLocked) 118.dp else 28.dp)
+        ) {
+            val plan = activeSkipPlan
+            val titleText = when (skipPromptMode) {
+                "intro" -> "是否跳过片头？"
+                "undo" -> "已自动跳过片头 (${SkipIntroHelper.formatDurationSec(plan?.introEndSec ?: 0.0)})"
+                "outro" -> if (outroSkipCountdown >= 0) "已到达片尾 · ${outroSkipCountdown} 秒后自动下一集" else "已进入片尾，是否跳过？"
+                else -> ""
+            }
+            val subText = when (skipPromptMode) {
+                "intro" -> {
+                    val prefix = when (plan?.introSource) {
+                        "custom" -> "本片自定义 · "
+                        "chapter" -> "检测到章节 · "
+                        else -> ""
+                    }
+                    val hint = if (effectiveTvMode) " · 按确认键跳过" else ""
+                    "${prefix}跳至 ${SkipIntroHelper.formatDurationSec(plan?.introEndSec ?: 0.0)}$hint"
+                }
+                "undo" -> SkipIntroHelper.sourceLabel(plan?.introSource ?: "none")
+                "outro" -> if (outroSkipCountdown >= 0) "取消后本集不再自动跳转" else if (effectiveTvMode) "按确认键立即下一集" else "立即切换至下一集"
+                else -> ""
+            }
+            val primaryText = when (skipPromptMode) {
+                "intro" -> "跳过片头"
+                "undo" -> "返回片头"
+                "outro" -> if (outroSkipCountdown >= 0) "立即下一集" else "下一集"
+                else -> ""
+            }
+            val onSkipPrimaryClick: () -> Unit = {
+                when (skipPromptMode) {
+                    "intro" -> if (plan != null) {
+                        introHandled = true
+                        skipPromptMode = ""
+                        exoPlayer.seekTo((plan.introEndSec * 1000.0).toLong())
+                        positionMs = (plan.introEndSec * 1000.0).toLong()
+                        subStatusToast = "已跳过片头 (${SkipIntroHelper.formatDurationSec(plan.introEndSec)})"
+                    }
+                    "undo" -> if (plan != null) {
+                        introHandled = true
+                        skipPromptMode = ""
+                        exoPlayer.seekTo((plan.introStartSec * 1000.0).toLong())
+                        positionMs = (plan.introStartSec * 1000.0).toLong()
+                    }
+                    "outro" -> {
+                        outroHandled = true
+                        outroSkipCountdown = -1
+                        skipPromptMode = ""
+                        if (currentFileIndex + 1 < files.size) {
+                            persistProgressNow()
+                            currentFileIndex++
+                        }
+                    }
+                }
+            }
+            BoxWithConstraints {
+                val isCompactSkip = maxWidth < 480.dp
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xEC0E111B),
+                    border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.6f)),
+                    modifier = Modifier.widthIn(max = 520.dp)
+                ) {
+                    if (isCompactSkip) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(titleText, color = ObsidianColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (subText.isNotBlank()) {
+                                        Text(subText, color = ObsidianColors.TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "关闭跳过提示",
+                                    tint = ObsidianColors.TextSecondary,
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .clickable {
+                                            if (skipPromptMode == "intro") introHandled = true
+                                            else if (skipPromptMode == "outro") outroHandled = true
+                                            outroSkipCountdown = -1
+                                            skipPromptMode = ""
+                                        }
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Button(
+                                    onClick = onSkipPrimaryClick,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Amber, contentColor = ObsidianColors.OnAmber),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) {
+                                    Text(primaryText, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                                }
+                                if (skipPromptMode == "intro" && !autoSkipIntroOutro) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            autoSkipIntroOutro = true
+                                            store.updatePrefs { it.copy(autoSkipIntroOutro = true) }
+                                            introHandled = true
+                                            skipPromptMode = ""
+                                            if (plan != null) {
+                                                exoPlayer.seekTo((plan.introEndSec * 1000.0).toLong())
+                                                positionMs = (plan.introEndSec * 1000.0).toLong()
+                                                subStatusToast = "已开启自动跳过片头片尾"
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                        border = BorderStroke(1.dp, ObsidianColors.Border),
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.height(30.dp)
+                                    ) {
+                                        Text("自动跳过", color = ObsidianColors.TextPrimary, fontSize = 11.sp, maxLines = 1, softWrap = false)
+                                    }
+                                } else if (skipPromptMode == "outro" && outroSkipCountdown >= 0) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            outroHandled = true
+                                            outroSkipCountdown = -1
+                                            skipPromptMode = ""
+                                            subStatusToast = "已取消自动跳转下一集"
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                        border = BorderStroke(1.dp, ObsidianColors.Border),
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.height(30.dp)
+                                    ) {
+                                        Text("留在当前", color = ObsidianColors.TextPrimary, fontSize = 11.sp, maxLines = 1, softWrap = false)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f, fill = false)) {
+                                Text(titleText, color = ObsidianColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (subText.isNotBlank()) {
+                                    Text(subText, color = ObsidianColors.TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                            Button(
+                                onClick = onSkipPrimaryClick,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Amber, contentColor = ObsidianColors.OnAmber),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Text(primaryText, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                            }
+                            if (skipPromptMode == "intro" && !autoSkipIntroOutro) {
+                                OutlinedButton(
+                                    onClick = {
+                                        autoSkipIntroOutro = true
+                                        store.updatePrefs { it.copy(autoSkipIntroOutro = true) }
+                                        introHandled = true
+                                        skipPromptMode = ""
+                                        if (plan != null) {
+                                            exoPlayer.seekTo((plan.introEndSec * 1000.0).toLong())
+                                            positionMs = (plan.introEndSec * 1000.0).toLong()
+                                            subStatusToast = "已开启自动跳过片头片尾"
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    border = BorderStroke(1.dp, ObsidianColors.Border),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.height(32.dp)
+                                ) {
+                                    Text("自动跳过", color = ObsidianColors.TextPrimary, fontSize = 11.sp, maxLines = 1, softWrap = false)
+                                }
+                            } else if (skipPromptMode == "outro" && outroSkipCountdown >= 0) {
+                                OutlinedButton(
+                                    onClick = {
+                                        outroHandled = true
+                                        outroSkipCountdown = -1
+                                        skipPromptMode = ""
+                                        subStatusToast = "已取消自动跳转下一集"
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    border = BorderStroke(1.dp, ObsidianColors.Border),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.height(32.dp)
+                                ) {
+                                    Text("留在当前", color = ObsidianColors.TextPrimary, fontSize = 11.sp, maxLines = 1, softWrap = false)
+                                }
+                            }
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "关闭跳过提示",
+                                tint = ObsidianColors.TextSecondary,
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .clickable {
+                                        if (skipPromptMode == "intro") introHandled = true
+                                        else if (skipPromptMode == "outro") outroHandled = true
+                                        outroSkipCountdown = -1
+                                        skipPromptMode = ""
+                                    }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // 7. Auto Next-Episode Countdown Banner
-        if (!isInPip && nextEpCountdown >= 0 && currentFileIndex + 1 < files.size) {
+        if (!isInPip && !isLocked && nextEpCountdown >= 0 && currentFileIndex + 1 < files.size) {
             val nextFile = files[currentFileIndex + 1]
             Surface(
                 shape = RoundedCornerShape(14.dp),
@@ -2570,7 +3052,7 @@ private fun CinemaPlayerRoot(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .displayCutoutPadding()
-                    .padding(24.dp)
+                    .padding(start = 24.dp, end = 24.dp, bottom = if (controlsVisible && !isLocked) 118.dp else 24.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -2858,7 +3340,13 @@ private fun CinemaPlayerRoot(
                         val hasOrigOption = streamInfo?.all?.any {
                             it.resolution.equals("original", true) || it.resolution.equals("raw", true)
                         } == true
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .horizontalScroll(rememberScrollState())
+                        ) {
                             if (mediaItem?.isTv == true && files.size > 1) {
                                 PlayerControlPill(
                                     label = "选集",
@@ -3062,12 +3550,15 @@ private fun CinemaPlayerRoot(
                                     Surface(
                                         onClick = {
                                             val next = !stereoDownmix
+                                            val wasPlaying = exoPlayer.playWhenReady
                                             stereoDownmix = next
                                             downmixProcessor.enabled = next
                                             store.updatePrefs { it.copy(stereoDownmix = next, stereoDownmixUserSet = true) }
                                             val posNow = exoPlayer.currentPosition.coerceAtLeast(0L)
+                                            exoPlayer.stop()
                                             exoPlayer.prepare()
                                             if (posNow > 1000L) exoPlayer.seekTo(posNow)
+                                            exoPlayer.playWhenReady = wasPlaying
                                             subStatusToast = if (next) "已开启 2.0 立体声下混" else "已关闭强制立体声下混"
                                         },
                                         interactionSource = stInt,
@@ -3216,12 +3707,15 @@ private fun CinemaPlayerRoot(
                                 stereoDownmix = stereoDownmix,
                                 onStereoDownmixChange = {
                                     val next = !stereoDownmix
+                                    val wasPlaying = exoPlayer.playWhenReady
                                     stereoDownmix = next
                                     downmixProcessor.enabled = next
                                     store.updatePrefs { it.copy(stereoDownmix = next, stereoDownmixUserSet = true) }
                                     val posNow = exoPlayer.currentPosition.coerceAtLeast(0L)
+                                    exoPlayer.stop()
                                     exoPlayer.prepare()
                                     if (posNow > 1000L) exoPlayer.seekTo(posNow)
+                                    exoPlayer.playWhenReady = wasPlaying
                                     subStatusToast = if (next) "已开启 2.0 立体声下混" else "已恢复原始声道输出"
                                 },
                                 audioPassthrough = audioPassthrough,
@@ -3230,6 +3724,55 @@ private fun CinemaPlayerRoot(
                                     audioPassthrough = next
                                     store.updatePrefs { it.copy(audioPassthrough = next) }
                                     subStatusToast = "已保存 HDMI 源码透传设置，下次进入播放生效"
+                                },
+                                autoSkipIntroOutro = autoSkipIntroOutro,
+                                onAutoSkipIntroOutroChange = { checked ->
+                                    autoSkipIntroOutro = checked
+                                    store.updatePrefs { it.copy(autoSkipIntroOutro = checked) }
+                                    subStatusToast = if (checked) "已开启自动跳过片头片尾" else "已关闭自动跳过片头片尾"
+                                },
+                                skipIntroPrompt = skipIntroPrompt,
+                                onSkipIntroPromptChange = { checked ->
+                                    skipIntroPrompt = checked
+                                    store.updatePrefs { it.copy(skipIntroPrompt = checked) }
+                                    subStatusToast = if (checked) "已开启左下角跳过提示" else "已关闭左下角跳过提示"
+                                },
+                                skipPlan = activeSkipPlan,
+                                hasCustomSkipRule = customSkipRule != null,
+                                onAdjustIntroSec = { delta, setCurrent ->
+                                    val item = mediaItem ?: return@PlayerSettingsDrawerContent
+                                    val cur = customSkipRule
+                                    val base = cur?.introSec?.takeIf { it >= 0 } ?: (activeSkipPlan?.introEndSec ?: 0.0).toInt()
+                                    val nextIntro = if (setCurrent) (positionMs / 1000L).toInt().coerceIn(0, 600) else (base + delta).coerceIn(0, 600)
+                                    val nextOutro = cur?.outroSec ?: -1
+                                    store.setMediaSkipRule(item.id, nextIntro, nextOutro)
+                                    customSkipRule = store.getMediaSkipRule(item.id)
+                                    LibrarySyncService.scheduleCloudPush(store, quark)
+                                    subStatusToast = "本片片头已设为 ${SkipIntroHelper.formatDurationSec(nextIntro.toDouble())}"
+                                },
+                                onAdjustOutroSec = { delta, setCurrent ->
+                                    val item = mediaItem ?: return@PlayerSettingsDrawerContent
+                                    val cur = customSkipRule
+                                    val base = cur?.outroSec?.takeIf { it >= 0 } ?: (activeSkipPlan?.outroDurationSec ?: 0.0).toInt()
+                                    val nextOutro = if (setCurrent) {
+                                        if (durationMs <= 0L) {
+                                            subStatusToast = "尚未获取到视频总时长"
+                                            return@PlayerSettingsDrawerContent
+                                        }
+                                        ((durationMs - positionMs).coerceAtLeast(0L) / 1000L).toInt().coerceIn(0, 600)
+                                    } else (base + delta).coerceIn(0, 600)
+                                    val nextIntro = cur?.introSec ?: -1
+                                    store.setMediaSkipRule(item.id, nextIntro, nextOutro)
+                                    customSkipRule = store.getMediaSkipRule(item.id)
+                                    LibrarySyncService.scheduleCloudPush(store, quark)
+                                    subStatusToast = "本片片尾已设为 ${SkipIntroHelper.formatDurationSec(nextOutro.toDouble())}"
+                                },
+                                onResetSkipRule = {
+                                    val item = mediaItem ?: return@PlayerSettingsDrawerContent
+                                    store.clearMediaSkipRule(item.id)
+                                    customSkipRule = null
+                                    LibrarySyncService.scheduleCloudPush(store, quark)
+                                    subStatusToast = "已恢复默认片头片尾规则"
                                 },
                                 drawerOptionFocusRequester = drawerOptionFocusRequester
                             )
@@ -3395,14 +3938,20 @@ private fun BoxScope.DraggableSubtitleOverlayBox(
     onToggleControls: () -> Unit,
     onDraggingChange: (Boolean) -> Unit
 ) {
-    var dragOffset by remember(savedOffset) { mutableStateOf(savedOffset) }
-    var dragActive by remember { mutableStateOf(false) }
+    val latestCues by rememberUpdatedState(cues)
+    val latestOffset by rememberUpdatedState(savedOffset)
     val latestSave by rememberUpdatedState(onSave)
     val latestToggle by rememberUpdatedState(onToggleControls)
     val latestDraggingChange by rememberUpdatedState(onDraggingChange)
+    var dragCues by remember(widthPx, heightPx) { mutableStateOf<List<SubtitleCue>?>(null) }
+    var dragOffset by remember(widthPx, heightPx) { mutableStateOf(Offset.Zero) }
+    val visibleCues = dragCues ?: cues
+    if (visibleCues.isEmpty()) return
+    DisposableEffect(Unit) { onDispose { latestDraggingChange(false) } }
     val cueModifier = Modifier
         .offset {
-            IntOffset((dragOffset.x * widthPx).roundToInt(), (dragOffset.y * heightPx).roundToInt())
+            val eff = if (dragCues != null) dragOffset else savedOffset
+            IntOffset((eff.x * widthPx).roundToInt(), (eff.y * heightPx).roundToInt())
         }
         .pointerInput(Unit) {
             detectTapGestures(onTap = { latestToggle() }, onDoubleTap = {
@@ -3413,17 +3962,17 @@ private fun BoxScope.DraggableSubtitleOverlayBox(
         .pointerInput(widthPx, heightPx) {
             detectDragGestures(
                 onDragStart = {
-                    dragActive = true
+                    dragOffset = latestOffset
+                    dragCues = latestCues
                     latestDraggingChange(true)
                 },
                 onDragEnd = {
                     latestSave(dragOffset.x, dragOffset.y)
-                    dragActive = false
+                    dragCues = null
                     latestDraggingChange(false)
                 },
                 onDragCancel = {
-                    dragOffset = savedOffset
-                    dragActive = false
+                    dragCues = null
                     latestDraggingChange(false)
                 }
             ) { change, delta ->
@@ -3435,11 +3984,11 @@ private fun BoxScope.DraggableSubtitleOverlayBox(
             }
         }
         .then(
-            if (dragActive) Modifier.border(1.dp, ObsidianColors.Amber.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
+            if (dragCues != null) Modifier.border(1.dp, ObsidianColors.Amber.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
             else Modifier
         )
-    StyledSubtitleOverlay(cues, subSizeSp, false, showControls, subtitleBottomPad, cueModifier)
-    if (dragActive) {
+    StyledSubtitleOverlay(visibleCues, subSizeSp, false, showControls, subtitleBottomPad, cueModifier)
+    if (dragCues != null) {
         Text(
             "松手保存字幕位置",
             color = ObsidianColors.AmberBright,
@@ -4268,6 +4817,15 @@ private fun PlayerSettingsDrawerContent(
     onStereoDownmixChange: () -> Unit,
     audioPassthrough: Boolean,
     onAudioPassthroughChange: () -> Unit,
+    autoSkipIntroOutro: Boolean,
+    onAutoSkipIntroOutroChange: (Boolean) -> Unit,
+    skipIntroPrompt: Boolean,
+    onSkipIntroPromptChange: (Boolean) -> Unit,
+    skipPlan: ResolvedSkipPlan?,
+    hasCustomSkipRule: Boolean,
+    onAdjustIntroSec: (delta: Int, setCurrent: Boolean) -> Unit,
+    onAdjustOutroSec: (delta: Int, setCurrent: Boolean) -> Unit,
+    onResetSkipRule: () -> Unit,
     drawerOptionFocusRequester: FocusRequester
 ) {
     LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -4475,6 +5033,87 @@ private fun PlayerSettingsDrawerContent(
                             onCheckedChange = null,
                             colors = SwitchDefaults.colors(checkedThumbColor = ObsidianColors.OnAmber, checkedTrackColor = ObsidianColors.Amber)
                         )
+                    }
+                }
+            }
+        }
+
+        item {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = ObsidianColors.Card,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("跳过片头片尾", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelLarge)
+
+                    val autoSkipInt = remember { MutableInteractionSource() }
+                    val autoSkipFoc by autoSkipInt.collectIsFocusedAsState()
+                    Surface(
+                        onClick = { onAutoSkipIntroOutroChange(!autoSkipIntroOutro) },
+                        interactionSource = autoSkipInt,
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (autoSkipFoc) ObsidianColors.Amber.copy(alpha = 0.22f) else ObsidianColors.SurfaceElevated,
+                        border = BorderStroke(if (autoSkipFoc) 2.dp else 1.dp, if (autoSkipFoc) ObsidianColors.AmberBright else Color.Transparent),
+                        modifier = Modifier.fillMaxWidth().focusable(interactionSource = autoSkipInt)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)) {
+                            Text("自动跳过片头片尾", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                            Switch(
+                                checked = autoSkipIntroOutro,
+                                onCheckedChange = null,
+                                colors = SwitchDefaults.colors(checkedThumbColor = ObsidianColors.OnAmber, checkedTrackColor = ObsidianColors.Amber)
+                            )
+                        }
+                    }
+
+                    val promptSkipInt = remember { MutableInteractionSource() }
+                    val promptSkipFoc by promptSkipInt.collectIsFocusedAsState()
+                    Surface(
+                        onClick = { onSkipIntroPromptChange(!skipIntroPrompt) },
+                        interactionSource = promptSkipInt,
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (promptSkipFoc) ObsidianColors.Amber.copy(alpha = 0.22f) else ObsidianColors.SurfaceElevated,
+                        border = BorderStroke(if (promptSkipFoc) 2.dp else 1.dp, if (promptSkipFoc) ObsidianColors.AmberBright else Color.Transparent),
+                        modifier = Modifier.fillMaxWidth().focusable(interactionSource = promptSkipInt)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)) {
+                            Text("左下角「是否跳过片头」提示", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                            Switch(
+                                checked = skipIntroPrompt,
+                                onCheckedChange = null,
+                                colors = SwitchDefaults.colors(checkedThumbColor = ObsidianColors.OnAmber, checkedTrackColor = ObsidianColors.Amber)
+                            )
+                        }
+                    }
+
+                    val introDisp = "${SkipIntroHelper.formatDurationSec(skipPlan?.introEndSec ?: 0.0)} · ${SkipIntroHelper.sourceLabel(skipPlan?.introSource ?: "none")}"
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text("本片片头", color = ObsidianColors.TextPrimary, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                        Text(introDisp, color = ObsidianColors.AmberBright, fontSize = 11.sp)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        SmallOffsetChip("-10s") { onAdjustIntroSec(-10, false) }
+                        SmallOffsetChip("+10s") { onAdjustIntroSec(10, false) }
+                        SmallOffsetChip("设为当前") { onAdjustIntroSec(0, true) }
+                    }
+
+                    val outroDisp = "${SkipIntroHelper.formatDurationSec(skipPlan?.outroDurationSec ?: 0.0)} · ${SkipIntroHelper.sourceLabel(skipPlan?.outroSource ?: "none")}"
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text("本片片尾", color = ObsidianColors.TextPrimary, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                        Text(outroDisp, color = ObsidianColors.AmberBright, fontSize = 11.sp)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        SmallOffsetChip("-10s") { onAdjustOutroSec(-10, false) }
+                        SmallOffsetChip("+10s") { onAdjustOutroSec(10, false) }
+                        SmallOffsetChip("设为当前") { onAdjustOutroSec(0, true) }
+                    }
+
+                    if (hasCustomSkipRule) {
+                        SmallOffsetChip("恢复默认规则", onResetSkipRule)
                     }
                 }
             }

@@ -258,7 +258,8 @@ namespace QuarkBoxNative
                 }
                 else if (is115 && net115 != null)
                 {
-                    var info = await net115.GetPlayStreamAsync(file.Fid, "raw", true).ConfigureAwait(false);
+                    string pc115 = !string.IsNullOrEmpty(file.PickCode) ? file.PickCode : file.Fid;
+                    var info = await net115.GetPlayStreamAsync(pc115, "raw", true).ConfigureAwait(false);
                     VideoVariant rawVar = (info != null && info.All != null) ? info.All.Find(IsRawVariant) : null;
                     if (rawVar != null && !string.IsNullOrEmpty(rawVar.Url))
                     {
@@ -268,12 +269,12 @@ namespace QuarkBoxNative
                         long sz = rawVar.Size > 0 ? rawVar.Size : file.Size;
                         Func<CancellationToken, Task<string>> refresh115 = async delegate(CancellationToken ct)
                         {
-                            var r = await net115.GetDownloadUrlWithCookieAsync(file.Fid, true, ct).ConfigureAwait(false);
+                            var r = await net115.GetDownloadUrlWithCookieAsync(pc115, true, ct).ConfigureAwait(false);
                             return r != null ? r.Item1 : null;
                         };
                         Func<CancellationToken, Task<Tuple<string, string>>> refreshAuth115 = async delegate(CancellationToken ct)
                         {
-                            var r = await net115.GetDownloadUrlWithCookieAsync(file.Fid, true, ct).ConfigureAwait(false);
+                            var r = await net115.GetDownloadUrlWithCookieAsync(pc115, true, ct).ConfigureAwait(false);
                             return r;
                         };
                         string candUrl = LocalStreamProxy.Instance.RegisterStream(rawVar.Url, ck, ua, rf, Netdisk115Client.ORIGIN_115, sz, ext, refresh115, refreshAuth115);

@@ -132,11 +132,12 @@ class LibraryScanner(
                 val videos = ArrayList<QuarkFileEntry>()
                 val subs = ArrayList<QuarkFileEntry>()
                 val visited = HashSet<String>()
+                val deletedFids = store.config.deletedMediaFids.keys.map { it.lowercase() }.toHashSet()
 
                 for (root in useRoots) {
                     val prov = root.provider.ifBlank { "quark" }
                     val prefix = if (root.path == "/") "" else root.path.trimEnd('/')
-                    walkDir(prov, root.fid, prefix, visited, videos, subs)
+                    walkDir(prov, root.fid, prefix, visited, deletedFids, videos, subs)
                 }
 
                 _state.value = _state.value.copy(
@@ -158,20 +159,27 @@ class LibraryScanner(
                 //  1. ManualLocked items are ALWAYS preserved unconditionally (matching by Key OR any shared File.Fid)
                 //     so user's local title / manual match is NEVER overwritten on re-sync!
                 //  2. Non-locked cached metadata is reused only if it passes strict lexical consistency check.
+                val oldById = store.library.associateBy { it.id }
                 val oldByKey = store.library.associateBy { it.key.lowercase() }
                 val oldLockedByFid = HashMap<String, MediaItem>()
                 for (old in store.library) {
                     if (old.manualLocked) {
                         for (f in old.files) {
-                            if (f.fid.isNotBlank()) oldLockedByFid[f.fid] = old
+                            if (f.fid.isBlank()) continue
+                            oldLockedByFid["${providerKeyOf(f.provider)}:${f.fid}"] = old
+                            oldLockedByFid.putIfAbsent(f.fid, old)
                         }
                     }
                 }
                 val newlyMerged = grouped.map { item ->
-                    val prevLocked = oldByKey[item.key.lowercase()]?.takeIf { it.manualLocked }
-                        ?: item.files.firstNotNullOfOrNull { oldLockedByFid[it.fid] }
+                    val prevLocked = oldById[item.id]?.takeIf { it.manualLocked }
+                        ?: item.files.firstNotNullOfOrNull {
+                            oldLockedByFid["${providerKeyOf(it.provider)}:${it.fid}"] ?: oldLockedByFid[it.fid]
+                        }
+                        ?: oldByKey[item.key.lowercase()]?.takeIf { it.manualLocked }
                     if (prevLocked != null) {
                         item.copy(
+                            id = prevLocked.id.ifBlank { item.id },
                             title = prevLocked.title.ifBlank { item.title },
                             kind = prevLocked.kind.ifBlank { item.kind },
                             category = prevLocked.category.ifBlank { item.category },
@@ -179,7 +187,9 @@ class LibraryScanner(
                             coverLocal = prevLocked.coverLocal,
                             coverRemote = prevLocked.coverRemote,
                             meta = prevLocked.meta,
-                            manualLocked = true
+                            manualLocked = true,
+                            updatedAt = if (prevLocked.updatedAt > 0L) prevLocked.updatedAt else item.updatedAt,
+                            addedAt = if (prevLocked.addedAt > 0L) prevLocked.addedAt else item.addedAt
                         )
                     } else {
                         val prev = if (forceRevalidateMeta) null else oldByKey[item.key.lowercase()]
@@ -648,14 +658,32 @@ class LibraryScanner(
     }
 
     private fun mergeItems(target: MediaItem, src: MediaItem): MediaItem {
-        val preferSrcMeta = !target.manualLocked && src.meta != null && (
+        val takeSrcManual = src.manualLocked && (!target.manualLocked || src.updatedAt > target.updatedAt)
+        val lockOwner = when {
+            takeSrcManual -> src
+            target.manualLocked -> target
+            else -> null
+        }
+        val preferSrcMeta = lockOwner == null && src.meta != null && (
             target.meta == null ||
                 (src.meta.source == "douban" && target.meta.source != "douban") ||
                 (src.meta.detailLoaded && !target.meta.detailLoaded)
             )
-        val bestMeta = if (preferSrcMeta) src.meta else target.meta
-        val bestCoverLocal = if (preferSrcMeta && src.coverLocal.isNotBlank()) src.coverLocal else target.coverLocal
-        val bestCoverRemote = if (preferSrcMeta && src.coverRemote.isNotBlank()) src.coverRemote else target.coverRemote
+        val bestMeta = when {
+            lockOwner != null -> lockOwner.meta
+            preferSrcMeta -> src.meta
+            else -> target.meta
+        }
+        val bestCoverLocal = when {
+            lockOwner != null -> lockOwner.coverLocal
+            preferSrcMeta && src.coverLocal.isNotBlank() -> src.coverLocal
+            else -> target.coverLocal
+        }
+        val bestCoverRemote = when {
+            lockOwner != null -> lockOwner.coverRemote
+            preferSrcMeta && src.coverRemote.isNotBlank() -> src.coverRemote
+            else -> target.coverRemote
+        }
 
         val combinedFiles = (target.files + src.files)
             .distinctBy { "${it.provider.ifBlank { "quark" }.lowercase()}:${it.fid}" }
@@ -673,24 +701,26 @@ class LibraryScanner(
             .distinctBy { "${it.provider.ifBlank { "quark" }.lowercase()}:${it.fid}" }
         val distinctSeasons = combinedFiles.mapNotNull { it.season }.distinct().size
         val mergedTitle = when {
-            target.manualLocked -> target.title
-            src.manualLocked && src.title.isNotBlank() -> src.title
+            lockOwner != null && lockOwner.title.isNotBlank() -> lockOwner.title
             target.isTv && distinctSeasons >= 2 && bestMeta != null && bestMeta.title.isNotBlank() ->
                 metadata.stripSeasonSuffix(bestMeta.title).ifBlank { target.title }
             preferSrcMeta && bestMeta != null && bestMeta.title.isNotBlank() -> bestMeta.title
             !MediaParser.hasCjk(target.title) && MediaParser.hasCjk(src.title) -> src.title
             else -> target.title
         }
-        val mergedYear = if (target.isTv) {
-            listOfNotNull(target.year, src.year).minOrNull() ?: target.year
-        } else {
-            bestMeta?.year ?: target.year ?: src.year
+        val mergedYear = when {
+            lockOwner != null -> lockOwner.year ?: target.year ?: src.year
+            target.isTv -> listOfNotNull(target.year, src.year).minOrNull() ?: target.year
+            else -> bestMeta?.year ?: target.year ?: src.year
         }
         val bestFirst = combinedFiles.firstOrNull()
         return target.copy(
+            id = lockOwner?.id?.ifBlank { target.id } ?: target.id,
             title = mergedTitle,
             altTitle = target.altTitle.ifBlank { src.altTitle },
             year = mergedYear,
+            kind = lockOwner?.kind?.ifBlank { target.kind } ?: target.kind,
+            category = lockOwner?.category?.ifBlank { target.category } ?: target.category,
             provider = bestFirst?.provider?.ifBlank { target.provider } ?: target.provider,
             meta = bestMeta,
             coverLocal = bestCoverLocal,
@@ -699,7 +729,9 @@ class LibraryScanner(
             defaultFid = bestFirst?.fid ?: target.defaultFid,
             subtitles = combinedSubs,
             defaultSubtitle = combinedSubs.firstOrNull()?.fid ?: target.defaultSubtitle,
-            manualLocked = target.manualLocked || src.manualLocked
+            manualLocked = target.manualLocked || src.manualLocked,
+            updatedAt = lockOwner?.updatedAt?.takeIf { it > 0L } ?: maxOf(target.updatedAt, src.updatedAt),
+            addedAt = lockOwner?.addedAt?.takeIf { it > 0L } ?: target.addedAt
         )
     }
 
@@ -875,6 +907,7 @@ class LibraryScanner(
         fid: String,
         prefix: String,
         visited: MutableSet<String>,
+        deletedFids: Set<String>,
         videos: MutableList<QuarkFileEntry>,
         subs: MutableList<QuarkFileEntry>
     ) {
@@ -911,9 +944,11 @@ class LibraryScanner(
                 e.isDir -> {
                     if (e.name.equals(QuarkClient.SYNC_FOLDER_NAME, ignoreCase = true)) continue
                     _state.value = _state.value.copy(message = "正在扫描${provTag}目录：${e.name}")
-                    walkDir(provider, e.fid, fullPath, visited, videos, subs)
+                    walkDir(provider, e.fid, fullPath, visited, deletedFids, videos, subs)
                 }
                 MediaParser.isVideoOrDisc(e.name) -> {
+                    val fKey = "${providerKeyOf(provider)}:${e.fid}".lowercase()
+                    if (e.fid.isNotBlank() && fKey in deletedFids) continue
                     videos.add(withPath)
                     if (videos.size == 1 || videos.size % 5 == 0) {
                         _state.value = _state.value.copy(filesFound = videos.size)

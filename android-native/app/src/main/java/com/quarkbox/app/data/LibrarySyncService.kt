@@ -78,6 +78,15 @@ object LibrarySyncService {
             put("deletedCustomFolders", JSONObject().apply {
                 cfg.deletedCustomFolders.forEach { (k, v) -> put(k, v) }
             })
+            put("deletedMediaItems", JSONObject().apply {
+                cfg.deletedMediaItems.forEach { (k, v) -> put(k, v) }
+            })
+            put("deletedMediaFids", JSONObject().apply {
+                cfg.deletedMediaFids.forEach { (k, v) -> put(k, v) }
+            })
+            put("mediaSkipRules", JSONObject().apply {
+                cfg.mediaSkipRules.forEach { (k, v) -> put(k, v.toJson()) }
+            })
         }.toString(2)
     }
 
@@ -233,9 +242,88 @@ object LibrarySyncService {
             }
         }
 
+        // 1c. Merge media tombstones (clamped to now + 10 min) so deleted items never resurrect on sync
+        val maxAllowedTs = System.currentTimeMillis() + 10 * 60 * 1000L
+        val incDelItemsObj = root.optJSONObject("deletedMediaItems")
+        val incDelFidsObj = root.optJSONObject("deletedMediaFids")
+        if (incDelItemsObj != null || incDelFidsObj != null) {
+            store.updateConfig { cfg ->
+                val mergedItems = LinkedHashMap<String, Long>()
+                cfg.deletedMediaItems.forEach { (k, v) ->
+                    if (k.isNotBlank() && v > 0L) mergedItems[k] = minOf(v, maxAllowedTs)
+                }
+                if (incDelItemsObj != null) {
+                    val keys = incDelItemsObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val ts = incDelItemsObj.optLong(k, 0L)
+                        if (k.isNotBlank() && ts > 0L) {
+                            mergedItems[k] = maxOf(mergedItems[k] ?: 0L, minOf(ts, maxAllowedTs))
+                        }
+                    }
+                }
+                val mergedFids = LinkedHashMap<String, Long>()
+                cfg.deletedMediaFids.forEach { (k, v) ->
+                    if (k.isNotBlank() && v > 0L) mergedFids[k] = minOf(v, maxAllowedTs)
+                }
+                if (incDelFidsObj != null) {
+                    val keys = incDelFidsObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val ts = incDelFidsObj.optLong(k, 0L)
+                        if (k.isNotBlank() && ts > 0L) {
+                            mergedFids[k] = maxOf(mergedFids[k] ?: 0L, minOf(ts, maxAllowedTs))
+                        }
+                    }
+                }
+                cfg.copy(deletedMediaItems = mergedItems, deletedMediaFids = mergedFids)
+            }
+        }
+        val delItemsSnap = store.config.deletedMediaItems
+        val delFidsSnap = store.config.deletedMediaFids
+
+        // 1d. Merge per-media skip intro/outro rules (LWW by updatedAt, clamped to maxAllowedTs)
+        val incSkipObj = root.optJSONObject("mediaSkipRules")
+        if (incSkipObj != null) {
+            store.updateConfig { cfg ->
+                val mergedSkip = LinkedHashMap(cfg.mediaSkipRules)
+                val keys = incSkipObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    if (k.isBlank()) continue
+                    val parsed = MediaSkipRule.fromJson(incSkipObj.optJSONObject(k)) ?: continue
+                    val clampedTs = minOf(parsed.updatedAt, maxAllowedTs)
+                    val cur = mergedSkip[k]
+                    if (cur == null || clampedTs > cur.updatedAt) {
+                        mergedSkip[k] = parsed.copy(updatedAt = clampedTs)
+                    }
+                }
+                cfg.copy(mediaSkipRules = mergedSkip)
+            }
+        }
+
         // 2. Smart merge library
         val libArr = root.optJSONArray("library") ?: JSONArray()
         val current = store.library.toMutableList()
+        var mergedItems = 0
+        var downloadedCovers = 0
+
+        val prunedIds = current.filter { isMediaItemTombstoned(it, delItemsSnap, delFidsSnap, maxAllowedTs) }
+            .map { it.id }
+            .toSet()
+        if (prunedIds.isNotEmpty()) {
+            current.removeAll { it.id in prunedIds }
+            mergedItems += prunedIds.size
+            prunedIds.forEach { store.removeProgress(it) }
+            store.updateConfig { cfg ->
+                val now = System.currentTimeMillis()
+                cfg.copy(customFolders = cfg.customFolders.map { f ->
+                    val rem = f.itemIds.filterNot { it in prunedIds }
+                    if (rem.size == f.itemIds.size) f else f.copy(itemIds = rem, updatedAt = now)
+                })
+            }
+        }
+
         val byId = HashMap<String, Int>()
         val byKey = HashMap<String, Int>()
         current.forEachIndexed { idx, it ->
@@ -243,13 +331,11 @@ object LibrarySyncService {
             if (it.key.isNotBlank()) byKey[it.key.lowercase()] = idx
         }
 
-        var mergedItems = 0
-        var downloadedCovers = 0
-
         for (i in 0 until libArr.length()) {
             val io = libArr.optJSONObject(i) ?: continue
             var parsed = MediaItem.fromJson(io)
             if (parsed.id.isBlank()) continue
+            if (isMediaItemTombstoned(parsed, delItemsSnap, delFidsSnap, maxAllowedTs)) continue
 
             val coverFile = io.optString("coverFile", "").trim()
             if (coverFile.isNotBlank()) {
@@ -274,11 +360,21 @@ object LibrarySyncService {
             val existingIdx = byId[parsed.id] ?: byKey[parsed.key.lowercase()]
             if (existingIdx != null) {
                 val cur = current[existingIdx]
-                val preferIncoming = (parsed.manualLocked && !cur.manualLocked) ||
-                    (parsed.updatedAt > cur.updatedAt) ||
-                    (cur.meta == null && parsed.meta != null)
+                val preferIncoming = when {
+                    cur.manualLocked && !parsed.manualLocked -> false
+                    !cur.manualLocked && parsed.manualLocked -> true
+                    cur.manualLocked && parsed.manualLocked -> parsed.updatedAt > cur.updatedAt
+                    else -> (parsed.updatedAt > cur.updatedAt) || (cur.meta == null && parsed.meta != null)
+                }
                 if (preferIncoming) {
-                    current[existingIdx] = parsed
+                    val mergedCover = if (!store.hasLocalCover(parsed) && store.hasLocalCover(cur)) {
+                        val kept = cur.coverLocal.ifBlank { cur.meta?.coverLocal.orEmpty() }
+                        parsed.copy(
+                            coverLocal = kept,
+                            meta = parsed.meta?.copy(coverLocal = parsed.meta?.coverLocal.orEmpty().ifBlank { kept })
+                        )
+                    } else parsed
+                    current[existingIdx] = mergedCover
                     mergedItems++
                 }
             } else {
@@ -328,6 +424,36 @@ object LibrarySyncService {
         }
 
         return SyncResultSummary(mergedItems, mergedProg, downloadedCovers)
+    }
+
+    private fun isMediaItemTombstoned(
+        item: MediaItem,
+        delItems: Map<String, Long>,
+        delFids: Map<String, Long>,
+        maxAllowedTs: Long
+    ): Boolean {
+        val effectiveTs = minOf(maxAllowedTs, maxOf(item.updatedAt, item.addedAt))
+        if (delItems.isNotEmpty()) {
+            val byIdTs = delItems[item.id]
+            if (byIdTs != null && minOf(byIdTs, maxAllowedTs) >= effectiveTs && byIdTs > 0L) return true
+            if (item.key.isNotBlank()) {
+                val byKeyTs = delItems["key:${item.key.trim().lowercase()}"]
+                if (byKeyTs != null && minOf(byKeyTs, maxAllowedTs) >= effectiveTs && byKeyTs > 0L) return true
+            }
+        }
+        if (delFids.isNotEmpty() && item.files.isNotEmpty()) {
+            var checked = 0
+            var tomb = 0
+            for (f in item.files) {
+                if (f.fid.isBlank()) continue
+                checked++
+                val prov = f.provider.ifBlank { item.provider.ifBlank { "quark" } }.trim().lowercase()
+                val fTs = delFids["$prov:${f.fid}"]
+                if (fTs != null && minOf(fTs, maxAllowedTs) >= effectiveTs && fTs > 0L) tomb++
+            }
+            if (checked > 0 && tomb == checked) return true
+        }
+        return false
     }
 
     private val cloudScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

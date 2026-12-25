@@ -76,6 +76,8 @@ namespace QuarkBoxNative
         {
             if (string.IsNullOrWhiteSpace(raw)) return "";
             string c = raw.Replace("\r", "").Replace("\n", "").Trim();
+            if (c.StartsWith("Cookie:", StringComparison.OrdinalIgnoreCase))
+                c = c.Substring(7).Trim();
             if (c.IndexOf('=') < 0) c = "BDUSS=" + c;
             return c;
         }
@@ -220,7 +222,7 @@ namespace QuarkBoxNative
             string gid = Guid.NewGuid().ToString();
             long tt = JsonHelper.NowMs();
             string url = PASSPORT + "/v2/api/getqrcode?lp=pc&qrloginfrom=pc&gid=" + Uri.EscapeDataString(gid) +
-                "&apiver=v3&tt=" + tt;
+                "&apiver=v3&tt=" + tt + "&tpl=netdisk";
             using (var req = new HttpRequestMessage(HttpMethod.Get, url))
             {
                 req.Headers.TryAddWithoutValidation("User-Agent", UA_WEB);
@@ -353,8 +355,9 @@ namespace QuarkBoxNative
             var handler = new CookieHandlerHolder(cc);
             using (var http = new HttpClient(handler.Handler) { Timeout = TimeSpan.FromSeconds(25) })
             {
-                string url = PASSPORT + "/v2/identity/auth/api/qrbdusslogin?v=" + Uri.EscapeDataString(v) +
-                    "&time=" + JsonHelper.NowMs();
+                string url = PASSPORT + "/v3/login/main/qrbdusslogin?bduss=" + Uri.EscapeDataString(v) +
+                    "&u=" + Uri.EscapeDataString("https://pan.baidu.com/disk/home") +
+                    "&loginVersion=v4&qrcode=1&tpl=netdisk&apiver=v3&tt=" + JsonHelper.NowMs();
                 try
                 {
                     using (var req = new HttpRequestMessage(HttpMethod.Get, url))
@@ -365,6 +368,8 @@ namespace QuarkBoxNative
                         {
                             string body = await res.Content.ReadAsStringAsync().ConfigureAwait(false);
                             string bdussFromBody = ExtractCookieFromBody(body, "BDUSS");
+                            if (string.IsNullOrEmpty(bdussFromBody))
+                                bdussFromBody = ExtractJsonishValue(body, "bduss");
                             if (!string.IsNullOrEmpty(bdussFromBody))
                             {
                                 try
@@ -381,16 +386,41 @@ namespace QuarkBoxNative
                     if (_store != null) _store.Log("Baidu qrbdusslogin warn: " + ex.Message);
                 }
 
-                // Hit pan home to collect STOKEN and remaining pan cookies
+                // Perform v3 netdisk auth redirect handshake to obtain BDUSS + STOKEN cleanly
                 try
                 {
-                    using (var req = new HttpRequestMessage(HttpMethod.Get, PAN_API + "/disk/home"))
+                    string authUrl = PASSPORT + "/v3/login/api/auth/?return_type=5&tpl=netdisk&u=" +
+                        Uri.EscapeDataString("https://pan.baidu.com/disk/home");
+                    using (var req = new HttpRequestMessage(HttpMethod.Get, authUrl))
                     {
                         req.Headers.TryAddWithoutValidation("User-Agent", UA_WEB);
-                        req.Headers.TryAddWithoutValidation("Referer", "https://pan.baidu.com/");
+                        req.Headers.TryAddWithoutValidation("Referer", "https://passport.baidu.com/");
                         using (var res = await http.SendAsync(req, ct).ConfigureAwait(false))
                         {
                             await res.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (_store != null) _store.Log("Baidu v3 auth warn: " + ex.Message);
+                }
+
+                // Fallback: hit pan home to collect STOKEN if not yet populated
+                try
+                {
+                    var preMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    CollectCookies(cc, new Uri("https://pan.baidu.com/"), preMap);
+                    if (!preMap.ContainsKey("STOKEN"))
+                    {
+                        using (var req = new HttpRequestMessage(HttpMethod.Get, PAN_API + "/disk/home"))
+                        {
+                            req.Headers.TryAddWithoutValidation("User-Agent", UA_WEB);
+                            req.Headers.TryAddWithoutValidation("Referer", "https://pan.baidu.com/");
+                            using (var res = await http.SendAsync(req, ct).ConfigureAwait(false))
+                            {
+                                await res.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            }
                         }
                     }
                 }
@@ -423,6 +453,16 @@ namespace QuarkBoxNative
                 }
             }
             catch { }
+        }
+
+        private static string ExtractJsonishValue(string body, string key)
+        {
+            if (string.IsNullOrEmpty(body) || string.IsNullOrEmpty(key)) return "";
+            var m = System.Text.RegularExpressions.Regex.Match(
+                body,
+                "[\"']?" + System.Text.RegularExpressions.Regex.Escape(key) + "[\"']?\\s*[:=]\\s*[\"']([^\"'\\s;&\\\\]+)[\"']",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            return m.Success ? m.Groups[1].Value.Trim() : "";
         }
 
         private static string ExtractCookieFromBody(string body, string name)
@@ -511,6 +551,43 @@ namespace QuarkBoxNative
 
             if (!ok) throw new BaiduAuthException("百度网盘登录态无效，请重新登录");
 
+            // Ensure STOKEN is populated (required for /api/filemetas & /api/streaming playback endpoints)
+            if (Cookie.IndexOf("STOKEN=", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                try
+                {
+                    string curUrl = PAN_API + "/disk/home";
+                    for (int hop = 0; hop < 6; hop++)
+                    {
+                        using (var req = new HttpRequestMessage(HttpMethod.Get, curUrl))
+                        {
+                            req.Headers.TryAddWithoutValidation("User-Agent", UA_WEB);
+                            req.Headers.TryAddWithoutValidation("Referer", "https://pan.baidu.com/");
+                            Uri curUriObj = null;
+                            Uri.TryCreate(curUrl, UriKind.Absolute, out curUriObj);
+                            if (curUriObj != null && IsBaiduHost(curUriObj) && !string.IsNullOrEmpty(Cookie))
+                                req.Headers.TryAddWithoutValidation("Cookie", Cookie);
+                            using (var res = await _noRedirectHttp.SendAsync(req, ct).ConfigureAwait(false))
+                            {
+                                MergeSetCookies(res);
+                                int code = (int)res.StatusCode;
+                                if (code >= 300 && code < 400 && res.Headers.Location != null)
+                                {
+                                    Uri nextUri = res.Headers.Location.IsAbsoluteUri
+                                        ? res.Headers.Location
+                                        : new Uri(new Uri(curUrl), res.Headers.Location);
+                                    curUrl = nextUri.ToString();
+                                    continue;
+                                }
+                                await res.Content.ReadAsStringAsync().ConfigureAwait(false);
+                                break;
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
             string memType = vipType == 2 ? "百度 SVIP" : (vipType == 1 ? "百度 VIP" : "百度普通用户");
             var user = new QuarkUser
             {
@@ -594,45 +671,300 @@ namespace QuarkBoxNative
 
         /* ==================== Direct Link + Multi-Res Stream ==================== */
 
-        private async Task<string> GetDlinkAsync(string fid, bool force = false, CancellationToken ct = default(CancellationToken))
+        private static string NormalizeBaiduPath(string rawPath)
         {
-            if (string.IsNullOrEmpty(fid)) throw new Exception("缺少百度网盘文件标识 (fs_id)");
+            if (string.IsNullOrWhiteSpace(rawPath)) return "";
+            string p = rawPath.Trim();
+            if (!p.StartsWith("/", StringComparison.Ordinal)) return "";
+            return p;
+        }
+
+        public static List<string> ExtractLocateDownloadUrls(Dictionary<string, object> dict)
+        {
+            var urls = new List<string>();
+            if (dict == null) return urls;
+            var arr = JsonHelper.List(dict, "urls");
+            foreach (var o in arr)
+            {
+                var d = o as Dictionary<string, object>;
+                if (d == null) continue;
+                string u = JsonHelper.Str(d, "url");
+                if (string.IsNullOrEmpty(u)) continue;
+                if (u.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                    u.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                    urls.Add(u);
+            }
+            return urls;
+        }
+
+        private async Task<string> GetDlinkAsync(string fid, string filePath = "", bool force = false, CancellationToken ct = default(CancellationToken))
+        {
+            if (string.IsNullOrEmpty(fid) && string.IsNullOrEmpty(filePath))
+                throw new Exception("缺少百度网盘文件标识 (fs_id / path)");
+            string cacheKey = !string.IsNullOrEmpty(fid) ? fid : filePath;
             lock (_cacheLock)
             {
                 Tuple<string, long> cached;
-                if (!force && _dlCache.TryGetValue(fid, out cached) && cached.Item2 > JsonHelper.NowMs())
+                if (!force && _dlCache.TryGetValue(cacheKey, out cached) && cached.Item2 > JsonHelper.NowMs())
                     return cached.Item1;
             }
             if (!HasAuth()) throw new BaiduAuthException("请先登录百度网盘账号");
 
+            string normPath = NormalizeBaiduPath(filePath);
             string dlink = "";
-            try
+
+            // 1. Try filemetas by fsids
+            if (!string.IsNullOrEmpty(fid))
             {
-                string url = PAN_API + "/api/filemetas?dlink=1&fsids=[" + Uri.EscapeDataString(fid) + "]";
-                var dict = await GetJsonAsync(url, true, ct).ConfigureAwait(false);
-                dlink = ExtractDlink(dict);
-            }
-            catch (BaiduAuthException) { throw; }
-            catch (Exception ex)
-            {
-                if (_store != null) _store.Log("Baidu filemetas warn: " + ex.Message);
+                try
+                {
+                    string url = PAN_API + "/api/filemetas?dlink=1&web=1&app_id=250528&clienttype=0&fsids=[" + Uri.EscapeDataString(fid) + "]";
+                    var dict = await GetJsonAsync(url, true, ct).ConfigureAwait(false);
+                    dlink = ExtractDlink(dict);
+                }
+                catch (BaiduAuthException) { throw; }
+                catch (Exception ex)
+                {
+                    if (_store != null) _store.Log("Baidu filemetas(fsids) warn: " + ex.Message);
+                }
             }
 
-            if (string.IsNullOrEmpty(dlink))
+            // 2. Try filemetas by target path
+            if (string.IsNullOrEmpty(dlink) && !string.IsNullOrEmpty(normPath))
             {
-                string url2 = PAN_API + "/rest/2.0/xpan/multimedia?method=filemetas&dlink=1&fsids=[" + Uri.EscapeDataString(fid) + "]";
-                var dict2 = await GetJsonAsync(url2, true, ct).ConfigureAwait(false);
-                dlink = ExtractDlink(dict2);
+                try
+                {
+                    string targetJson = _json.Serialize(new[] { normPath });
+                    string urlT = PAN_API + "/api/filemetas?dlink=1&web=1&app_id=250528&clienttype=0&target=" + Uri.EscapeDataString(targetJson);
+                    var dictT = await GetJsonAsync(urlT, true, ct).ConfigureAwait(false);
+                    dlink = ExtractDlink(dictT);
+                }
+                catch (BaiduAuthException) { throw; }
+                catch (Exception ex)
+                {
+                    if (_store != null) _store.Log("Baidu filemetas(target) warn: " + ex.Message);
+                }
             }
+
+            // 3. Fallback xpan multimedia filemetas
+            if (string.IsNullOrEmpty(dlink) && !string.IsNullOrEmpty(fid))
+            {
+                try
+                {
+                    string url2 = PAN_API + "/rest/2.0/xpan/multimedia?method=filemetas&dlink=1&fsids=[" + Uri.EscapeDataString(fid) + "]";
+                    var dict2 = await GetJsonAsync(url2, true, ct).ConfigureAwait(false);
+                    dlink = ExtractDlink(dict2);
+                }
+                catch (BaiduAuthException) { throw; }
+                catch (Exception ex)
+                {
+                    if (_store != null) _store.Log("Baidu xpan filemetas warn: " + ex.Message);
+                }
+            }
+
             if (string.IsNullOrEmpty(dlink)) throw new Exception("无法获取百度网盘文件下载地址");
             lock (_cacheLock)
             {
-                _dlCache[fid] = Tuple.Create(dlink, JsonHelper.NowMs() + 5 * 60 * 1000);
+                _dlCache[cacheKey] = Tuple.Create(dlink, JsonHelper.NowMs() + 5 * 60 * 1000);
             }
             return dlink;
         }
 
-        private static string ExtractDlink(Dictionary<string, object> dict)
+        private async Task<string> ResolveOriginalDirectUrlAsync(string fid, string filePath, bool force, CancellationToken ct)
+        {
+            string normPath = NormalizeBaiduPath(filePath);
+            string cacheKey = "direct:" + (!string.IsNullOrEmpty(fid) ? fid : normPath);
+            lock (_cacheLock)
+            {
+                Tuple<string, long> cached;
+                if (!force && _dlCache.TryGetValue(cacheKey, out cached) && cached.Item2 > JsonHelper.NowMs())
+                    return cached.Item1;
+            }
+
+            var errs = new List<string>();
+
+            // Tier 1: PCS locatedownload v4 (most reliable with BDUSS + netdisk;P2SP UA!)
+            if (!string.IsNullOrEmpty(normPath))
+            {
+                try
+                {
+                    string locUrl = "https://d.pcs.baidu.com/rest/2.0/pcs/file?method=locatedownload&app_id=250528&ver=4.0&path=" +
+                        Uri.EscapeDataString(normPath) + "&dtype=1&esl=1&ehps=0&check_blue=1&clienttype=17";
+                    using (var req = new HttpRequestMessage(HttpMethod.Get, locUrl))
+                    {
+                        req.Headers.TryAddWithoutValidation("User-Agent", UA_BAIDU_DOWNLOAD);
+                        req.Headers.TryAddWithoutValidation("Referer", REFERER_BAIDU);
+                        if (!string.IsNullOrEmpty(Cookie)) req.Headers.TryAddWithoutValidation("Cookie", Cookie);
+                        using (var res = await _http.SendAsync(req, ct).ConfigureAwait(false))
+                        {
+                            MergeSetCookies(res);
+                            string txt = await res.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            var dict = _json.DeserializeObject(txt) as Dictionary<string, object>;
+                            var candUrls = ExtractLocateDownloadUrls(dict);
+                            foreach (var cand in candUrls)
+                            {
+                                string probed = await ProbeDirectUrlAsync(cand, ct).ConfigureAwait(false);
+                                if (!string.IsNullOrEmpty(probed))
+                                {
+                                    lock (_cacheLock) { _dlCache[cacheKey] = Tuple.Create(probed, JsonHelper.NowMs() + 5 * 60 * 1000); }
+                                    return probed;
+                                }
+                            }
+                            if (dict != null && dict.ContainsKey("error_code"))
+                                errs.Add("locatedownload=" + JsonHelper.Str(dict, "error_code") + ":" + JsonHelper.Str(dict, "error_msg"));
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    errs.Add("locatedownload=" + ex.Message);
+                    if (_store != null) _store.Log("Baidu locatedownload warn: " + ex.Message);
+                }
+
+                // Tier 2: Direct PCS method=download 302 resolve
+                try
+                {
+                    string pcsUrl = "https://d.pcs.baidu.com/rest/2.0/pcs/file?method=download&app_id=250528&path=" +
+                        Uri.EscapeDataString(normPath);
+                    string resolved = await ProbeDirectUrlAsync(pcsUrl, ct).ConfigureAwait(false);
+                    if (!string.IsNullOrEmpty(resolved))
+                    {
+                        lock (_cacheLock) { _dlCache[cacheKey] = Tuple.Create(resolved, JsonHelper.NowMs() + 5 * 60 * 1000); }
+                        return resolved;
+                    }
+                    errs.Add("pcs_download=empty");
+                }
+                catch (Exception ex)
+                {
+                    errs.Add("pcs_download=" + ex.Message);
+                    if (_store != null) _store.Log("Baidu pcs download warn: " + ex.Message);
+                }
+            }
+
+            // Tier 3: Web /api/filemetas dlink + 6-hop redirect probe
+            try
+            {
+                string dlink = await GetDlinkAsync(fid, normPath, force, ct).ConfigureAwait(false);
+                string resolved = await ProbeDirectUrlAsync(dlink, ct).ConfigureAwait(false);
+                if (!string.IsNullOrEmpty(resolved))
+                {
+                    lock (_cacheLock) { _dlCache[cacheKey] = Tuple.Create(resolved, JsonHelper.NowMs() + 5 * 60 * 1000); }
+                    return resolved;
+                }
+                errs.Add("filemetas_probe=empty");
+            }
+            catch (BaiduAuthException) { throw; }
+            catch (Exception ex)
+            {
+                errs.Add("filemetas=" + ex.Message);
+                if (_store != null) _store.Log("Baidu filemetas direct warn: " + ex.Message);
+            }
+
+            if (_store != null && errs.Count > 0)
+                _store.Log("Baidu ResolveOriginalDirectUrl failed: " + string.Join("; ", errs.ToArray()));
+            return "";
+        }
+
+        private async Task<string> ProbeDirectUrlAsync(string startUrl, CancellationToken ct)
+        {
+            if (string.IsNullOrEmpty(startUrl)) return "";
+            string cur = startUrl;
+            for (int hop = 0; hop < 6; hop++)
+            {
+                using (var req = new HttpRequestMessage(HttpMethod.Get, cur))
+                {
+                    req.Headers.TryAddWithoutValidation("User-Agent", UA_BAIDU_DOWNLOAD);
+                    req.Headers.TryAddWithoutValidation("Referer", REFERER_BAIDU);
+                    Uri curUri;
+                    if (!string.IsNullOrEmpty(Cookie) &&
+                        Uri.TryCreate(cur, UriKind.Absolute, out curUri) &&
+                        IsBaiduHost(curUri))
+                    {
+                        req.Headers.TryAddWithoutValidation("Cookie", Cookie);
+                    }
+                    req.Headers.TryAddWithoutValidation("Range", "bytes=0-0");
+                    using (var res = await _noRedirectHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
+                    {
+                        int code = (int)res.StatusCode;
+                        if (code >= 300 && code < 400 && res.Headers.Location != null)
+                        {
+                            Uri loc = res.Headers.Location;
+                            cur = loc.IsAbsoluteUri ? loc.ToString() : new Uri(new Uri(cur), loc).ToString();
+                            continue;
+                        }
+                        if (code >= 200 && code < 300)
+                        {
+                            string ctype = res.Content.Headers.ContentType != null ? (res.Content.Headers.ContentType.MediaType ?? "") : "";
+                            if (ctype.IndexOf("text/html", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                ctype.IndexOf("application/json", StringComparison.OrdinalIgnoreCase) >= 0)
+                                return "";
+                            return cur;
+                        }
+                        return "";
+                    }
+                }
+            }
+            return "";
+        }
+
+        public static string ExtractM3u8UrlFromResponse(string body, string requestUrl)
+        {
+            if (string.IsNullOrWhiteSpace(body)) return "";
+            if (body.IndexOf("#EXTM3U", StringComparison.OrdinalIgnoreCase) >= 0)
+                return requestUrl;
+            return "";
+        }
+
+        private async Task<string> ResolveStreamingM3u8UrlAsync(string normPath, string streamType, CancellationToken ct)
+        {
+            if (string.IsNullOrEmpty(normPath)) return "";
+            string baseUrl = PAN_API + "/api/streaming?path=" + Uri.EscapeDataString(normPath) +
+                "&type=" + Uri.EscapeDataString(streamType) +
+                "&app_id=250528&clienttype=0&channel=chunlei&web=1&isplayer=1&check_blue=1&vip=2";
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                string reqUrl = baseUrl;
+                using (var req = new HttpRequestMessage(HttpMethod.Get, reqUrl))
+                {
+                    req.Headers.TryAddWithoutValidation("User-Agent", UA_WEB);
+                    req.Headers.TryAddWithoutValidation("Referer", REFERER_BAIDU);
+                    if (!string.IsNullOrEmpty(Cookie)) req.Headers.TryAddWithoutValidation("Cookie", Cookie);
+                    using (var res = await _http.SendAsync(req, ct).ConfigureAwait(false))
+                    {
+                        MergeSetCookies(res);
+                        string body = await res.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        string directM3u8 = ExtractM3u8UrlFromResponse(body, reqUrl);
+                        if (!string.IsNullOrEmpty(directM3u8)) return directM3u8;
+
+                        Dictionary<string, object> dict = null;
+                        try { dict = _json.DeserializeObject(body) as Dictionary<string, object>; } catch { }
+                        if (dict == null) return "";
+                        int errno = JsonHelper.Int(dict, "errno", 0);
+                        if (errno == -6 || errno == 6 || errno == 400002)
+                            throw new BaiduAuthException("百度网盘登录态已失效，请重新扫码或更新 Cookie");
+
+                        string explicitUrl = JsonHelper.Str(dict, "m3u8_url", JsonHelper.Str(dict, "m3u8_link"));
+                        if (string.IsNullOrEmpty(explicitUrl))
+                        {
+                            var data = JsonHelper.Dict(dict, "data");
+                            explicitUrl = JsonHelper.Str(data, "m3u8_url", JsonHelper.Str(data, "m3u8_link"));
+                        }
+                        if (!string.IsNullOrEmpty(explicitUrl)) return explicitUrl;
+
+                        string adToken = JsonHelper.Str(dict, "adToken");
+                        if (attempt == 0 && !string.IsNullOrEmpty(adToken))
+                        {
+                            baseUrl = baseUrl + "&adToken=" + Uri.EscapeDataString(adToken);
+                            continue;
+                        }
+                        return "";
+                    }
+                }
+            }
+            return "";
+        }
+
+        public static string ExtractDlink(Dictionary<string, object> dict)
         {
             if (dict == null) return "";
             int errno = JsonHelper.Int(dict, "errno", 0);
@@ -699,7 +1031,8 @@ namespace QuarkBoxNative
             bool forceRefresh = false,
             CancellationToken ct = default(CancellationToken))
         {
-            string key = "baidu:" + fid + ":" + (prefer ?? "auto");
+            string normPath = NormalizeBaiduPath(filePath);
+            string key = "baidu:" + fid + ":" + normPath + ":" + (prefer ?? "auto");
             lock (_cacheLock)
             {
                 PlayStreamInfo cached;
@@ -709,11 +1042,10 @@ namespace QuarkBoxNative
 
             var variants = new List<VideoVariant>();
 
-            // 1. Original direct link ("原画")
+            // 1. Original direct link ("原画") via 3-tier resolver (locatedownload -> pcs download -> filemetas)
             try
             {
-                string dlink = await GetDlinkAsync(fid, forceRefresh, ct).ConfigureAwait(false);
-                string direct = await ResolveDirectUrlAsync(dlink, ct).ConfigureAwait(false);
+                string direct = await ResolveOriginalDirectUrlAsync(fid, normPath, forceRefresh, ct).ConfigureAwait(false);
                 if (!string.IsNullOrEmpty(direct))
                 {
                     variants.Add(new VideoVariant
@@ -734,38 +1066,21 @@ namespace QuarkBoxNative
                 if (_store != null) _store.Log("Baidu original link warn: " + ex.Message);
             }
 
-            // 2. Cloud M3U8 transcode variants via /api/streaming
-            string path = filePath ?? "";
-            if (!string.IsNullOrEmpty(path))
+            // 2. Cloud HLS M3U8 transcode variants via /api/streaming (supports raw #EXTM3U + adToken!)
+            if (!string.IsNullOrEmpty(normPath))
             {
                 string[][] types = new string[][]
                 {
                     new[] { "M3U8_AUTO_1080", "super" },
                     new[] { "M3U8_AUTO_720", "high" },
-                    new[] { "M3U8_AUTO_480", "normal" }
+                    new[] { "M3U8_AUTO_480", "normal" },
+                    new[] { "M3U8_FLV_264_480", "low" }
                 };
                 foreach (var pair in types)
                 {
                     try
                     {
-                        string sUrl = PAN_API + "/api/streaming?path=" + Uri.EscapeDataString(path) +
-                            "&type=" + pair[0] + "&vip=1&v=1";
-                        var sdict = await GetJsonAsync(sUrl, true, ct).ConfigureAwait(false);
-                        int errno = JsonHelper.Int(sdict, "errno", 0);
-                        if (errno == -6 || errno == 6 || errno == 400002)
-                            throw new BaiduAuthException("百度网盘登录态已失效，请重新扫码或更新 Cookie");
-                        if (errno != 0)
-                        {
-                            string sUrl2 = PAN_API + "/rest/2.0/xpan/file?method=streaming&path=" + Uri.EscapeDataString(path) +
-                                "&type=" + pair[0] + "&vip=1";
-                            sdict = await GetJsonAsync(sUrl2, true, ct).ConfigureAwait(false);
-                        }
-                        string m3u8 = JsonHelper.Str(sdict, "m3u8_url");
-                        if (string.IsNullOrEmpty(m3u8))
-                        {
-                            var data = JsonHelper.Dict(sdict, "data");
-                            m3u8 = JsonHelper.Str(data, "m3u8_url");
-                        }
+                        string m3u8 = await ResolveStreamingM3u8UrlAsync(normPath, pair[0], ct).ConfigureAwait(false);
                         if (string.IsNullOrEmpty(m3u8)) continue;
                         variants.Add(new VideoVariant
                         {
@@ -778,12 +1093,15 @@ namespace QuarkBoxNative
                         });
                     }
                     catch (BaiduAuthException) { throw; }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        if (_store != null) _store.Log("Baidu streaming(" + pair[0] + ") warn: " + ex.Message);
+                    }
                 }
             }
 
             if (variants.Count == 0)
-                throw new Exception("无法获取百度网盘视频播放地址，请检查账号登录状态");
+                throw new Exception("无法获取百度网盘视频播放地址（请确认登录态包含有效 BDUSS/STOKEN 或在设置中重新扫码登录）");
 
             VideoVariant picked = null;
             if (string.IsNullOrEmpty(prefer) || prefer == "auto")
@@ -832,8 +1150,10 @@ namespace QuarkBoxNative
                 track.LocalPath = cached;
                 return cached;
             }
-            string dlink = await GetDlinkAsync(track.Fid, false, ct).ConfigureAwait(false);
-            string curUrl = dlink;
+            string bdSubPath = !string.IsNullOrEmpty(track.PickCode) && track.PickCode.StartsWith("/") ? track.PickCode : track.Path;
+            string curUrl = await ResolveOriginalDirectUrlAsync(track.Fid, bdSubPath, false, ct).ConfigureAwait(false);
+            if (string.IsNullOrEmpty(curUrl))
+                curUrl = await GetDlinkAsync(track.Fid, bdSubPath, false, ct).ConfigureAwait(false);
             for (int hop = 0; hop <= 5; hop++)
             {
                 using (var req = new HttpRequestMessage(HttpMethod.Get, curUrl))

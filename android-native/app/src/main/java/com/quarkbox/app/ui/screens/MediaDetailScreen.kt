@@ -1143,6 +1143,7 @@ private fun DetailEpisodesAndFiles(
 
 /* ==================== File Detail Viewer Dialog ==================== */
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FileInspectDialog(
     item: MediaItem,
@@ -1154,12 +1155,17 @@ private fun FileInspectDialog(
     val clipboard = LocalClipboardManager.current
     var copied by remember { mutableStateOf(false) }
 
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
         Surface(
             shape = RoundedCornerShape(18.dp),
             color = ObsidianColors.Surface,
             border = BorderStroke(1.dp, ObsidianColors.Border),
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .widthIn(max = 520.dp)
         ) {
             Column(
                 modifier = Modifier
@@ -1185,9 +1191,9 @@ private fun FileInspectDialog(
                 Text("规格：$metaParts", color = ObsidianColors.TextMuted, style = MaterialTheme.typography.labelMedium)
 
                 Spacer(Modifier.height(6.dp))
-                Row(
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     OutlinedButton(
@@ -1197,19 +1203,19 @@ private fun FileInspectDialog(
                         },
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(1.dp, ObsidianColors.Border),
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 10.dp),
-                        modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
                     ) {
                         Icon(Icons.Rounded.ContentCopy, null, modifier = Modifier.size(15.dp), tint = ObsidianColors.TextPrimary)
-                        Spacer(Modifier.width(3.dp))
+                        Spacer(Modifier.width(4.dp))
                         Text(if (copied) "已复制" else "复制名", color = ObsidianColors.TextPrimary, maxLines = 1, softWrap = false, fontSize = 12.sp)
                     }
                     OutlinedButton(
                         onClick = onPlayExternal,
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.5f)),
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 10.dp),
-                        modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
                     ) {
                         Text("外部播", color = ObsidianColors.AmberBright, maxLines = 1, softWrap = false, fontSize = 12.sp)
                     }
@@ -1217,8 +1223,8 @@ private fun FileInspectDialog(
                         onClick = onPlay,
                         colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Amber, contentColor = ObsidianColors.OnAmber),
                         shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 10.dp),
-                        modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
                     ) {
                         Text("播放", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, fontSize = 12.sp)
                     }
@@ -1615,12 +1621,19 @@ private fun MetadataRematchDialog(
                                     onClick = {
                                         submit(r.id) {
                                             val base = item.copy(kind = kind, category = category, manualLocked = true)
-                                            metadataService.applySearchResult(base, r)
-                                                .copy(
-                                                    kind = kind,
-                                                    category = category.ifBlank { if (kind == "tv") "tv" else "movie" },
-                                                    manualLocked = true
-                                                )
+                                            val applied = metadataService.applySearchResult(base, r)
+                                            val keptCover = importedLocalPath.ifBlank { applied.coverLocal }
+                                            applied.copy(
+                                                kind = kind,
+                                                category = category.ifBlank { if (kind == "tv") "tv" else "movie" },
+                                                coverLocal = keptCover,
+                                                coverRemote = if (importedLocalPath.isNotBlank()) "" else applied.coverRemote,
+                                                meta = if (importedLocalPath.isNotBlank()) {
+                                                    applied.meta?.copy(coverLocal = importedLocalPath, coverUrl = "")
+                                                } else applied.meta,
+                                                manualLocked = true,
+                                                updatedAt = System.currentTimeMillis()
+                                            )
                                         }
                                     },
                                     shape = RoundedCornerShape(12.dp),

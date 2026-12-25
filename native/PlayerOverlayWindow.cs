@@ -96,6 +96,12 @@ namespace QuarkBoxNative
         private readonly Border _toastPill;
         private readonly TranslateTransform _toastTx;
         private readonly TextBlock _toastText;
+        private readonly Border _skipPromptCard;
+        private readonly TextBlock _skipPromptTitle;
+        private readonly TextBlock _skipPromptSub;
+        private readonly Button _skipPrimaryBtn;
+        private readonly Button _skipSecondaryBtn;
+        private readonly Button _skipCloseBtn;
         private readonly Border _loadingOverlay;
         private readonly TextBlock _loadingText;
         private readonly Border _errorOverlay;
@@ -159,7 +165,24 @@ namespace QuarkBoxNative
         private int _activeSeason = 1;
         private bool _uiVisible = true;
         private DateTime _lastClickAt = DateTime.MinValue;
+        private bool _isLoadingMedia = false;
+        private bool _awaitingMediaStart = false;
+        private long _lastSkipTickMs = 0;
         private bool _eofHandled;
+
+        // Skip intro / outro state (reset per episode/file)
+        private List<VideoChapter> _skipChapters = new List<VideoChapter>();
+        private bool _skipChaptersLoaded;
+        private int _skipChaptersRetryCount;
+        private ResolvedSkipPlan _skipPlan;
+        private bool _introHandledForFid;
+        private bool _outroHandledForFid;
+        private bool _startedPastIntro;
+        private string _skipPromptMode = ""; // "" | "intro" | "undo" | "outro"
+        private long _skipPromptShownAtMs;
+        private long _skipUndoExpiresAtMs;
+        private int _outroCountdown = -1;
+        private long _outroCountdownTickAtMs;
 
         public PlayerOverlayWindow(
             Window owner,
@@ -593,7 +616,69 @@ namespace QuarkBoxNative
             };
             _toastText = new TextBlock { FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = CinemaTheme.Accent2Brush };
             _toastPill.Child = _toastText;
-            _root.Children.Add(_toastPill);
+
+            /* ---------------- BOTTOM-LEFT SKIP INTRO / OUTRO POPUP ---------------- */
+            _skipPromptCard = new Border
+            {
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(34, 0, 34, 134),
+                CornerRadius = new CornerRadius(14),
+                Background = new SolidColorBrush(Color.FromArgb(242, 14, 17, 27)),
+                BorderBrush = CinemaTheme.AccentBorderBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(14, 10, 10, 10),
+                Visibility = Visibility.Collapsed,
+                MaxWidth = 520
+            };
+            _skipPromptCard.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; };
+            var skipRow = new Grid { VerticalAlignment = VerticalAlignment.Center };
+            skipRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            skipRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var skipTextStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 14, 0) };
+            _skipPromptTitle = new TextBlock
+            {
+                Text = "是否跳过片头？",
+                FontSize = 13.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = CinemaTheme.TextBrush,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            _skipPromptSub = new TextBlock
+            {
+                Text = "",
+                FontSize = 11.5,
+                Foreground = CinemaTheme.MutedBrush,
+                Margin = new Thickness(0, 2, 0, 0),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            skipTextStack.Children.Add(_skipPromptTitle);
+            skipTextStack.Children.Add(_skipPromptSub);
+            Grid.SetColumn(skipTextStack, 0);
+            skipRow.Children.Add(skipTextStack);
+
+            var skipBtnStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _skipPrimaryBtn = CinemaTheme.CreateIvoryButton("跳过片头", null, 30, 12.5);
+            _skipPrimaryBtn.Padding = new Thickness(12, 0, 12, 0);
+            _skipPrimaryBtn.Margin = new Thickness(0, 0, 8, 0);
+            _skipPrimaryBtn.Click += delegate { HandleSkipPrimaryAction(); };
+            skipBtnStack.Children.Add(_skipPrimaryBtn);
+
+            _skipSecondaryBtn = CinemaTheme.CreateGlassButton("自动跳过", null, 30, 12);
+            _skipSecondaryBtn.Padding = new Thickness(10, 0, 10, 0);
+            _skipSecondaryBtn.Margin = new Thickness(0, 0, 6, 0);
+            _skipSecondaryBtn.Click += delegate { HandleSkipSecondaryAction(); };
+            skipBtnStack.Children.Add(_skipSecondaryBtn);
+
+            _skipCloseBtn = CinemaTheme.CreateIconButton("close", 28, 13);
+            _skipCloseBtn.ToolTip = "关闭提示";
+            _skipCloseBtn.Click += delegate { DismissSkipPrompt(true); };
+            skipBtnStack.Children.Add(_skipCloseBtn);
+
+            Grid.SetColumn(skipBtnStack, 1);
+            skipRow.Children.Add(skipBtnStack);
+
+            _skipPromptCard.Child = skipRow;
 
             /* ---------------- SIGNATURE FLOATING CINEMA GLASS DOCK ---------------- */
             _bottomBarTx = new TranslateTransform(0, 0);
@@ -844,6 +929,8 @@ namespace QuarkBoxNative
             _bottomBar.Margin = new Thickness(26, 0, 26, 20);
             _bottomArea.Children.Add(_bottomBar);
             _root.Children.Add(_bottomArea);
+            _root.Children.Add(_toastPill);
+            _root.Children.Add(_skipPromptCard);
 
             /* ---------------- POPUP BACKDROP & ANIMATED CONTAINER ---------------- */
             _popupBackdrop = new Border
@@ -1216,8 +1303,12 @@ namespace QuarkBoxNative
             _subtitleRevision++;
             ApplySubPosition();
             _eofHandled = false;
+            _isLoadingMedia = true;
+            _awaitingMediaStart = true;
             _lastDuration = 0;
             _lastTimePos = 0;
+            try { _mpv.StopPlayback(); } catch { }
+            ResetSkipState(0);
 
             _titleText.Text = item.DisplayTitle;
             _epText.Text = (item.Kind == "tv" && _file.Episode.HasValue)
@@ -1295,19 +1386,20 @@ namespace QuarkBoxNative
             {
                 if (use115 && _net115 != null)
                 {
+                    string pc115 = (_file != null && !string.IsNullOrEmpty(_file.PickCode)) ? _file.PickCode : refreshFid;
                     refreshCb = async delegate(CancellationToken ct)
                     {
-                        var r = await _net115.GetDownloadUrlWithCookieAsync(refreshFid, true, ct).ConfigureAwait(false);
+                        var r = await _net115.GetDownloadUrlWithCookieAsync(pc115, true, ct).ConfigureAwait(false);
                         return r != null ? r.Item1 : null;
                     };
                     refreshAuthCb = async delegate(CancellationToken ct)
                     {
-                        return await _net115.GetDownloadUrlWithCookieAsync(refreshFid, true, ct).ConfigureAwait(false);
+                        return await _net115.GetDownloadUrlWithCookieAsync(pc115, true, ct).ConfigureAwait(false);
                     };
                 }
                 else if (useBaidu && _baidu != null)
                 {
-                    string bdPath = _file != null ? (!string.IsNullOrEmpty(_file.Path) ? _file.Path : _file.PickCode) : "";
+                    string bdPath = (_file != null && !string.IsNullOrEmpty(_file.PickCode) && _file.PickCode.StartsWith("/")) ? _file.PickCode : (_file != null ? _file.Path : "");
                     refreshCb = async delegate(CancellationToken ct)
                     {
                         try
@@ -1768,6 +1860,8 @@ namespace QuarkBoxNative
         private async void ReloadCurrentAsync(bool forceRefresh)
         {
             int gen = ++_loadGeneration;
+            _isLoadingMedia = true;
+            _awaitingMediaStart = true;
             _errorOverlay.Visibility = Visibility.Collapsed;
             ShowLoading(Is115Current() ? "正在从 115 获取高清视频流…" : (IsBaiduCurrent() ? "正在从百度网盘获取高清视频流…" : "正在获取高清视频流…"));
 
@@ -1776,12 +1870,13 @@ namespace QuarkBoxNative
                 string prefRes = _store.GetPrefStr("quality", "auto");
                 if (Is115Current() && _net115 != null)
                 {
-                    _streamInfo = await _net115.GetPlayStreamAsync(_file.Fid, prefRes, forceRefresh);
+                    string pc115 = !string.IsNullOrEmpty(_file.PickCode) ? _file.PickCode : _file.Fid;
+                    _streamInfo = await _net115.GetPlayStreamAsync(pc115, prefRes, forceRefresh);
                     if (gen != _loadGeneration) return;
                 }
                 else if (IsBaiduCurrent() && _baidu != null)
                 {
-                    string bdPath = !string.IsNullOrEmpty(_file.Path) ? _file.Path : _file.PickCode;
+                    string bdPath = (!string.IsNullOrEmpty(_file.PickCode) && _file.PickCode.StartsWith("/")) ? _file.PickCode : _file.Path;
                     _streamInfo = await _baidu.GetPlayStreamAsync(_file.Fid, bdPath, prefRes, forceRefresh);
                     if (gen != _loadGeneration) return;
                 }
@@ -1822,6 +1917,7 @@ namespace QuarkBoxNative
                     startSec = saved.Time;
                     ShowToast("已从 " + FmtTime(startSec) + " 继续播放");
                 }
+                ResetSkipState(startSec);
 
                 ApplyHeadersForCurrentVariant();
                 _mpv.SetVolume(_volume);
@@ -1843,7 +1939,9 @@ namespace QuarkBoxNative
                 PrepareSubtitleForStream();
                 string playUrl = ResolvePlayableUrl(_currentVariant);
                 CommitActiveProxyUrl();
+                _awaitingMediaStart = true;
                 _mpv.LoadMedia(playUrl, startSec);
+                _isLoadingMedia = false;
 
                 // Priority (1) Embedded soft track -> (2) Explicit cloud folder sub -> (3) Hardsub check -> (4) Online fallback
                 await EnsureBestEmbeddedSubtitleAsync(gen);
@@ -1851,6 +1949,8 @@ namespace QuarkBoxNative
             catch (Exception ex)
             {
                 if (gen != _loadGeneration) return;
+                _isLoadingMedia = false;
+                _awaitingMediaStart = false;
                 HideLoading();
                 ShowError(ex.Message);
             }
@@ -1935,15 +2035,17 @@ namespace QuarkBoxNative
             ShowLoading("正在切换至 " + target.DisplayLabel + "…");
 
             int gen = ++_loadGeneration;
+            _skipChaptersLoaded = false;
+            _skipChaptersRetryCount = 0;
             try
             {
                 // Refresh URL if close to expiry
                 if (_streamInfo.ExpiresAt - JsonHelper.NowMs() < 60000)
                 {
                     if (Is115Current() && _net115 != null)
-                        _streamInfo = await _net115.GetPlayStreamAsync(_file.Fid, target.Resolution, true);
+                        _streamInfo = await _net115.GetPlayStreamAsync(!string.IsNullOrEmpty(_file.PickCode) ? _file.PickCode : _file.Fid, target.Resolution, true);
                     else if (IsBaiduCurrent() && _baidu != null)
-                        _streamInfo = await _baidu.GetPlayStreamAsync(_file.Fid, !string.IsNullOrEmpty(_file.Path) ? _file.Path : _file.PickCode, target.Resolution, true);
+                        _streamInfo = await _baidu.GetPlayStreamAsync(_file.Fid, (!string.IsNullOrEmpty(_file.PickCode) && _file.PickCode.StartsWith("/")) ? _file.PickCode : _file.Path, target.Resolution, true);
                     else
                         _streamInfo = await _quark.GetTranscodeStreamAsync(_file.Fid, target.Resolution, true);
                     if (gen != _loadGeneration) return;
@@ -2068,6 +2170,20 @@ namespace QuarkBoxNative
             double cache = _mpv.GetCacheEnd();
             bool paused = _mpv.GetPaused();
             bool buffering = _mpv.IsBuffering();
+            bool eofNow = _mpv.IsEofReached();
+
+            if (_isLoadingMedia || _awaitingMediaStart)
+            {
+                if (!_isLoadingMedia && dur > 0 && !eofNow)
+                {
+                    _awaitingMediaStart = false;
+                }
+                else
+                {
+                    _playBtn.Content = CinemaTheme.MakeIcon(paused ? "play" : "pause", 22, CinemaTheme.TextBrush);
+                    return;
+                }
+            }
 
             if (dur > 0)
             {
@@ -2136,10 +2252,14 @@ namespace QuarkBoxNative
                 _store.SaveProgress(_item.Id, _file.Fid, pos, _lastDuration);
             }
 
+            // Skip intro / outro engine
+            UpdateSkipIntroOutroTick(pos, _lastDuration, now);
+
             // Auto advance next episode on EOF
-            if (_mpv.IsEofReached() && !_eofHandled && _lastDuration > 10)
+            if (eofNow && !_eofHandled && _lastDuration > 10)
             {
                 _eofHandled = true;
+                HideSkipPrompt();
                 SaveProgressNow();
                 var next = GetAdjacentEpisode(1);
                 if (next != null)
@@ -2898,6 +3018,483 @@ namespace QuarkBoxNative
                 ToggleStatsOverlay();
                 OpenPopup("settings");
             });
+
+            AddSkipSettingsSection();
+        }
+
+        private void AddSkipSettingsSection()
+        {
+            if (_item == null) return;
+            _popupContent.Children.Add(new Border { Height = 1, Background = CinemaTheme.LineBrush, Margin = new Thickness(4, 6, 4, 8) });
+            _popupContent.Children.Add(new TextBlock
+            {
+                Text = "跳过片头片尾",
+                FontSize = 11.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = CinemaTheme.Muted2Brush,
+                Margin = new Thickness(10, 0, 10, 4)
+            });
+
+            AddPopupItem("自动跳过片头片尾", _store.Config.AutoSkipIntroOutro ? "已开启" : "已关闭", _store.Config.AutoSkipIntroOutro, delegate
+            {
+                _store.Config.AutoSkipIntroOutro = !_store.Config.AutoSkipIntroOutro;
+                _store.SaveConfig();
+                RecomputeSkipPlan();
+                ShowToast(_store.Config.AutoSkipIntroOutro ? "已开启自动跳过片头片尾" : "已关闭自动跳过片头片尾");
+                OpenPopup("settings");
+            });
+
+            AddPopupItem("左下角跳过片头提示", _store.Config.SkipIntroPrompt ? "已开启" : "已关闭", _store.Config.SkipIntroPrompt, delegate
+            {
+                _store.Config.SkipIntroPrompt = !_store.Config.SkipIntroPrompt;
+                _store.SaveConfig();
+                ShowToast(_store.Config.SkipIntroPrompt ? "已开启左下角跳过提示" : "已关闭左下角跳过提示");
+                OpenPopup("settings");
+            });
+
+            RecomputeSkipPlan();
+            MediaSkipRule rule = _store.GetMediaSkipRule(_item.Id);
+            int curIntroVal = rule != null ? rule.IntroSec : -1;
+            int curOutroVal = rule != null ? rule.OutroSec : -1;
+            double dispIntro = (_skipPlan != null && _skipPlan.IntroEndSec > 0) ? _skipPlan.IntroEndSec : 0;
+            double dispOutro = (_skipPlan != null && _skipPlan.OutroDurationSec > 0) ? _skipPlan.OutroDurationSec : 0;
+            string introSrc = _skipPlan != null ? SkipIntroHelper.SourceLabel(_skipPlan.IntroSource) : "已关闭";
+            string outroSrc = _skipPlan != null ? SkipIntroHelper.SourceLabel(_skipPlan.OutroSource) : "已关闭";
+
+            _popupContent.Children.Add(BuildSkipAdjustRow(
+                "本片片头",
+                SkipIntroHelper.FormatDuration(dispIntro) + " · " + introSrc,
+                delegate
+                {
+                    int baseVal = curIntroVal >= 0 ? curIntroVal : (int)Math.Round(dispIntro);
+                    UpdateCurrentMediaSkipRule(Math.Max(0, baseVal - 10), curOutroVal);
+                },
+                delegate
+                {
+                    int baseVal = curIntroVal >= 0 ? curIntroVal : (int)Math.Round(dispIntro);
+                    UpdateCurrentMediaSkipRule(Math.Min(600, baseVal + 10), curOutroVal);
+                },
+                delegate
+                {
+                    int posSec = (int)Math.Round(Math.Max(0, _lastTimePos));
+                    if (posSec > 0 && posSec < 10)
+                    {
+                        ShowToast("片头时长不足 10 秒，将视为关闭片头跳过");
+                        UpdateCurrentMediaSkipRule(0, curOutroVal);
+                        return;
+                    }
+                    if (_lastDuration > 0 && posSec > _lastDuration - 120)
+                    {
+                        ShowToast("当前位置过于接近片尾，请重新定位后再设置");
+                        return;
+                    }
+                    UpdateCurrentMediaSkipRule(Math.Min(600, posSec), curOutroVal);
+                }));
+
+            _popupContent.Children.Add(BuildSkipAdjustRow(
+                "本片片尾",
+                SkipIntroHelper.FormatDuration(dispOutro) + " · " + outroSrc,
+                delegate
+                {
+                    int baseVal = curOutroVal >= 0 ? curOutroVal : (int)Math.Round(dispOutro);
+                    UpdateCurrentMediaSkipRule(curIntroVal, Math.Max(0, baseVal - 10));
+                },
+                delegate
+                {
+                    int baseVal = curOutroVal >= 0 ? curOutroVal : (int)Math.Round(dispOutro);
+                    UpdateCurrentMediaSkipRule(curIntroVal, Math.Min(600, baseVal + 10));
+                },
+                delegate
+                {
+                    if (_lastDuration <= 0) { ShowToast("尚未获取到视频总时长"); return; }
+                    int remSec = (int)Math.Round(Math.Max(0, _lastDuration - _lastTimePos));
+                    if (remSec > 0 && remSec < 10)
+                    {
+                        ShowToast("剩余片尾不足 10 秒，将视为关闭片尾跳过");
+                        UpdateCurrentMediaSkipRule(curIntroVal, 0);
+                        return;
+                    }
+                    if (_lastDuration < remSec + 180)
+                    {
+                        ShowToast("片尾时长过长，请靠近片尾后再设置");
+                        return;
+                    }
+                    UpdateCurrentMediaSkipRule(curIntroVal, Math.Min(600, remSec));
+                }));
+
+            if (rule != null)
+            {
+                var resetSkipBtn = CinemaTheme.CreateGlassButton("恢复默认片头片尾规则", null, 28, 11.5);
+                resetSkipBtn.Margin = new Thickness(8, 4, 8, 4);
+                resetSkipBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
+                resetSkipBtn.Click += delegate
+                {
+                    _store.ClearMediaSkipRule(_item.Id);
+                    RecomputeSkipPlan();
+                    if (_store.Config.AutoCloudSync && _quark != null && _quark.HasCookie())
+                    {
+                        var unusedPush = LibrarySyncService.PushToQuarkCloudAsync(_store, _quark, false);
+                    }
+                    ShowToast("已恢复默认片头片尾规则");
+                    OpenPopup("settings");
+                };
+                _popupContent.Children.Add(resetSkipBtn);
+            }
+        }
+
+        private UIElement BuildSkipAdjustRow(string label, string statusText, Action onMinus, Action onPlus, Action onSetCurrent)
+        {
+            var stack = new StackPanel { Margin = new Thickness(8, 4, 8, 4) };
+            var top = new Grid();
+            top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var lb = new TextBlock { Text = label, FontSize = 12, Foreground = CinemaTheme.TextBrush, FontWeight = FontWeights.SemiBold };
+            var st = new TextBlock { Text = statusText, FontSize = 11, Foreground = CinemaTheme.Accent2Brush, HorizontalAlignment = HorizontalAlignment.Right };
+            Grid.SetColumn(lb, 0);
+            Grid.SetColumn(st, 1);
+            top.Children.Add(lb);
+            top.Children.Add(st);
+            stack.Children.Add(top);
+
+            var btns = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 0) };
+            var bMinus = CinemaTheme.CreateGlassButton("-10s", null, 24, 11);
+            bMinus.Padding = new Thickness(8, 0, 8, 0);
+            bMinus.Margin = new Thickness(0, 0, 6, 0);
+            bMinus.Click += delegate { if (onMinus != null) onMinus(); };
+            var bPlus = CinemaTheme.CreateGlassButton("+10s", null, 24, 11);
+            bPlus.Padding = new Thickness(8, 0, 8, 0);
+            bPlus.Margin = new Thickness(0, 0, 6, 0);
+            bPlus.Click += delegate { if (onPlus != null) onPlus(); };
+            var bCur = CinemaTheme.CreateIvoryButton("设为当前", null, 24, 11);
+            bCur.Padding = new Thickness(10, 0, 10, 0);
+            bCur.Click += delegate { if (onSetCurrent != null) onSetCurrent(); };
+            btns.Children.Add(bMinus);
+            btns.Children.Add(bPlus);
+            btns.Children.Add(bCur);
+            stack.Children.Add(btns);
+            return stack;
+        }
+
+        private void UpdateCurrentMediaSkipRule(int introSec, int outroSec)
+        {
+            if (_item == null) return;
+            _store.SetMediaSkipRule(_item.Id, introSec, outroSec);
+            RecomputeSkipPlan();
+            if (_store.Config.AutoCloudSync && _quark != null && _quark.HasCookie())
+            {
+                var unusedPush = LibrarySyncService.PushToQuarkCloudAsync(_store, _quark, false);
+            }
+            ShowToast("已保存本片片头片尾设置");
+            OpenPopup("settings");
+        }
+
+        private void ResetSkipState(double startSec)
+        {
+            _skipChapters = new List<VideoChapter>();
+            _skipChaptersLoaded = false;
+            _skipChaptersRetryCount = 0;
+            _skipPlan = null;
+            _introHandledForFid = false;
+            _outroHandledForFid = false;
+            _startedPastIntro = startSec > 20.0;
+            _outroCountdown = -1;
+            _outroCountdownTickAtMs = 0;
+            _skipUndoExpiresAtMs = 0;
+            HideSkipPrompt();
+        }
+
+        private void RecomputeSkipPlan()
+        {
+            if (_item == null || _lastDuration <= 10.0) { _skipPlan = null; return; }
+            bool isSeries = string.Equals(_item.Kind, "tv", StringComparison.OrdinalIgnoreCase);
+            if (!isSeries && _item.Files != null && _item.Files.Count > 1)
+            {
+                var epNums = new HashSet<int>();
+                foreach (var f in _item.Files)
+                    if (f != null && f.Episode.HasValue) epNums.Add(f.Episode.Value);
+                if (epNums.Count > 1) isSeries = true;
+            }
+            MediaSkipRule custom = _store.GetMediaSkipRule(_item.Id);
+            _skipPlan = SkipIntroHelper.ResolvePlan(
+                _lastDuration,
+                isSeries,
+                custom,
+                _skipChapters,
+                _store.Config.DefaultIntroSeconds,
+                _store.Config.DefaultOutroSeconds);
+        }
+
+        private void UpdateSkipIntroOutroTick(double pos, double dur, long nowMs)
+        {
+            long deltaMs = (_lastSkipTickMs > 0 && nowMs >= _lastSkipTickMs) ? Math.Min(2000, nowMs - _lastSkipTickMs) : 0;
+            _lastSkipTickMs = nowMs;
+
+            if (_item == null || _file == null || dur <= 10.0 || _eofHandled)
+            {
+                if (_skipPromptMode.Length > 0) HideSkipPrompt();
+                return;
+            }
+
+            if (!_skipChaptersLoaded && _skipChaptersRetryCount < 12)
+            {
+                _skipChaptersRetryCount++;
+                var chs = _mpv.GetChapters();
+                if (chs != null && chs.Count > 0)
+                {
+                    _skipChapters = chs;
+                    _skipChaptersLoaded = true;
+                    _skipPlan = null;
+                }
+            }
+            if (_skipPlan == null) RecomputeSkipPlan();
+            if (_skipPlan == null) return;
+
+            bool paused = _mpv.GetPaused();
+            bool buffering = _mpv.IsBuffering();
+            bool popupOpen = (_popupBackdrop != null && _popupBackdrop.Visibility == Visibility.Visible) || _episodeDrawerOpen;
+            if (paused || buffering || _isDraggingSeek || popupOpen)
+            {
+                if (deltaMs > 0)
+                {
+                    if (_skipPromptMode == "intro") _skipPromptShownAtMs += deltaMs;
+                    else if (_skipPromptMode == "undo") _skipUndoExpiresAtMs += deltaMs;
+                    else if (_skipPromptMode == "outro" && _outroCountdown >= 0) _outroCountdownTickAtMs += deltaMs;
+                }
+                return;
+            }
+
+            if (_skipPlan.IntroEndSec > 0 && pos > _skipPlan.IntroEndSec + 2.0)
+                _startedPastIntro = true;
+
+            // Active undo pill expires after 5s
+            if (_skipPromptMode == "undo")
+            {
+                if (nowMs >= _skipUndoExpiresAtMs) HideSkipPrompt();
+                return;
+            }
+
+            // Active manual intro prompt auto-hides after 15s or past intro
+            if (_skipPromptMode == "intro")
+            {
+                if (pos >= _skipPlan.IntroEndSec - 1.0 || nowMs - _skipPromptShownAtMs >= 15000)
+                {
+                    _introHandledForFid = true;
+                    HideSkipPrompt();
+                }
+                return;
+            }
+
+            // Active outro prompt / countdown
+            if (_skipPromptMode == "outro")
+            {
+                if (pos < _skipPlan.OutroStartSec - 2.0)
+                {
+                    HideSkipPrompt();
+                    return;
+                }
+                if (_outroCountdown >= 0 && (!_store.Config.AutoSkipIntroOutro || !_skipPlan.AllowAutoSkipOutro))
+                {
+                    _outroCountdown = -1;
+                    _skipPromptTitle.Text = "已进入片尾，是否跳过？";
+                    _skipPromptSub.Text = "按 S 立即切换下一集";
+                    SetIvoryBtnText(_skipPrimaryBtn, "下一集");
+                    _skipSecondaryBtn.Visibility = Visibility.Collapsed;
+                }
+                if (_outroCountdown >= 0 && nowMs - _outroCountdownTickAtMs >= 1000)
+                {
+                    _outroCountdown--;
+                    _outroCountdownTickAtMs = nowMs;
+                    if (_outroCountdown <= 0)
+                    {
+                        _outroHandledForFid = true;
+                        HideSkipPrompt();
+                        var next = GetAdjacentEpisode(1);
+                        if (next != null)
+                        {
+                            SaveProgressNow();
+                            OpenMedia(_item, next);
+                        }
+                        return;
+                    }
+                    _skipPromptTitle.Text = "已到达片尾 · " + _outroCountdown + " 秒后自动下一集";
+                }
+                return;
+            }
+
+            // Check auto-skip intro
+            if (SkipIntroHelper.ShouldAutoSkipIntro(
+                _store.Config.AutoSkipIntroOutro, _skipPlan, _introHandledForFid, _startedPastIntro, pos, dur))
+            {
+                _introHandledForFid = true;
+                _mpv.SeekAbsolute(_skipPlan.IntroEndSec);
+                ShowSkipUndoPill(_skipPlan.IntroEndSec, nowMs);
+                return;
+            }
+
+            // Check manual intro prompt
+            if (SkipIntroHelper.ShouldShowIntroPrompt(
+                _store.Config.SkipIntroPrompt, _store.Config.AutoSkipIntroOutro, _skipPlan, _introHandledForFid, _startedPastIntro, pos, dur))
+            {
+                ShowSkipIntroPrompt(_skipPlan, nowMs);
+                return;
+            }
+
+            // Check outro trigger
+            bool hasNext = GetAdjacentEpisode(1) != null;
+            if (SkipIntroHelper.ShouldTriggerOutro(
+                _store.Config.AutoSkipIntroOutro, _store.Config.SkipIntroPrompt, hasNext, _skipPlan, _outroHandledForFid, pos, dur))
+            {
+                bool autoOutro = _store.Config.AutoSkipIntroOutro && _skipPlan.AllowAutoSkipOutro;
+                ShowSkipOutroPrompt(autoOutro, nowMs);
+            }
+        }
+
+        private static void SetIvoryBtnText(Button btn, string text)
+        {
+            btn.Content = new TextBlock
+            {
+                Text = text,
+                FontSize = 12.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = CinemaTheme.DarkTextBrush,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+        }
+
+        private void ShowSkipIntroPrompt(ResolvedSkipPlan plan, long nowMs)
+        {
+            _skipPromptMode = "intro";
+            _skipPromptShownAtMs = nowMs;
+            _outroCountdown = -1;
+            _skipPromptTitle.Text = "是否跳过片头？";
+            string prefix = "";
+            if (plan.IntroSource == "custom") prefix = "本片自定义 · ";
+            else if (plan.IntroSource == "chapter") prefix = "检测到章节 · ";
+            _skipPromptSub.Text = prefix + "跳至 " + SkipIntroHelper.FormatDuration(plan.IntroEndSec) + " · 按 S 跳过";
+            SetIvoryBtnText(_skipPrimaryBtn, "跳过片头");
+            SetPillBtnText(_skipSecondaryBtn, "自动跳过");
+            _skipSecondaryBtn.Visibility = _store.Config.AutoSkipIntroOutro ? Visibility.Collapsed : Visibility.Visible;
+            _skipCloseBtn.Visibility = Visibility.Visible;
+            _skipPromptCard.Visibility = Visibility.Visible;
+            UpdateSkipPromptPosition();
+        }
+
+        private void ShowSkipUndoPill(double targetSec, long nowMs)
+        {
+            _skipPromptMode = "undo";
+            _skipUndoExpiresAtMs = nowMs + 5000;
+            _outroCountdown = -1;
+            _skipPromptTitle.Text = "已自动跳过片头 (" + SkipIntroHelper.FormatDuration(targetSec) + ")";
+            _skipPromptSub.Text = _skipPlan != null ? SkipIntroHelper.SourceLabel(_skipPlan.IntroSource) : "";
+            SetIvoryBtnText(_skipPrimaryBtn, "返回片头");
+            _skipSecondaryBtn.Visibility = Visibility.Collapsed;
+            _skipCloseBtn.Visibility = Visibility.Visible;
+            _skipPromptCard.Visibility = Visibility.Visible;
+            UpdateSkipPromptPosition();
+        }
+
+        private void ShowSkipOutroPrompt(bool autoCountdown, long nowMs)
+        {
+            _skipPromptMode = "outro";
+            _skipPromptShownAtMs = nowMs;
+            if (autoCountdown)
+            {
+                _outroCountdown = 3;
+                _outroCountdownTickAtMs = nowMs;
+                _skipPromptTitle.Text = "已到达片尾 · 3 秒后自动下一集";
+                _skipPromptSub.Text = "取消后本集不再自动跳转";
+                SetIvoryBtnText(_skipPrimaryBtn, "立即下一集");
+                SetPillBtnText(_skipSecondaryBtn, "留在当前");
+                _skipSecondaryBtn.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                _outroCountdown = -1;
+                _skipPromptTitle.Text = "已进入片尾，是否跳过？";
+                _skipPromptSub.Text = "按 S 立即切换下一集";
+                SetIvoryBtnText(_skipPrimaryBtn, "下一集");
+                _skipSecondaryBtn.Visibility = Visibility.Collapsed;
+            }
+            _skipCloseBtn.Visibility = Visibility.Visible;
+            _skipPromptCard.Visibility = Visibility.Visible;
+            UpdateSkipPromptPosition();
+        }
+
+        private void HideSkipPrompt()
+        {
+            _skipPromptMode = "";
+            _outroCountdown = -1;
+            if (_skipPromptCard != null) _skipPromptCard.Visibility = Visibility.Collapsed;
+            UpdateSkipPromptPosition();
+        }
+
+        private void DismissSkipPrompt(bool markHandled)
+        {
+            if (markHandled)
+            {
+                if (_skipPromptMode == "intro") _introHandledForFid = true;
+                else if (_skipPromptMode == "outro") _outroHandledForFid = true;
+            }
+            HideSkipPrompt();
+        }
+
+        private void HandleSkipPrimaryAction()
+        {
+            if (_skipPromptMode == "intro" && _skipPlan != null)
+            {
+                _introHandledForFid = true;
+                double target = _skipPlan.IntroEndSec;
+                HideSkipPrompt();
+                _mpv.SeekAbsolute(target);
+                ShowToast("已跳过片头 (" + SkipIntroHelper.FormatDuration(target) + ")");
+            }
+            else if (_skipPromptMode == "undo" && _skipPlan != null)
+            {
+                double back = _skipPlan.IntroStartSec;
+                _introHandledForFid = true;
+                HideSkipPrompt();
+                _mpv.SeekAbsolute(back);
+            }
+            else if (_skipPromptMode == "outro")
+            {
+                _outroHandledForFid = true;
+                HideSkipPrompt();
+                var next = GetAdjacentEpisode(1);
+                if (next != null)
+                {
+                    SaveProgressNow();
+                    OpenMedia(_item, next);
+                }
+            }
+        }
+
+        private void HandleSkipSecondaryAction()
+        {
+            if (_skipPromptMode == "intro" && _skipPlan != null)
+            {
+                _store.Config.AutoSkipIntroOutro = true;
+                _store.SaveConfig();
+                _introHandledForFid = true;
+                double target = _skipPlan.IntroEndSec;
+                HideSkipPrompt();
+                _mpv.SeekAbsolute(target);
+                ShowToast("已开启自动跳过片头片尾，并跳至 " + SkipIntroHelper.FormatDuration(target));
+            }
+            else if (_skipPromptMode == "outro")
+            {
+                _outroHandledForFid = true;
+                HideSkipPrompt();
+                ShowToast("已取消自动跳转下一集");
+            }
+        }
+
+        private void UpdateSkipPromptPosition()
+        {
+            if (_skipPromptCard == null || _toastPill == null) return;
+            bool skipVisible = _skipPromptCard.Visibility == Visibility.Visible;
+            double baseBottom = _uiVisible ? 134.0 : 34.0;
+            _skipPromptCard.Margin = new Thickness(34, 0, 0, baseBottom);
+            _toastPill.Margin = new Thickness(34, 0, 0, skipVisible ? (baseBottom + 74.0) : baseBottom);
         }
 
         private UIElement BuildEqSliderRow(string label, double initialVal, Action<double> onChanged)
@@ -3433,6 +4030,13 @@ namespace QuarkBoxNative
                     e.Handled = true;
                     ToggleStatsOverlay();
                     break;
+                case Key.S:
+                    if (_skipPromptMode == "intro" || _skipPromptMode == "outro")
+                    {
+                        e.Handled = true;
+                        HandleSkipPrimaryAction();
+                    }
+                    break;
             }
         }
 
@@ -3488,6 +4092,9 @@ namespace QuarkBoxNative
         public void ClosePlayer()
         {
             _loadGeneration++;
+            _isLoadingMedia = false;
+            _awaitingMediaStart = false;
+            HideSkipPrompt();
             SaveProgressNow();
             _pollTimer.Stop();
             _hideTimer.Stop();
@@ -3516,6 +4123,7 @@ namespace QuarkBoxNative
             if (_uiVisible == visible) return;
             _uiVisible = visible;
             LayoutSubDragZone();
+            UpdateSkipPromptPosition();
             _topBar.IsHitTestVisible = visible;
             _bottomArea.IsHitTestVisible = visible;
             var dur = TimeSpan.FromMilliseconds(visible ? 240 : 320);

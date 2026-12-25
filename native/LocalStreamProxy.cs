@@ -81,7 +81,16 @@ namespace QuarkBoxNative
                         int bufOff = from - chunkRelPos;
                         if (writeCount > 0 && bufOff >= 0 && bufOff + writeCount <= buf.Length)
                         {
-                            await Net.WriteAsync(buf, bufOff, writeCount, ct).ConfigureAwait(false);
+                            // Bound direct pass-through write so a full/paused player socket never stalls the upstream fetch!
+                            var writeTask = Net.WriteAsync(buf, bufOff, writeCount, ct);
+                            var done = await Task.WhenAny(writeTask, Task.Delay(1500, ct)).ConfigureAwait(false);
+                            if (done != writeTask)
+                            {
+                                Aborted = true;
+                                Active = false;
+                                return;
+                            }
+                            await writeTask.ConfigureAwait(false);
                             CommittedOffset = endAvail;
                         }
                     }
@@ -148,6 +157,8 @@ namespace QuarkBoxNative
             public readonly Dictionary<long, byte[]> Chunks = new Dictionary<long, byte[]>();
             public readonly Dictionary<long, InFlightItem> InFlight = new Dictionary<long, InFlightItem>();
             public readonly LinkedList<long> Lru = new LinkedList<long>();
+            public readonly HashSet<long> SpooledChunks = new HashSet<long>();
+            public readonly LinkedList<long> SpoolLru = new LinkedList<long>();
             public readonly CancellationTokenSource Cts = new CancellationTokenSource();
         }
 
@@ -237,15 +248,56 @@ namespace QuarkBoxNative
         private void WriteChunkToSpool(StreamEntry entry, long chunkIdx, byte[] data)
         {
             if (entry == null || data == null || data.Length == 0) return;
-            if (entry.DiskSpoolBytes + data.Length > MAX_DISK_SPOOL_PER_STREAM) return;
             try
             {
                 if (!HasEnoughDiskSpace()) return;
                 Directory.CreateDirectory(DiskSpoolDir);
                 string p = SpoolPath(entry.Token, chunkIdx);
-                if (File.Exists(p)) return;
-                File.WriteAllBytes(p, data);
-                Interlocked.Add(ref entry.DiskSpoolBytes, data.Length);
+                lock (entry.CacheLock)
+                {
+                    if (entry.SpooledChunks.Contains(chunkIdx)) return;
+                    // Evict oldest out-of-window spool entries instead of disabling spooling forever
+                    while (entry.DiskSpoolBytes + data.Length > MAX_DISK_SPOOL_PER_STREAM && entry.SpoolLru.First != null)
+                    {
+                        var node = entry.SpoolLru.First;
+                        long victim = node.Value;
+                        var scan = entry.SpoolLru.First;
+                        while (scan != null)
+                        {
+                            if (scan.Value < entry.LastReadChunk || scan.Value > entry.LastReadChunk + entry.PrefetchAhead)
+                            {
+                                victim = scan.Value;
+                                node = scan;
+                                break;
+                            }
+                            scan = scan.Next;
+                        }
+                        entry.SpoolLru.Remove(node);
+                        entry.SpooledChunks.Remove(victim);
+                        try
+                        {
+                            string vp = SpoolPath(entry.Token, victim);
+                            if (File.Exists(vp))
+                            {
+                                long flen = new FileInfo(vp).Length;
+                                File.Delete(vp);
+                                Interlocked.Add(ref entry.DiskSpoolBytes, -flen);
+                            }
+                        }
+                        catch { }
+                    }
+                    if (entry.DiskSpoolBytes + data.Length > MAX_DISK_SPOOL_PER_STREAM) return;
+                }
+                if (!File.Exists(p))
+                {
+                    File.WriteAllBytes(p, data);
+                    Interlocked.Add(ref entry.DiskSpoolBytes, data.Length);
+                }
+                lock (entry.CacheLock)
+                {
+                    if (entry.SpooledChunks.Add(chunkIdx))
+                        entry.SpoolLru.AddLast(chunkIdx);
+                }
             }
             catch { }
         }
@@ -359,6 +411,18 @@ namespace QuarkBoxNative
             }
         }
 
+        private static bool IsBaiduStreamUrl(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return false;
+            try
+            {
+                string host = new Uri(url).Host.ToLowerInvariant();
+                return host == "baidu.com" || host.EndsWith(".baidu.com") ||
+                       host == "baidupcs.com" || host.EndsWith(".baidupcs.com");
+            }
+            catch { return false; }
+        }
+
         public string RegisterStream(
             string remoteUrl,
             string cookie,
@@ -377,6 +441,7 @@ namespace QuarkBoxNative
             string cleanExt = string.IsNullOrWhiteSpace(ext) ? "mkv" : ext.Trim().TrimStart('.').ToLowerInvariant();
             if (cleanExt.Length > 6) cleanExt = "mkv";
             bool isLarge = knownSize > 2L * 1024L * 1024L * 1024L;
+            bool isBaidu = IsBaiduStreamUrl(remoteUrl);
             string token = Guid.NewGuid().ToString("N").Substring(0, 14);
             long nowMs = JsonHelper.NowMs();
             var entry = new StreamEntry
@@ -390,8 +455,8 @@ namespace QuarkBoxNative
                 Ext = cleanExt,
                 ContentType = GuessContentType(cleanExt),
                 TotalSize = knownSize > 0 ? knownSize : -1,
-                PrefetchAhead = isLarge ? LARGE_PREFETCH_AHEAD : DEFAULT_PREFETCH_AHEAD,
-                ActiveConcurrency = isLarge ? LARGE_CONCURRENCY : BASE_CONCURRENCY,
+                PrefetchAhead = isBaidu ? 24 : (isLarge ? LARGE_PREFETCH_AHEAD : DEFAULT_PREFETCH_AHEAD),
+                ActiveConcurrency = isBaidu ? 3 : (isLarge ? LARGE_CONCURRENCY : BASE_CONCURRENCY),
                 RefreshUrl = refreshUrl,
                 RefreshAuth = refreshAuth,
                 CreatedAtMs = nowMs,
@@ -623,8 +688,9 @@ namespace QuarkBoxNative
                             }
                             if (entry.TotalSize <= 0) entry.TotalSize = headBytes.Length;
                             bool isLarge = entry.TotalSize > 2L * 1024L * 1024L * 1024L;
-                            entry.PrefetchAhead = isLarge ? LARGE_PREFETCH_AHEAD : DEFAULT_PREFETCH_AHEAD;
-                            entry.ActiveConcurrency = isLarge ? LARGE_CONCURRENCY : BASE_CONCURRENCY;
+                            bool isBaidu = IsBaiduStreamUrl(entry.RemoteUrl);
+                            entry.PrefetchAhead = isBaidu ? 24 : (isLarge ? LARGE_PREFETCH_AHEAD : DEFAULT_PREFETCH_AHEAD);
+                            entry.ActiveConcurrency = isBaidu ? 3 : (isLarge ? LARGE_CONCURRENCY : BASE_CONCURRENCY);
                             lock (entry.CacheLock) { entry.HeaderCache = headBytes; }
                             _preferProxy = useProxy;
                             entry.LastAccessMs = JsonHelper.NowMs();
@@ -1032,7 +1098,9 @@ namespace QuarkBoxNative
                             int maxRelPos = (int)Math.Min(chunkEndByte - (chunkIdx * CHUNK_SIZE) + 1, (rangeEnd - (chunkIdx * CHUNK_SIZE)) + 1);
                             var sink = new ChunkStreamSink(net, offsetInChunk, maxRelPos);
 
-                            byte[] chunkData = await GetOrFetchChunkAsync(entry, chunkIdx, true, sink, ct).ConfigureAwait(false);
+                            Task<byte[]> fetchTask = GetOrFetchChunkAsync(entry, chunkIdx, true, sink, ct);
+                            Task waited = await Task.WhenAny(fetchTask, Task.Delay(45000, ct)).ConfigureAwait(false);
+                            byte[] chunkData = waited == fetchTask ? await fetchTask.ConfigureAwait(false) : null;
                             int writtenUpTo = await sink.FinishAsync().ConfigureAwait(false);
                             if (sink.Aborted) break;
 
@@ -1430,7 +1498,7 @@ namespace QuarkBoxNative
                 bool needed = false;
                 lock (entry.CacheLock)
                 {
-                    if (!entry.Chunks.ContainsKey(idx) && !entry.InFlight.ContainsKey(idx) && entry.InFlight.Count < conc)
+                    if (!entry.Chunks.ContainsKey(idx) && !entry.SpooledChunks.Contains(idx) && !entry.InFlight.ContainsKey(idx) && entry.InFlight.Count < conc)
                         needed = true;
                 }
                 if (needed)
@@ -1609,8 +1677,8 @@ namespace QuarkBoxNative
                 if (!itemCts.IsCancellationRequested)
                 {
                     StoreChunkInCache(entry, chunkIdx, selfItem, data);
-                    if (data != null && data.Length > 0)
-                        TriggerPrefetch(entry, chunkIdx);
+                    if (data != null && data.Length > 0 && entry.LastReadChunk >= 0)
+                        TriggerPrefetch(entry, entry.LastReadChunk);
                 }
                 else
                 {
@@ -1956,10 +2024,11 @@ namespace QuarkBoxNative
                             long nowMs = JsonHelper.NowMs();
                             long waitUntil = entry.BackoffUntilMs;
                             if (waitUntil > nowMs)
-                                delayMs = (int)Math.Min(waitUntil - nowMs, 30000);
+                                delayMs = (int)Math.Min(waitUntil - nowMs, isPriorityOrHedge ? 4000 : 30000);
                             else
                                 delayMs = NextJitter(800, 1800);
                             delayMs += NextJitter(200, 1200);
+                            if (isPriorityOrHedge && delayMs > 4500) delayMs = 4500;
                         }
                         else if (attempt > 0)
                         {

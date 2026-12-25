@@ -103,6 +103,13 @@ namespace QuarkBoxNative
                 var videos = new List<QuarkFileEntry>();
                 var subs = new List<QuarkFileEntry>();
                 var visited = new HashSet<string>();
+                HashSet<string> deletedFids;
+                lock (_store.ConfigLock)
+                {
+                    deletedFids = _store.Config != null && _store.Config.DeletedMediaFids != null
+                        ? new HashSet<string>(_store.Config.DeletedMediaFids.Keys, StringComparer.OrdinalIgnoreCase)
+                        : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                }
 
                 foreach (var root in useRoots)
                 {
@@ -120,7 +127,7 @@ namespace QuarkBoxNative
                     {
                         if (_quark == null || !_quark.HasCookie()) continue;
                     }
-                    await WalkDirAsync(prov, root.Fid, root.Path == "/" ? "" : root.Path.TrimEnd('/'), visited, videos, subs, ct).ConfigureAwait(false);
+                    await WalkDirAsync(prov, root.Fid, root.Path == "/" ? "" : root.Path.TrimEnd('/'), visited, deletedFids, videos, subs, ct).ConfigureAwait(false);
                 }
 
                 State.Phase = "parsing";
@@ -134,35 +141,52 @@ namespace QuarkBoxNative
                 int noiseCount = grpRes.FilteredNoiseCount;
 
                 // Self-healing metadata preservation + 100% permanent protection for ManualLocked items!
+                var oldById = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
                 var oldByKey = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
                 var oldLockedByFid = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
                 lock (_store.LibraryLock)
                 {
                 foreach (var old in _store.Library)
                 {
+                    if (!string.IsNullOrEmpty(old.Id)) oldById[old.Id] = old;
                     if (!string.IsNullOrEmpty(old.Key)) oldByKey[old.Key] = old;
                     if (old.ManualLocked && old.Files != null)
                     {
                         foreach (var of in old.Files)
-                            if (!string.IsNullOrEmpty(of.Fid)) oldLockedByFid[of.Fid] = old;
+                        {
+                            if (of == null || string.IsNullOrEmpty(of.Fid)) continue;
+                            oldLockedByFid[NormalizeProvider(of.Provider) + ":" + of.Fid] = old;
+                            if (!oldLockedByFid.ContainsKey(of.Fid)) oldLockedByFid[of.Fid] = old;
+                        }
                     }
                 }
                 }
                 foreach (var item in grouped)
                 {
                     MediaItem prev = null;
-                    if (item.Files != null)
+                    if (!string.IsNullOrEmpty(item.Id)) oldById.TryGetValue(item.Id, out prev);
+                    if (prev == null || !prev.ManualLocked)
                     {
-                        foreach (var nf in item.Files)
+                        if (item.Files != null)
                         {
-                            if (!string.IsNullOrEmpty(nf.Fid) && oldLockedByFid.TryGetValue(nf.Fid, out prev))
-                                break;
+                            foreach (var nf in item.Files)
+                            {
+                                if (nf == null || string.IsNullOrEmpty(nf.Fid)) continue;
+                                MediaItem lockedHit;
+                                if (oldLockedByFid.TryGetValue(NormalizeProvider(nf.Provider) + ":" + nf.Fid, out lockedHit) ||
+                                    oldLockedByFid.TryGetValue(nf.Fid, out lockedHit))
+                                {
+                                    prev = lockedHit;
+                                    break;
+                                }
+                            }
                         }
                     }
                     if (prev == null) oldByKey.TryGetValue(item.Key, out prev);
 
                     if (prev != null && prev.ManualLocked)
                     {
+                        if (!string.IsNullOrEmpty(prev.Id)) item.Id = prev.Id;
                         item.ManualLocked = true;
                         if (!string.IsNullOrWhiteSpace(prev.Title)) item.Title = prev.Title;
                         if (prev.Year.HasValue) item.Year = prev.Year;
@@ -171,6 +195,8 @@ namespace QuarkBoxNative
                         item.Meta = prev.Meta;
                         item.Cover = prev.Cover;
                         item.CoverRemote = prev.CoverRemote;
+                        if (prev.UpdatedAt > 0) item.UpdatedAt = prev.UpdatedAt;
+                        if (prev.AddedAt > 0) item.AddedAt = prev.AddedAt;
                     }
                     else if (prev != null && prev.Meta != null &&
                         MetadataService.IsMetaConsistentWithLocal(item, prev.Meta))
@@ -197,6 +223,7 @@ namespace QuarkBoxNative
                     ApplyDuplicatePlatformChoices(grouped, _store.Config.DuplicatePlatformChoices);
                 }
 
+                ReconcileLockedUserEdits(grouped, _store.Library);
                 _store.Library.Clear();
                 _store.Library.AddRange(grouped);
                 }
@@ -756,6 +783,56 @@ namespace QuarkBoxNative
             return false;
         }
 
+        private static void ReconcileLockedUserEdits(List<MediaItem> targetList, List<MediaItem> liveList)
+        {
+            if (targetList == null || liveList == null || liveList.Count == 0) return;
+            var lockedById = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
+            var lockedByFid = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
+            foreach (var live in liveList)
+            {
+                if (live == null || !live.ManualLocked) continue;
+                if (!string.IsNullOrEmpty(live.Id)) lockedById[live.Id] = live;
+                if (live.Files != null)
+                {
+                    foreach (var f in live.Files)
+                    {
+                        if (f == null || string.IsNullOrEmpty(f.Fid)) continue;
+                        lockedByFid[NormalizeProvider(f.Provider) + ":" + f.Fid] = live;
+                    }
+                }
+            }
+            if (lockedById.Count == 0) return;
+            foreach (var it in targetList)
+            {
+                if (it == null) continue;
+                MediaItem fresh = null;
+                if (!string.IsNullOrEmpty(it.Id)) lockedById.TryGetValue(it.Id, out fresh);
+                if (fresh == null && it.Files != null)
+                {
+                    foreach (var f in it.Files)
+                    {
+                        if (f == null || string.IsNullOrEmpty(f.Fid)) continue;
+                        if (lockedByFid.TryGetValue(NormalizeProvider(f.Provider) + ":" + f.Fid, out fresh)) break;
+                    }
+                }
+                if (fresh == null) continue;
+                if (!it.ManualLocked || fresh.UpdatedAt > it.UpdatedAt)
+                {
+                    it.Id = fresh.Id;
+                    it.ManualLocked = true;
+                    if (!string.IsNullOrWhiteSpace(fresh.Title)) it.Title = fresh.Title;
+                    if (fresh.Year.HasValue) it.Year = fresh.Year;
+                    if (!string.IsNullOrWhiteSpace(fresh.Kind)) it.Kind = fresh.Kind;
+                    if (!string.IsNullOrWhiteSpace(fresh.Category)) it.Category = fresh.Category;
+                    it.Meta = fresh.Meta;
+                    it.Cover = fresh.Cover;
+                    it.CoverRemote = fresh.CoverRemote;
+                    it.UpdatedAt = fresh.UpdatedAt;
+                    if (fresh.AddedAt > 0) it.AddedAt = fresh.AddedAt;
+                }
+            }
+        }
+
         private static void MergeIntoTarget(MediaItem target, MediaItem src)
         {
             var seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -767,7 +844,22 @@ namespace QuarkBoxNative
                 if (seenFiles.Add(fk)) target.Files.Add(f);
             }
 
-            if (src.Meta != null && (target.Meta == null ||
+            bool takeSrcManual = src.ManualLocked && (!target.ManualLocked || src.UpdatedAt > target.UpdatedAt);
+            if (takeSrcManual)
+            {
+                if (!string.IsNullOrEmpty(src.Id)) target.Id = src.Id;
+                target.ManualLocked = true;
+                if (!string.IsNullOrWhiteSpace(src.Title)) target.Title = src.Title;
+                if (src.Year.HasValue) target.Year = src.Year;
+                if (!string.IsNullOrWhiteSpace(src.Kind)) target.Kind = src.Kind;
+                if (!string.IsNullOrWhiteSpace(src.Category)) target.Category = src.Category;
+                target.Meta = src.Meta;
+                target.Cover = src.Cover;
+                target.CoverRemote = src.CoverRemote;
+                target.UpdatedAt = src.UpdatedAt;
+                if (src.AddedAt > 0) target.AddedAt = src.AddedAt;
+            }
+            else if (!target.ManualLocked && src.Meta != null && (target.Meta == null ||
                 (src.Meta.Source == "douban" && target.Meta.Source != "douban") ||
                 (src.Meta.DetailLoaded && !target.Meta.DetailLoaded)))
             {
@@ -803,7 +895,7 @@ namespace QuarkBoxNative
                 {
                     target.Title = src.Title;
                 }
-                if (src.Year.HasValue && (!target.Year.HasValue || src.Year.Value < target.Year.Value))
+                if (!target.ManualLocked && src.Year.HasValue && (!target.Year.HasValue || src.Year.Value < target.Year.Value))
                     target.Year = src.Year;
             }
             else
@@ -816,14 +908,8 @@ namespace QuarkBoxNative
                 });
                 if (!target.ManualLocked && !MediaParser.HasCjk(target.Title) && MediaParser.HasCjk(src.Title))
                     target.Title = src.Title;
-                if (!target.Year.HasValue && src.Year.HasValue)
+                if (!target.ManualLocked && !target.Year.HasValue && src.Year.HasValue)
                     target.Year = src.Year;
-            }
-
-            if (src.ManualLocked)
-            {
-                target.ManualLocked = true;
-                if (!string.IsNullOrWhiteSpace(src.Title)) target.Title = src.Title;
             }
 
             if (target.Files.Count > 0)
@@ -865,6 +951,7 @@ namespace QuarkBoxNative
             string fid,
             string prefix,
             HashSet<string> visited,
+            HashSet<string> deletedFids,
             List<QuarkFileEntry> videos,
             List<QuarkFileEntry> subs,
             CancellationToken ct)
@@ -913,10 +1000,13 @@ namespace QuarkBoxNative
                         string provLabel = provider == "115" ? "115" : (provider == "baidu" ? "百度" : "夸克");
                         State.Message = "正在扫描 (" + provLabel + ")：" + MediaParser.StripBadNameChars(e.Name);
                         Emit();
-                        await WalkDirAsync(provider, e.Fid, e.Path, visited, videos, subs, ct).ConfigureAwait(false);
+                        await WalkDirAsync(provider, e.Fid, e.Path, visited, deletedFids, videos, subs, ct).ConfigureAwait(false);
                     }
                     else if (MediaParser.IsVideoOrDisc(e.Name))
                     {
+                        if (deletedFids != null && !string.IsNullOrEmpty(e.Fid) &&
+                            deletedFids.Contains(NormalizeProvider(provider) + ":" + e.Fid))
+                            continue;
                         videos.Add(e);
                         State.FilesFound = videos.Count;
                         if (videos.Count % 5 == 0) Emit();
@@ -1088,7 +1178,11 @@ namespace QuarkBoxNative
                     phase = tmdb ? "TMDB 并发刮削" : "正在精准匹配海报";
                     await RunPhaseAsync(searches, tmdb ? 8 : 4, false, completed, ct).ConfigureAwait(false);
                     ct.ThrowIfCancellationRequested();
-                    lock (sync) DeduplicateLibrary();
+                    lock (sync)
+                    {
+                        DeduplicateLibrary();
+                        lock (_store.LibraryLock) { ReconcileLockedUserEdits(_store.Library, _store.Library); }
+                    }
                     return matched;
                 }
                 finally

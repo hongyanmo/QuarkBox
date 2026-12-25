@@ -24,7 +24,8 @@ data class Qr115SessionInfo(
     val sign: String,
     val time: Long,
     val qrUrl: String,
-    val expiresAt: Long
+    val expiresAt: Long,
+    val app: String = "web"
 )
 
 /**
@@ -191,13 +192,26 @@ class Netdisk115Client(private val store: AppStore) {
 
     companion object {
         const val UA_115_BROWSER = "Mozilla/5.0 115Browser/27.0.5.7"
+        const val UA_CHROME = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         const val REFERER_115 = "https://115.com/"
         const val ORIGIN_115 = "https://115.com"
+
+        fun normalizeQrApp(app: String): String = when (val a = app.trim().lowercase()) {
+            "tv", "alipaymini", "wechatmini", "qandroid", "android", "ios", "linux", "mac" -> a
+            else -> "web"
+        }
     }
 
     val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
+    private val qrPollHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
@@ -259,16 +273,19 @@ class Netdisk115Client(private val store: AppStore) {
 
     /* ==================== QR Code Login (115 App) ==================== */
 
-    suspend fun startQrLogin(): Qr115SessionInfo = withContext(Dispatchers.IO) {
+    suspend fun startQrLogin(app: String = "web"): Qr115SessionInfo = withContext(Dispatchers.IO) {
+        val channel = normalizeQrApp(app)
         val req = Request.Builder()
-            .url("https://qrcodeapi.115.com/api/1.0/web/1.0/token")
-            .header("User-Agent", UA_115_BROWSER)
+            .url("https://qrcodeapi.115.com/api/1.0/$channel/1.0/token")
+            .header("User-Agent", UA_CHROME)
             .header("Referer", REFERER_115)
             .get()
             .build()
         httpClient.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             val root = JSONObject(body)
+            val ok = root.optBoolean("state", false) || root.optInt("state", 0) == 1
+            if (!ok) throw Exception(root.optString("message").ifBlank { root.optString("error", "115 二维码令牌获取失败") })
             val data = root.optJSONObject("data") ?: throw Exception("115 二维码令牌获取失败")
             val uid = data.optString("uid")
             val sign = data.optString("sign")
@@ -280,7 +297,8 @@ class Netdisk115Client(private val store: AppStore) {
                 sign = sign,
                 time = time,
                 qrUrl = qr,
-                expiresAt = System.currentTimeMillis() + 5 * 60 * 1000L
+                expiresAt = System.currentTimeMillis() + 5 * 60 * 1000L,
+                app = channel
             )
         }
     }
@@ -290,47 +308,60 @@ class Netdisk115Client(private val store: AppStore) {
             .addQueryParameter("uid", session.uid)
             .addQueryParameter("time", session.time.toString())
             .addQueryParameter("sign", session.sign)
-            .addQueryParameter("_", System.currentTimeMillis().toString())
+            .addQueryParameter("_", (System.currentTimeMillis() / 1000L).toString())
             .build()
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", UA_115_BROWSER)
+            .header("User-Agent", UA_CHROME)
             .header("Referer", REFERER_115)
             .get()
             .build()
-        httpClient.newCall(req).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
-            val root = runCatching { JSONObject(text) }.getOrNull()
-                ?: return@withContext QrPollResult("waiting", "等待手机 115 App 扫码…")
-            val data = root.optJSONObject("data")
-            val st = data?.optInt("status", 0) ?: 0
-            when (st) {
-                0 -> QrPollResult("waiting", "请打开手机「115 App」扫一扫")
-                1 -> QrPollResult("waiting", "已扫码，请在 115 App 中点击「确认登录」")
-                2 -> {
-                    val c = exchangeQrLoginCookie(session.uid)
+        val text = try {
+            qrPollHttpClient.newCall(req).execute().use { resp -> resp.body?.string().orEmpty() }
+        } catch (_: java.io.IOException) {
+            return@withContext QrPollResult("waiting", "等待手机 115 App 扫码…")
+        }
+        val root = runCatching { JSONObject(text) }.getOrNull()
+            ?: return@withContext QrPollResult("waiting", "等待手机 115 App 扫码…")
+        val stateOk = root.optBoolean("state", false) || root.optInt("state", 0) == 1
+        if (!stateOk) {
+            val code = root.optInt("code", root.optInt("errno", 0))
+            return@withContext if (code == 40199002) {
+                QrPollResult("expired", "二维码已过期，请点击刷新")
+            } else {
+                QrPollResult("waiting", "等待扫码确认…")
+            }
+        }
+        val data = root.optJSONObject("data")
+            ?: return@withContext QrPollResult("waiting", "请打开手机「115 App」扫一扫")
+        when (data.optInt("status", 0)) {
+            0 -> QrPollResult("waiting", "请打开手机「115 App」扫一扫")
+            1 -> QrPollResult("waiting", "已扫码，请在 115 App 中点击「确认登录」")
+            2 -> {
+                try {
+                    val c = exchangeQrLoginCookie(session.uid, session.app)
                     setCookie(c, persist = true)
-                    runCatching { validateAndSave() }
+                    validateAndSave()
                     QrPollResult("success", "115 网盘登录成功！")
-                }
-                -1 -> QrPollResult("expired", "二维码已过期，请点击刷新")
-                -2 -> QrPollResult("failed", "已取消扫码登录，请刷新重试")
-                else -> {
-                    if (root.optInt("state", 1) == 0) QrPollResult("expired", "二维码已失效，请刷新")
-                    else QrPollResult("waiting", "等待扫码确认…")
+                } catch (e: Exception) {
+                    QrPollResult("failed", "115 登录校验失败：${e.message ?: "请切换通道或改用 Cookie"}")
                 }
             }
+            -1 -> QrPollResult("expired", "二维码已过期，请点击刷新")
+            -2 -> QrPollResult("expired", "已取消扫码登录，请刷新重试")
+            else -> QrPollResult("waiting", "等待扫码确认…")
         }
     }
 
-    private fun exchangeQrLoginCookie(uid: String): String {
+    private fun exchangeQrLoginCookie(uid: String, app: String = "web"): String {
+        val channel = normalizeQrApp(app)
         val form = FormBody.Builder()
             .add("account", uid)
-            .add("app", "web")
+            .add("app", channel)
             .build()
         val req = Request.Builder()
-            .url("https://passportapi.115.com/app/1.0/web/1.0/login/qrcode")
-            .header("User-Agent", UA_115_BROWSER)
+            .url("https://passportapi.115.com/app/1.0/$channel/1.0/login/qrcode")
+            .header("User-Agent", UA_CHROME)
             .header("Referer", REFERER_115)
             .post(form)
             .build()
@@ -342,11 +373,18 @@ class Netdisk115Client(private val store: AppStore) {
                 if (eq > 0) {
                     val k = first.substring(0, eq).trim()
                     val v = first.substring(eq + 1).trim()
-                    if (k.isNotEmpty() && v.isNotEmpty()) map[k] = v
+                    if (k.isNotEmpty() && v.isNotEmpty() && v != "deleted") map[k] = v
                 }
             }
             val body = resp.body?.string().orEmpty()
             val root = runCatching { JSONObject(body) }.getOrNull()
+            val ok = root != null && (root.optBoolean("state", false) || root.optInt("state", 0) == 1)
+            if (!ok) {
+                val msg = root?.optString("message").orEmpty()
+                    .ifBlank { root?.optString("error").orEmpty() }
+                    .ifBlank { "115 登录确认失败（可尝试切换上方登录通道）" }
+                throw Exception(msg)
+            }
             val ck = root?.optJSONObject("data")?.optJSONObject("cookie")
             if (ck != null) {
                 val keys = ck.keys()
@@ -373,23 +411,53 @@ class Netdisk115Client(private val store: AppStore) {
         var nickname = "115 用户"
         var avatar = ""
         var memberType = ""
+        var ok = false
 
-        val navReq = Request.Builder()
-            .url("https://my.115.com/?ct=ajax&ac=nav")
-            .header("User-Agent", UA_115_BROWSER)
-            .header("Referer", REFERER_115)
-            .header("Cookie", cookie)
-            .get()
-            .build()
-        httpClient.newCall(navReq).execute().use { resp ->
-            val root = JSONObject(resp.body?.string().orEmpty())
-            val state = root.optBoolean("state", false) || root.optInt("state", 0) == 1
-            if (!state) throw Netdisk115AuthException("115 登录已失效或 Cookie 无效，请重新登录")
-            val data = root.optJSONObject("data")
-            if (data != null) {
-                nickname = data.optString("user_name").ifBlank { data.optString("nickname", "115 用户") }
-                avatar = data.optString("face")
-                if (data.optInt("vip", 0) > 0) memberType = "115 VIP"
+        runCatching {
+            val navReq = Request.Builder()
+                .url("https://my.115.com/?ct=ajax&ac=nav&_=${System.currentTimeMillis() / 1000L}")
+                .header("User-Agent", UA_115_BROWSER)
+                .header("Referer", REFERER_115)
+                .header("Cookie", cookie)
+                .get()
+                .build()
+            httpClient.newCall(navReq).execute().use { resp ->
+                val root = JSONObject(resp.body?.string().orEmpty())
+                val state = root.optBoolean("state", false) || root.optInt("state", 0) == 1
+                if (state) {
+                    val data = root.optJSONObject("data")
+                    if (data != null) {
+                        nickname = data.optString("user_name").ifBlank { data.optString("nickname", nickname) }
+                        avatar = data.optString("face")
+                        if (data.optInt("vip", 0) > 0) memberType = "115 VIP"
+                    }
+                    ok = true
+                }
+            }
+        }
+
+        if (!ok) {
+            runCatching {
+                val uReq = Request.Builder()
+                    .url("https://webapi.115.com/user/info?_=${System.currentTimeMillis() / 1000L}")
+                    .header("User-Agent", UA_115_BROWSER)
+                    .header("Referer", REFERER_115)
+                    .header("Cookie", cookie)
+                    .get()
+                    .build()
+                httpClient.newCall(uReq).execute().use { resp ->
+                    val root = JSONObject(resp.body?.string().orEmpty())
+                    val state = root.optBoolean("state", false) || root.optInt("state", 0) == 1
+                    if (state) {
+                        val data = root.optJSONObject("data")
+                        if (data != null) {
+                            nickname = data.optString("user_name").ifBlank { nickname }
+                            avatar = data.optString("user_face_m").ifBlank { data.optString("user_face_l") }
+                            if (data.optInt("vip", 0) > 0) memberType = "115 VIP"
+                        }
+                        ok = true
+                    }
+                }
             }
         }
 
@@ -404,12 +472,16 @@ class Netdisk115Client(private val store: AppStore) {
                 .get()
                 .build()
             httpClient.newCall(idxReq).execute().use { resp ->
-                val data = JSONObject(resp.body?.string().orEmpty()).optJSONObject("data")
+                val root = JSONObject(resp.body?.string().orEmpty())
+                if (!ok && (root.optBoolean("state", false) || root.optInt("state", 0) == 1)) ok = true
+                val data = root.optJSONObject("data")
                 val sp = data?.optJSONObject("space_info")
                 totalCap = sp?.optJSONObject("all_total")?.optLong("size", 0L) ?: 0L
                 usedCap = sp?.optJSONObject("all_use")?.optLong("size", 0L) ?: 0L
             }
         }
+
+        if (!ok) throw Netdisk115AuthException("115 登录已失效或 Cookie 无效，请重新登录")
 
         val user = QuarkUser(nickname = nickname, avatar = avatar, memberType = memberType)
         val member = QuarkMember(memberType = memberType, totalCapacity = totalCap, useCapacity = usedCap)
@@ -619,7 +691,7 @@ class Netdisk115Client(private val store: AppStore) {
                     referer = REFERER_115
                 )
             )
-        }
+        }.onFailure { if (it is Netdisk115AuthException) throw it }
 
         // 2. Cloud HLS M3U8 transcode variants
         runCatching {
@@ -639,7 +711,9 @@ class Netdisk115Client(private val store: AppStore) {
             httpClient.newCall(req).execute().use { resp ->
                 val root = JSONObject(resp.body?.string().orEmpty())
                 val list = root.optJSONArray("video_url")
-                if (list != null) {
+                    ?: root.optJSONArray("video_url_list")
+                    ?: root.optJSONArray("list")
+                if (list != null && list.length() > 0) {
                     for (i in 0 until list.length()) {
                         val vo = list.optJSONObject(i) ?: continue
                         val u = vo.optString("url")
@@ -663,9 +737,30 @@ class Netdisk115Client(private val store: AppStore) {
                             )
                         }
                     }
+                } else {
+                    val single = root.optString("video_url")
+                    if (single.startsWith("http")) {
+                        val h = root.optInt("height", 0)
+                        val w = root.optInt("width", 0)
+                        val res = map115Definition(0, h)
+                        if (variants.none { it.resolution == res }) {
+                            variants.add(
+                                VideoVariant(
+                                    resolution = res,
+                                    url = single,
+                                    width = w,
+                                    height = h,
+                                    format = "m3u8",
+                                    userAgent = UA_115_BROWSER,
+                                    cookie = cookie,
+                                    referer = REFERER_115
+                                )
+                            )
+                        }
+                    }
                 }
             }
-        }
+        }.onFailure { if (it is Netdisk115AuthException) throw it }
 
         if (variants.isEmpty()) {
             throw Exception("无法获取 115 视频播放地址，请确认已登录且具备原画/在线播放权限")
@@ -705,27 +800,43 @@ class Netdisk115Client(private val store: AppStore) {
         val cacheKey = "115_${track.fid}"
         store.getCachedSubtitleFile(cacheKey, track.name)?.let { return@withContext it }
         val pc = track.pickCode.ifBlank { track.fid }
-        val (url, mergedCookie) = getDownloadUrlWithCookie(pc, force = false)
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", UA_115_BROWSER)
-            .header("Referer", REFERER_115)
-            .header("Cookie", mergedCookie)
-            .get()
-            .build()
-        httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw Exception("115 字幕下载失败 (${resp.code})")
-            val bytes = resp.body?.bytes() ?: throw Exception("115 字幕内容为空")
-            store.saveSubtitleUtf8(cacheKey, track.name, bytes)
+        var lastCode = 0
+        for (attempt in 0..1) {
+            val (url, mergedCookie) = getDownloadUrlWithCookie(pc, force = attempt > 0)
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", UA_115_BROWSER)
+                .header("Referer", REFERER_115)
+                .header("Cookie", mergedCookie)
+                .get()
+                .build()
+            val result = runCatching {
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        lastCode = resp.code
+                        throw Exception("115 字幕下载失败 (${resp.code})")
+                    }
+                    val bytes = resp.body?.bytes() ?: throw Exception("115 字幕内容为空")
+                    store.saveSubtitleUtf8(cacheKey, track.name, bytes)
+                }
+            }
+            result.getOrNull()?.let { return@withContext it }
+            if (attempt == 0 && (lastCode == 401 || lastCode == 403 || lastCode == 410)) continue
+            throw result.exceptionOrNull() ?: Exception("115 字幕下载失败 ($lastCode)")
         }
+        throw Exception("115 字幕下载失败 ($lastCode)")
     }
 
     private fun map115Definition(def: Int, height: Int): String = when {
-        def == 100 || height >= 2000 -> "4k"
-        def == 5 || height >= 1400 -> "2k"
-        def == 4 || def == 3 || height >= 1000 -> "super"
-        def == 2 || height >= 700 -> "high"
+        def == 100 -> "4k"
+        def == 5 -> "2k"
+        def == 4 || def == 3 -> "super"
+        def == 2 -> "high"
         def == 1 -> "normal"
+        height >= 2000 -> "4k"
+        height >= 1400 -> "2k"
+        height >= 1000 -> "super"
+        height >= 700 -> "high"
         else -> "high"
     }
 

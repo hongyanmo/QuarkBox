@@ -4,6 +4,42 @@
 
 ---
 
+## [v2.3.0] - 2026-12-25
+
+`QuarkBox v2.3.0` 是面向日常追剧体验、片库管理、平板大屏适配及 115/百度网盘登录播放稳定性的重大功能更新版本（注：Windows x64 与 Android / Android TV 升级至 `v2.3.0`；macOS / iOS 端暂保持 `v2.1.0`）。
+
+### v2.2.1 → v2.3.0 核心新功能与修复
+
+1. **全新「跳过片头片尾」引擎（Windows & Android / Android TV）**
+   - **左下角智能提示弹窗**：开场自动弹出「是否跳过片头？」，支持一键跳过、一键开启自动跳过与关闭（Windows 按 `S` 键、Android TV 按遥控器确认键跳过）；自动跳过后弹出 5 秒「返回片头」撤销提示；进入片尾支持 3 秒倒计时自动衔接下一集（可随时「留在当前」）。
+   - **三层优先级规则 + 云同步**：① 单剧自定义规则（播放器设置抽屉内 `-10s` / `+10s` / `设为当前`，经 `mediaSkipRules` 跨端 LWW 同步）→ ② 内嵌章节自动识别（支持中文「片头/片头曲/序幕/片尾/片尾曲/鸣谢/下集预告」及 `OP1`/`ED2` 编号，剧集亦支持 75–105s 启发式识别）→ ③ 全局默认时长设置。
+   - **单部电影安全守卫与防误跳**：多云源单部电影不再被误判为剧集，禁止盲目使用全局默认时长自动跳过电影；暂停/缓冲/拖动/弹窗/锁屏/PiP 期间冻结倒计时；重看或「从头播放」状态自动复位。
+
+2. **长按批量移除影片 + 云端删除墓碑过滤**
+   - 片库与合集内支持长按海报进入批量移除模式（Windows 修复长按重建卡片后松开鼠标反选的缺陷；Android 窄屏重构为双行操作栏并隐藏角标避免遮挡勾选框）。
+   - 移除后写入 `deletedMediaItems` / `deletedMediaFids` 墓碑并参与云端同步与扫描器过滤，彻底解决“删除后再同步又把旧资源拉回来”的问题；新增 `DeletedMediaClearedAt` 时间戳确保重置删除记录可跨同步持久化。
+
+3. **手动编辑片名与海报永久锁定（`ManualLocked`）加固**
+   - 强化扫描器与云端合并对 `ManualLocked` 状态的保护，防止同步或重刮削覆盖用户手动修改的标题与海报。
+
+4. **115 网盘与百度网盘登录、播放协议深度修复**
+   - **百度网盘**：下线已失效的旧 404 接口，全面切换至可用的 `/v3/login/main/qrbdusslogin` 与 `/v3/login/api/auth/` 握手流程，修复 JSONP 剥离、`bodyBduss` Cookie 注入、302 多跳 `STOKEN` 捕获与 `uinfo` 错误码判定；原画直链采用三层解析（`locatedownload` → `pcs/download` → `filemetas`）并拒绝 HTML/JSON 错误页；HLS 转码支持原始 `#EXTM3U` 与 `adToken`，Android 显式指定 `APPLICATION_M3U8` MIME 类型，首选原画成功时跳过多余的 M3U8 探测。
+   - **115 网盘**：优化扫码 45s 长轮询与多通道（网页/电视/小程序/安卓）及桌面 Chrome UA 网页登录；修复 Windows `video_url` 数组解析与 `Map115Def` 清晰度折叠重复 `4k` 的问题；跨同步 115 文件优先使用 `PickCode` 播放；Android 字幕下载支持 `401/403/410` 自动刷新重试。
+
+5. **修复联想 Y700 等 600–1060dp 平板黑屏与轮播闪退**
+   - 将紧凑 `NavigationRail` 约束为 `width(80.dp)`、底部「自设计」按钮改为 `width(68.dp)`（不再撑满整屏挤压内容区），并移除重复 `navigationBarsPadding()`、增加 `verticalScroll` 防止横屏手机裁切。
+   - `HeroCarousel` 对 `animateScrollToPage` 增加 `pageSize > 0` 与异常保护，彻底修复 `Cannot round NaN value` 崩溃；新增 TV 方向键翻页与窄屏元数据 `FlowRow` 换行。
+
+6. **预加载卡顿与 18 项播放/显示/交互缺陷集中修复**
+   - **代理与缓冲**：Windows 修复 `ChunkStreamSink.EmitAsync` 超时未置 `Aborted = true` 导致的并发写入冲突；Android `LocalStreamProxy` 改用 `AtomicInteger`、支持接管已中止的 `sink`、立即终止废弃优先分片重试、消除磁盘失败死循环，并严格限制 `Cookie`/`Origin` 仅发往对应网盘域名族，补充 `401` 自动刷新。
+   - **播放器与 TV 体验**：Windows 切集主动 `StopPlayback()` 并门控 `OnPollTick`，彻底杜绝旧集 EOF 级联跳转；Android 修复切集后在线字幕闭包过期、`stereoDownmix` 运行时切换未 `stop()` 导致的失效、360dp 竖屏跳过弹窗/控制栏溢出与字幕/下一集倒计时遮挡、锁屏穿透，以及 TV 播放错误弹窗吞掉确认/返回键与前 8 秒无法直接确认跳过片头的问题。
+   - **细节打磨**：Android `LoginDialog` 二维码解码移至 `Dispatchers.IO` 并修复顶部对齐与 `WebView` 高度；`FileInspectDialog` 自适应宽与 `FlowRow`；设置页跳过预设首项补齐 `.leftToSidebar()`；Windows 跳过弹窗改 2 列 `Grid` 并置于暗角之上。
+
+7. **Android 覆盖安装无缝升级**
+   - `v2.3.0`（`versionCode=31`）延续与 `v2.1.0` / `v2.2.0` / `v2.2.1` 完全一致的正式签名证书（`SHA-256: 9c86201c...31fccdc1`），可直接覆盖升级保留全部数据与片库。
+
+---
+
 ## [v2.2.1] - 2026-12-21
 
 `QuarkBox v2.2.1` 是面向社区反馈集中修复的稳定性维护版本，全面解决 GitHub Issues **#1 / #2 / #3**，同时升级**应用内多镜像直连更新**并确保 **Android 正式版同签名直接覆盖安装（无需卸载旧版）**（注：macOS / iOS 端本轮暂保持 `v2.1.0`）。
