@@ -23,6 +23,7 @@ namespace QuarkBoxNative
         private readonly BaiduClient _baidu;
         private readonly MetadataService _meta;
         private readonly LibraryScanner _scanner;
+        private readonly List<DownloadWindow> _downloadWindows = new List<DownloadWindow>();
 
         private readonly Grid _root;
         private readonly Grid _appLayer;
@@ -1043,7 +1044,7 @@ namespace QuarkBoxNative
                     item, _store, _meta,
                     delegate { Navigate(string.IsNullOrEmpty(_prevRoute) || _prevRoute == "detail" ? "home" : _prevRoute); },
                     OpenPlayer, DoRematch, DoRefreshItemMeta,
-                    DoPlayExternal, DoDeleteItem, DoInspectFile);
+                    DoPlayExternal, DoDeleteItem, DoInspectFile, DoDownload);
             }
             else if (_route == "settings")
             {
@@ -2058,6 +2059,44 @@ namespace QuarkBoxNative
             ShowToast("正在解析原画加速链并启动外部播放器…");
             var res = await ExternalPlayerService.LaunchExternalAsync(_store, _quark, _net115, item, file, "", _baidu);
             ShowToast(res.Item2, !res.Item1);
+        }
+
+        private void DoDownload(MediaItem item, string fid)
+        {
+            if (item == null || item.Files.Count == 0) { ShowToast("没有可下载的文件", true); return; }
+            var file = (!string.IsNullOrEmpty(fid) ? item.Files.Find(delegate(MediaFile f) { return f.Fid == fid; }) : null) ?? item.Files[0];
+            string baseTitle = item.DisplayTitle ?? item.Title ?? "影片";
+            string displayTitle = (item.Kind == "tv" && file.Episode.HasValue)
+                ? (baseTitle + " - 第 " + file.Episode.Value + " 集")
+                : baseTitle;
+            string defaultName = DownloadService.MakeSafeFileName(displayTitle, file.Ext);
+            string lastDir = _store.GetPrefStr("last_download_dir", "");
+            string initDir = !string.IsNullOrEmpty(lastDir) && Directory.Exists(lastDir)
+                ? lastDir
+                : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+            var sfd = new SaveFileDialog
+            {
+                Title = "选择保存位置（原画直链，支持断点续传）",
+                FileName = defaultName,
+                DefaultExt = string.IsNullOrEmpty(file.Ext) ? "mkv" : file.Ext.Trim().TrimStart('.'),
+                Filter = "视频文件 (*.mkv;*.mp4;*.avi;*.ts;*.mov;*.flv;*.webm)|*.mkv;*.mp4;*.avi;*.ts;*.mov;*.flv;*.webm|所有文件 (*.*)|*.*",
+                AddExtension = true,
+                OverwritePrompt = true,
+                CheckPathExists = true,
+                InitialDirectory = initDir
+            };
+            if (sfd.ShowDialog(this) != true) return;
+            string target = sfd.FileName;
+            try { _store.SavePref("last_download_dir", System.IO.Path.GetDirectoryName(target)); } catch { }
+
+            var win = new DownloadWindow(this, item, file, target, _store, _quark, _net115, _baidu);
+            _downloadWindows.Add(win);
+            win.Closed += delegate { _downloadWindows.Remove(win); };
+            win.Completed += delegate(string path) { ShowToast("已下载：" + System.IO.Path.GetFileName(path)); };
+            win.Failed += delegate(string err) { if (!string.IsNullOrEmpty(err)) ShowToast("下载失败：" + err, true); };
+            win.Show();
+            var ignored = win.StartAsync();
         }
 
         private void DoSaveTmdbConfig(bool prefer, string apiKey, string apiBase, string imgBase)

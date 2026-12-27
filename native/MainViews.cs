@@ -2512,7 +2512,8 @@ namespace QuarkBoxNative
             Action<MediaItem> onRefreshMeta,
             Action<MediaItem, string> onPlayExternal = null,
             Action<MediaItem> onDelete = null,
-            Action<MediaItem, MediaFile> onInspectFile = null)
+            Action<MediaItem, MediaFile> onInspectFile = null,
+            Action<MediaItem, string> onDownload = null)
         {
             if (item == null) return new Grid();
             var resume = GetResume(item, store);
@@ -2682,6 +2683,14 @@ namespace QuarkBoxNative
                 actions.Children.Add(extBtn);
             }
 
+            if (onDownload != null)
+            {
+                var dlBtn = CinemaTheme.CreateGlassButton("下载到本地", "download", 46, 13.5);
+                dlBtn.Margin = new Thickness(0, 0, 10, 10);
+                dlBtn.Click += delegate { onDownload(item, resume != null ? resume.Fid : null); };
+                actions.Children.Add(dlBtn);
+            }
+
             if (onDelete != null)
             {
                 var delBtn = CinemaTheme.CreateGlassButton("从片库移除", "close", 46, 13.5, true);
@@ -2698,11 +2707,11 @@ namespace QuarkBoxNative
             // Episodes or file variants
             if (item.Kind == "tv")
             {
-                container.Children.Add(BuildEpisodeSection(item, store, onPlay, onPlayExternal, onInspectFile));
+                container.Children.Add(BuildEpisodeSection(item, store, onPlay, onPlayExternal, onInspectFile, onDownload));
             }
             else if (item.Files.Count >= 1)
             {
-                container.Children.Add(BuildVariantsSection(item, onPlay, onPlayExternal, onInspectFile));
+                container.Children.Add(BuildVariantsSection(item, onPlay, onPlayExternal, onInspectFile, onDownload));
             }
 
             root.Children.Add(container);
@@ -2726,7 +2735,8 @@ namespace QuarkBoxNative
             AppStore store,
             Action<MediaItem, string> onPlay,
             Action<MediaItem, string> onPlayExternal = null,
-            Action<MediaItem, MediaFile> onInspectFile = null)
+            Action<MediaItem, MediaFile> onInspectFile = null,
+            Action<MediaItem, string> onDownload = null)
         {
             var seasons = item.Files.Select(delegate(MediaFile f) { return f.Season ?? item.Season ?? 1; }).Distinct().OrderBy(delegate(int s) { return s; }).ToList();
             int curSeason = seasons.Count > 0 ? seasons[0] : 1;
@@ -2949,6 +2959,12 @@ namespace QuarkBoxNative
                         mEpExt.Click += delegate { onPlayExternal(item, lep.Fid); };
                         epCtx.Items.Add(mEpExt);
                     }
+                    if (onDownload != null)
+                    {
+                        var mEpDl = new MenuItem { Header = "下载到本地" };
+                        mEpDl.Click += delegate { onDownload(item, lep.Fid); };
+                        epCtx.Items.Add(mEpDl);
+                    }
                     btn.ContextMenu = epCtx;
                     grid.Children.Add(btn);
                 }
@@ -2963,7 +2979,8 @@ namespace QuarkBoxNative
             MediaItem item,
             Action<MediaItem, string> onPlay,
             Action<MediaItem, string> onPlayExternal = null,
-            Action<MediaItem, MediaFile> onInspectFile = null)
+            Action<MediaItem, MediaFile> onInspectFile = null,
+            Action<MediaItem, string> onDownload = null)
         {
             var card = new Border
             {
@@ -3105,6 +3122,12 @@ namespace QuarkBoxNative
                     var mVExt = new MenuItem { Header = "外部播放器播放" };
                     mVExt.Click += delegate { onPlayExternal(item, lf.Fid); };
                     varCtx.Items.Add(mVExt);
+                }
+                if (onDownload != null)
+                {
+                    var mVDl = new MenuItem { Header = "下载到本地" };
+                    mVDl.Click += delegate { onDownload(item, lf.Fid); };
+                    varCtx.Items.Add(mVDl);
                 }
                 btn.ContextMenu = varCtx;
                 stack.Children.Add(btn);
